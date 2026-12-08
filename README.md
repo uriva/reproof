@@ -161,6 +161,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `16-slice-behaviour-change` | `slice(0, 3)` → `slice(0, 2)` (**not** a refactor) | counterexample `monthAcronyms()` |
 | `17-next-weekday-delta` | inline wrap-around → adjust-on-delta | `grind` (∀ Int) |
 | `18-last-weekday-delta` | inline wrap-around → adjust-on-delta | `grind` (∀ Int) |
+| `19-weekday-skeleton` | duplicated weekday skeleton → shared `shiftedWeekday` | `grind`, ∀ `dowOf`/`dayStart` functions (hermetic) |
 
 ## Why Lean?
 

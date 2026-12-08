@@ -11,7 +11,7 @@ import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { loadLibraryExports } from "./libload.js";
 import type { ParamMeta } from "./translate.js";
-import type { LeanType } from "./types.js";
+import { sameLeanType, type LeanType } from "./types.js";
 
 export interface Counterexample {
   args: unknown[];
@@ -42,6 +42,17 @@ function domainFor(t: LeanType): unknown[] {
   if (t === "Int") return INT_DOMAIN;
   if (t === "Bool") return [false, true];
   if (t === "String") return STRING_DOMAIN;
+  if (typeof t !== "string" && t.kind === "fun") {
+    // Sample functions for refutation search (only reached when a proof
+    // fails): identity when types allow, plus constants from codomain samples.
+    const codSamples = domainFor(t.cod);
+    const fns: unknown[] = [];
+    if (sameLeanType(t.dom, t.cod)) fns.push((x: unknown) => x);
+    for (const c of codSamples.slice(0, 2)) {
+      fns.push(() => (c !== null && typeof c === "object" ? JSON.parse(JSON.stringify(c)) : c));
+    }
+    return fns;
+  }
   if (t.kind === "prod") {
     const a = domainFor(t.fst);
     const b = domainFor(t.snd);

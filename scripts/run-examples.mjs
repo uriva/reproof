@@ -27,6 +27,7 @@ const cases = [
   { dir: "16-slice-behaviour-change", entry: "monthAcronyms", expect: 2 },
   { dir: "17-next-weekday-delta", entry: "deltaNext", expect: 0 },
   { dir: "18-last-weekday-delta", entry: "deltaLast", expect: 0 },
+  { dir: "19-weekday-skeleton", entry: "weekdays", expect: 0 },
 ];
 
 let failures = 0;

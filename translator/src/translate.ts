@@ -185,6 +185,16 @@ export function translateSource(
       for (let i = elTypes.length - 2; i >= 0; i--) t = prodType(elTypes[i]!, t);
       return t;
     }
+    if (ts.isFunctionTypeNode(node)) {
+      const paramTypes = node.parameters.map((p) => {
+        const t = annotationType(p.type, `${what} function-type parameter`, at);
+        if (t === undefined) return fail(at, `${what} function-type parameters need types like '(timestamp: number) => number'`);
+        return t;
+      });
+      const ret = annotationType(node.type, `${what} function-type return`, at);
+      if (ret === undefined) return fail(at, `${what} function type needs a return type`);
+      return funTypeOfSig(paramTypes, ret);
+    }
     if (ts.isArrayTypeNode(node)) {
       const el = annotationType(node.elementType, `${what} array element`, at);
       if (el === undefined) return fail(at, `${what} array element needs a type`);
