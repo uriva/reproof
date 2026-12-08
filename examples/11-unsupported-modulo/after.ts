@@ -1,3 +1,3 @@
-export function even(x: number): boolean {
-  return x % 2 === 0;
+export function remainder(x: number, y: number): number {
+  return x % y;
 }

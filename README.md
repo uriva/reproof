@@ -153,7 +153,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `08-de-morgan` | `!(a && b)` → `!a \|\| !b` | `cases` + `simp` |
 | `09-behaviour-change` | `x+1` → `x+2` (**not** a refactor) | counterexample `x=0` |
 | `10-expand-square` | `(x+1)*(x+1)` → `x*x+2*x+1` | `grind` |
-| `11-unsupported-modulo` | uses `%` | rejected (exit 1) |
+| `11-unsupported-modulo` | `%` with a variable divisor | rejected loudly (exit 1) |
 | `12-string-clock` | `pipe(juxt(...), join(":"))` → template + `pad2` helper | `rfl` |
 | `13-pad-behaviour-change` | `padStart(2)` → `padStart(3)` (**not** a refactor) | counterexample `[0, 0]` |
 | `14-string-concat` | `a + b` → `` `${a}${b}` `` | `rfl` |
