@@ -28,6 +28,7 @@ const cases = [
   { dir: "17-next-weekday-delta", entry: "deltaNext", expect: 0 },
   { dir: "18-last-weekday-delta", entry: "deltaLast", expect: 0 },
   { dir: "19-weekday-skeleton", entry: "weekdays", expect: 0 },
+  { dir: "20-ordinal-suffix", entry: "suffixes", expect: 0, bound: "day=1..31" },
 ];
 
 let failures = 0;
@@ -37,7 +38,7 @@ for (const c of cases) {
   console.log(`\n=== ${c.dir} (entry: ${c.entry}, expected exit ${c.expect}) ===`);
   const res = spawnSync(
     "npm",
-    ["run", "--silent", "prove", "--", before, after, "--entry", c.entry, "--timeout", "20", "--out", join("generated", `${c.dir}.lean`)],
+    ["run", "--silent", "prove", "--", before, after, "--entry", c.entry, "--timeout", "20", "--out", join("generated", `${c.dir}.lean`), ...(c.bound ? ["--bound", c.bound] : [])],
     { cwd: repoRoot, encoding: "utf8", timeout: 10 * 60 * 1000 },
   );
   const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;

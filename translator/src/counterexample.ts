@@ -77,6 +77,13 @@ function valuesEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
+function boundedIntDomain(lo: number, hi: number): number[] {
+  if (hi - lo <= 128) return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
+  const vals = INT_DOMAIN.filter((v) => v >= lo && v <= hi);
+  for (const v of [lo, hi]) if (!vals.includes(v)) vals.push(v);
+  return vals;
+}
+
 export function findCounterexample(
   beforeText: string,
   afterText: string,
@@ -87,6 +94,7 @@ export function findCounterexample(
   entry: string,
   params: ParamMeta[],
   maxCombos = 20000,
+  intBounds?: ({ lo: number; hi: number } | undefined)[],
 ): Counterexample | null {
   const oldFns = loadFunctions(beforeText, beforeFile, beforeNames);
   const newFns = loadFunctions(afterText, afterFile, afterNames);
@@ -94,7 +102,10 @@ export function findCounterexample(
   const newFn = newFns[entry];
   if (!oldFn || !newFn) return null;
 
-  const domains = params.map((p) => domainFor(p.type));
+  const domains = params.map((p, i) => {
+    const b = intBounds?.[i];
+    return b && p.type === "Int" ? boundedIntDomain(b.lo, b.hi) : domainFor(p.type);
+  });
   let tried = 0;
   const args: unknown[] = new Array(params.length);
 

@@ -19,7 +19,7 @@ import { findLeanCwd, provePair } from "./prove.js";
 import { listTopLevelFunctions } from "./translate.js";
 
 const PROVE_USAGE =
-  "usage: reproof BEFORE.ts AFTER.ts --entry <fnName> [--out PATH] [--timeout SECONDS] [--no-counterexample]\n" +
+  "usage: reproof BEFORE.ts AFTER.ts --entry <fnName> [--out PATH] [--timeout SECONDS] [--no-counterexample] [--bound PARAM=LO..HI]\n" +
   "       reproof check [--config reproof.config.json] --base <git-ref> --author <login-or-email> [--timeout SECONDS]";
 
 export function proveMain(argv: string[]): number {
@@ -28,12 +28,22 @@ export function proveMain(argv: string[]): number {
   let out: string | undefined;
   let timeoutSec = 30;
   let counterexample = true;
+  const bounds: Record<string, { lo: number; hi: number }> = {};
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i]!;
     if (a === "--entry") entry = argv[++i];
     else if (a === "--out") out = argv[++i];
     else if (a === "--timeout") timeoutSec = Number(argv[++i]);
     else if (a === "--no-counterexample") counterexample = false;
+    else if (a === "--bound") {
+      const spec = argv[++i]!;
+      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(-?\d+)\.\.(-?\d+)$/.exec(spec);
+      if (!m) {
+        console.error(`--bound expects PARAM=LO..HI (got '${spec}')`);
+        return 1;
+      }
+      bounds[m[1]!] = { lo: Number(m[2]), hi: Number(m[3]) };
+    }
     else positional.push(a);
   }
   if (positional.length !== 2) {
@@ -70,6 +80,7 @@ export function proveMain(argv: string[]): number {
       leanCwd: cwd,
       outFile: outPath,
       counterexample,
+      bounds: Object.keys(bounds).length ? bounds : undefined,
       onStart: ({ totalAttempts, oldLeanName, newLeanName }) => {
         console.log(`reproof: proving ${oldLeanName} = ${newLeanName} (${totalAttempts} proof attempts, ${timeoutSec}s each)`);
       },

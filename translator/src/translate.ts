@@ -618,6 +618,44 @@ export function translateSource(
       if (terms.length === 0) return { code: `""`, type: "String" };
       return { code: terms.reduce((acc, t) => `(${acc} ++ ${t})`), type: "String" };
     }
+    if (ts.isObjectLiteralExpression(expr)) {
+      if (expr.properties.length === 0) return fail(expr, "empty object literals are not supported");
+      const entries: { keyCode: string; value: TypedExpr }[] = [];
+      let keyType: "Int" | "String" | undefined;
+      let valType: LeanType | undefined;
+      for (const prop of expr.properties) {
+        if (!ts.isPropertyAssignment(prop)) return fail(prop, "object literals need plain 'key: value' properties (no shorthand/methods/spread)");
+        const nameNode = prop.name;
+        let keyCode: string;
+        let kt: "Int" | "String";
+        if (ts.isNumericLiteral(nameNode)) {
+          const kv = Number(nameNode.text);
+          if (!Number.isInteger(kv)) return fail(nameNode, "object numeric keys must be integers");
+          kt = "Int";
+          keyCode = `${kv}`;
+        } else if (ts.isStringLiteral(nameNode)) {
+          kt = "String";
+          keyCode = JSON.stringify(nameNode.text);
+        } else {
+          return fail(nameNode, "object keys must be numeric or string literals");
+        }
+        if (keyType === undefined) keyType = kt;
+        else if (keyType !== kt) return fail(prop, "object keys must be all numeric or all strings");
+        const v = transExpr(prop.initializer, env);
+        if (valType === undefined) valType = v.type;
+        else if (!sameLeanType(valType, v.type)) return fail(prop, "object literal values must all have the same type");
+        entries.push({ keyCode, value: v });
+      }
+      const vt = valType!;
+      const dflt = vt === "String" ? `""` : vt === "Int" ? "0" : vt === "Bool" ? "false" : undefined;
+      if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(vt)} are not supported (no out-of-bounds default)`);
+      const kvName = freshVar("objKey", env);
+      let code = dflt;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        code = `(if (decide (${kvName} = ${entries[i]!.keyCode})) then ${entries[i]!.value.code} else ${code})`;
+      }
+      return { code: `(fun (${kvName} : ${keyType}) => ${code})`, type: funType(keyType!, vt) };
+    }
     if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return transLambda(expr, env);
     if (ts.isArrayLiteralExpression(expr)) {
       if (expr.elements.length === 0) return fail(expr, "empty array literals are not supported (the element type cannot be inferred)");
@@ -634,23 +672,42 @@ export function translateSource(
       return { code, type: t };
     }
     if (ts.isElementAccessExpression(expr)) {
-      if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "tuple indexing needs a numeric literal index like d[0]");
-      const idx = Number(expr.argumentExpression.text);
-      if (!Number.isInteger(idx) || idx < 0) return fail(expr, `tuple index must be a non-negative integer (got ${expr.argumentExpression.getText(sf)})`);
       const obj = transExpr(expr.expression, env);
-      if (isListType(obj.type)) return fail(expr, "indexing a list is not supported; model fixed-size records as tuples");
-      const proj = (code: string, ty: LeanType, i: number, depth: number): TypedExpr | undefined => {
-        if (i === 0) {
-          if (typeof ty !== "string" && ty.kind === "prod") return { code: `(${code}.1)`, type: ty.fst };
-          // The final component itself, reached via .2 steps: (A × B) index 1 is B.
-          return depth > 0 ? { code, type: ty } : undefined;
-        }
-        if (typeof ty === "string" || ty.kind !== "prod") return undefined;
-        return proj(`(${code}.2)`, ty.snd, i - 1, depth + 1);
-      };
-      const r = proj(obj.code, obj.type, idx, 0);
-      if (!r) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(obj.type)}`);
-      return r;
+      if (isProdType(obj.type)) {
+        if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "tuple indexing needs a numeric literal index like d[0]");
+        const idx = Number(expr.argumentExpression.text);
+        if (!Number.isInteger(idx) || idx < 0) return fail(expr, `tuple index must be a non-negative integer (got ${expr.argumentExpression.getText(sf)})`);
+        const proj = (code: string, ty: LeanType, i: number, depth: number): TypedExpr | undefined => {
+          if (i === 0) {
+            if (typeof ty !== "string" && ty.kind === "prod") return { code: `(${code}.1)`, type: ty.fst };
+            // The final component itself, reached via .2 steps: (A × B) index 1 is B.
+            return depth > 0 ? { code, type: ty } : undefined;
+          }
+          if (typeof ty === "string" || ty.kind !== "prod") return undefined;
+          return proj(`(${code}.2)`, ty.snd, i - 1, depth + 1);
+        };
+        const r = proj(obj.code, obj.type, idx, 0);
+        if (!r) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(obj.type)}`);
+        return r;
+      }
+      if (isListType(obj.type)) {
+        const idxT = transExpr(expr.argumentExpression, env);
+        if (idxT.type !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxT.type)})`);
+        const elem = obj.type.elem;
+        const dflt = elem === "String" ? `""` : elem === "Int" ? "0" : elem === "Bool" ? "false" : undefined;
+        if (dflt === undefined) return fail(expr, `indexing a list of ${leanTypeCode(elem)} is not supported (no out-of-bounds default; JS gives undefined)`);
+        return {
+          code: `(tsListGetD ${obj.code} ${idxT.code} ${dflt})`,
+          type: elem,
+        };
+      }
+      if (isFunType(obj.type)) {
+        // Indexing a finite-map object literal (modelled as a function).
+        const idxT = transExpr(expr.argumentExpression, env);
+        if (!sameLeanType(idxT.type, obj.type.dom)) return fail(expr.argumentExpression, `index must be ${leanTypeCode(obj.type.dom)} for this object type (got ${leanTypeCode(idxT.type)})`);
+        return { code: `(${obj.code} ${idxT.code})`, type: obj.type.cod };
+      }
+      return fail(expr, `indexing a value of type ${leanTypeCode(obj.type)} is not supported`);
     }
     if (ts.isPropertyAccessExpression(expr)) {
       return fail(expr, "property access is not supported; model objects as tuples and use index access like d[0]");
@@ -658,14 +715,28 @@ export function translateSource(
     return fail(expr, "unsupported expression in v1 subset");
   };
 
+  const literalIntValue = (node: ts.Expression): number | undefined => {
+    if (ts.isNumericLiteral(node)) {
+      const v = Number(node.text);
+      return Number.isInteger(v) ? v : undefined;
+    }
+    if (ts.isParenthesizedExpression(node)) return literalIntValue(node.expression);
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
+      const v = literalIntValue(node.operand);
+      return v === undefined ? undefined : -v;
+    }
+    if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.PlusToken) return literalIntValue(node.operand);
+    return undefined;
+  };
+
   const transBinary = (expr: ts.BinaryExpression, env: Map<string, LeanType>): TypedExpr => {
     const op = expr.operatorToken.kind;
     const splitOps: [ts.SyntaxKind, string][] = [
-      [ts.SyntaxKind.SlashToken, "/"], [ts.SyntaxKind.PercentToken, "%"],
+      [ts.SyntaxKind.SlashToken, "/"],
       [ts.SyntaxKind.AsteriskAsteriskToken, "**"],
     ];
     for (const [kind, text] of splitOps) {
-      if (op === kind) fail(expr, `'${text}' is not in v1: JS division/remainder/exponent semantics vs Lean's differ on negatives and need dedicated lemmas (roadmap)`);
+      if (op === kind) fail(expr, `'${text}' is not in the subset: JS ${text === "/" ? "division" : "exponent"} semantics differ from Lean's and need dedicated modelling (roadmap)`);
     }
     const l = transExpr(expr.left, env);
     const r = transExpr(expr.right, env);
@@ -681,6 +752,13 @@ export function translateSource(
         needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
       case ts.SyntaxKind.MinusToken: needInt("'-'"); return { code: `(${l.code} - ${r.code})`, type: "Int" };
       case ts.SyntaxKind.AsteriskToken: needInt("'*'"); return { code: `(${l.code} * ${r.code})`, type: "Int" };
+      case ts.SyntaxKind.PercentToken: {
+        needInt("'%'");
+        const dv = literalIntValue(expr.right);
+        if (dv === undefined) return fail(expr.right, "'%' needs a nonzero integer-literal divisor in the subset (modelled by tsRem with JS sign-of-dividend semantics)");
+        if (dv === 0) return fail(expr.right, "'% 0' is NaN in JS and outside the Int model");
+        return { code: `(tsRem ${l.code} ${r.code})`, type: "Int" };
+      }
       case ts.SyntaxKind.LessThanToken: needInt("'<'"); return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
       case ts.SyntaxKind.LessThanEqualsToken: needInt("'<='"); return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
       case ts.SyntaxKind.GreaterThanToken: needInt("'>'"); return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
@@ -695,8 +773,12 @@ export function translateSource(
         if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
         if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
         return { code: `(decide (${l.code} ≠ ${r.code}))`, type: "Bool" };
-      case ts.SyntaxKind.AmpersandAmpersandToken: needBool("'&&'"); return { code: `(${l.code} && ${r.code})`, type: "Bool" };
-      case ts.SyntaxKind.BarBarToken: needBool("'||'"); return { code: `(${l.code} || ${r.code})`, type: "Bool" };
+      case ts.SyntaxKind.AmpersandAmpersandToken:
+        if (l.type === "String" && r.type === "String") return { code: `(if (decide (${l.code} = "")) then ${l.code} else ${r.code})`, type: "String" };
+        needBool("'&&'"); return { code: `(${l.code} && ${r.code})`, type: "Bool" };
+      case ts.SyntaxKind.BarBarToken:
+        if (l.type === "String" && r.type === "String") return { code: `(if (decide (${l.code} = "")) then ${r.code} else ${l.code})`, type: "String" };
+        needBool("'||'"); return { code: `(${l.code} || ${r.code})`, type: "Bool" };
       default:
         return fail(expr, `unsupported binary operator '${expr.operatorToken.getText(sf)}'`);
     }

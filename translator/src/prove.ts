@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
-import { buildLeanFile, proofCandidates, runLean } from "./proof.js";
+import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
 import { TranslateError, leanTypeCode, sameLeanType, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
 
 export type Verdict = "proven" | "refuted" | "inconclusive" | "unsupported";
@@ -28,6 +28,9 @@ export interface ProveOptions {
   /** If set, (over)write each attempt's Lean file here. Otherwise a temp file is used. */
   outFile?: string;
   counterexample: boolean;
+  /** Bounded-domain hypotheses by before-file parameter name, e.g.
+   *  { day: { lo: 1, hi: 31 } } proves ∀ day, 1 ≤ day ≤ 31 → old = new. */
+  bounds?: Record<string, { lo: number; hi: number }>;
   onStart?: (info: { totalAttempts: number; oldLeanName: string; newLeanName: string }) => void;
   onAttemptFailed?: (info: { attempt: number; totalAttempts: number; proofBody: string }) => void;
 }
@@ -77,7 +80,27 @@ export function provePair(
     };
   }
 
-  const candidates = proofCandidates(oldUnit, newUnit);
+  const bounds: ParamBound[] = [];
+  if (opts.bounds) {
+    for (const [tsName, b] of Object.entries(opts.bounds)) {
+      const p = o.params.find((pp) => pp.tsName === tsName);
+      if (!p) {
+        return { verdict: "unsupported", detail: `--bound refers to unknown entry parameter '${tsName}' (before-file params: ${o.params.map((pp) => pp.tsName).join(", ") || "none"})`, oldUnit, newUnit };
+      }
+      if (p.type !== "Int") {
+        return { verdict: "unsupported", detail: `--bound parameter '${tsName}' must be a number parameter`, oldUnit, newUnit };
+      }
+      if (!Number.isInteger(b.lo) || !Number.isInteger(b.hi) || b.lo > b.hi) {
+        return { verdict: "unsupported", detail: `--bound for '${tsName}' must be an integer range LO..HI with LO ≤ HI`, oldUnit, newUnit };
+      }
+      if (b.hi - b.lo > 4096) {
+        return { verdict: "unsupported", detail: `--bound range for '${tsName}' is too large (max span 4096)`, oldUnit, newUnit };
+      }
+      bounds.push({ leanName: p.leanName, lo: b.lo, hi: b.hi });
+    }
+  }
+
+  const candidates = proofCandidates(oldUnit, newUnit, bounds);
   opts.onStart?.({ totalAttempts: candidates.length, oldLeanName: o.leanName, newLeanName: n.leanName });
 
   const tmpDir = opts.outFile ? undefined : mkdtempSync(join(tmpdir(), "reproof-"));
@@ -85,12 +108,12 @@ export function provePair(
   try {
     for (const [i, proofBody] of candidates.entries()) {
       mkdirSync(dirname(leanFile), { recursive: true });
-      writeFileSync(leanFile, buildLeanFile(oldUnit, newUnit, proofBody));
+      writeFileSync(leanFile, buildLeanFile(oldUnit, newUnit, proofBody, bounds));
       const run = runLean(leanFile, opts.leanCwd, opts.timeoutMs);
       if (run.ok) {
         return {
           verdict: "proven",
-          detail: `∀ ${o.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ") || "(no arguments)"}, ${o.leanName} = ${n.leanName}`,
+          detail: `∀ ${o.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ") || "(no arguments)"}${bounds.map((b) => `, ${b.lo} ≤ ${b.leanName} ≤ ${b.hi}`).join("")}, ${o.leanName} = ${n.leanName}`,
           proofBody,
           attempt: i + 1,
           totalAttempts: candidates.length,
@@ -110,7 +133,8 @@ export function provePair(
         beforeText, afterText, beforeName, afterName,
         oldUnit.functions.map((f) => f.tsName),
         newUnit.functions.map((f) => f.tsName),
-        entry, o.params,
+        entry, o.params, undefined,
+        o.params.map((p) => opts.bounds?.[p.tsName]),
       );
       if (cx) {
         return { verdict: "refuted", detail: "counterexample found", counterexample: cx, totalAttempts: candidates.length, oldUnit, newUnit };
