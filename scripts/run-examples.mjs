@@ -34,6 +34,12 @@ const cases = [
   { dir: "23-night-end-inline", entry: "isNight", expect: 0 },
   { dir: "24-countby-dedup", entry: "trio", expect: 0 },
   { dir: "25-letin-to-consts", entry: "approxEq", expect: 0 },
+  { dir: "26-chord-bumpstat", entry: "bumpedStats", expect: 0 },
+  { dir: "27-chord-legacy-level", entry: "legacyLevels", expect: 0 },
+  { dir: "28-chord-storage-helpers", entry: "storageShapes", expect: 0 },
+  { dir: "29-chord-rolling-reuse", entry: "rollingReuse", expect: 0 },
+  { dir: "30-chord-rank-table", entry: "rankTitleBadge", expect: 0 },
+  { dir: "31-chord-bonus-getters", entry: "bonusAndTops", expect: 0 },
 ];
 
 let failures = 0;

@@ -16,7 +16,8 @@
 //     + - * ! unary -, comparisons, equality, && ||, ternary, calls to
 //     sibling functions, calls to imported library functions (semantics
 //     inferred by execution, see above), tuple/list literals and tuple
-//     indexing, template literals, .toString() / .padStart(), and sibling
+//     indexing, template literals, .toString() / .padStart() / .map() /
+//     .filter() / .find() / .slice(), .length on strings/lists, and sibling
 //     functions passed as values
 //   - no mutation, closures/lambdas as values, recursion, floats, /, %,
 //     general arrays/objects as variables
@@ -58,6 +59,8 @@ export interface TranslatedUnit {
   prefix: string;
   /** Functions in dependency (callee-first) emission order. */
   functions: FnMeta[];
+  /** Lean names of top-level literal tables (consts), in declaration order. */
+  consts: string[];
   entry: FnMeta;
   defsCode: string;
 }
@@ -284,6 +287,22 @@ export function translateSource(
       const cand = `${base}${++libCounter}`;
       if (!env.has(cand) && !fnLikes.has(cand) && !imports.has(cand)) return cand;
     }
+  };
+
+  // Out-of-bounds / not-found default for a value type (the subset's analogue
+  // of JS `undefined`): componentwise defaults for tuples and lists. Function
+  // types have no default and fail loudly at the use site.
+  const defaultCode = (t: LeanType): string | undefined => {
+    if (t === "Int") return "0";
+    if (t === "Bool") return "false";
+    if (t === "String") return `""`;
+    if (isProdType(t)) {
+      const a = defaultCode(t.fst);
+      const b = defaultCode(t.snd);
+      return a !== undefined && b !== undefined ? `(${a}, ${b})` : undefined;
+    }
+    if (isListType(t)) return "[]";
+    return undefined;
   };
 
   interface TermCtx {
@@ -554,6 +573,43 @@ export function translateSource(
           }
           return { code: `(List.map ${cbCode} ${recv.code})`, type: listType(cbCod) };
         }
+        if (prop === "filter" || prop === "find") {
+          if (expr.arguments.length !== 1) fail(expr, `${prop}() takes exactly 1 argument (the predicate)`);
+          const recv = transExpr(objNode, env);
+          if (!isListType(recv.type)) return fail(objNode, `.${prop} needs a list receiver (got ${leanTypeCode(recv.type)})`);
+          const elem = recv.type.elem;
+          const cbNode = expr.arguments[0]!;
+          let cbCode: string;
+          let cbCod: LeanType;
+          if (ts.isArrowFunction(cbNode) || ts.isFunctionExpression(cbNode)) {
+            if (cbNode.parameters.length > 1) fail(cbNode, `.${prop}() callbacks with more than 1 parameter are not supported`);
+            if (cbNode.parameters.length === 0) {
+              const body = ts.isBlock(cbNode.body) ? transStmts(cbNode.body.statements, env) : transExpr(cbNode.body, env);
+              const v = freshVar("predElem", env);
+              cbCode = `(fun (${v} : ${leanTypeCode(elem)}) => ${body.code})`;
+              cbCod = body.type;
+            } else {
+              const p0 = cbNode.parameters[0]!;
+              const pName = asIdent(p0.name, p0, `.${prop}() callback parameter must be a plain identifier`);
+              const cb = transLambda(cbNode, env, new Map([[pName.text, elem]]));
+              cbCode = cb.code;
+              cbCod = (cb.type as FunLeanType).cod;
+            }
+          } else {
+            const cb = transExpr(cbNode, env);
+            if (!isFunType(cb.type)) return fail(cbNode, `.${prop}() predicate must be a function (got ${leanTypeCode(cb.type)})`);
+            if (!sameLeanType(cb.type.dom, elem)) return fail(cbNode, `.${prop}() predicate must accept ${leanTypeCode(elem)} (got ${leanTypeCode(cb.type.dom)})`);
+            cbCode = cb.code;
+            cbCod = cb.type.cod;
+          }
+          if (cbCod !== "Bool") return fail(expr.arguments[0]!, `.${prop}() predicate must return boolean (got ${leanTypeCode(cbCod)}); JS truthiness is not modelled`);
+          if (prop === "filter") {
+            return { code: `(List.filter ${cbCode} ${recv.code})`, type: recv.type };
+          }
+          const dflt = defaultCode(elem);
+          if (dflt === undefined) return fail(expr, `.find() over elements of type ${leanTypeCode(elem)} is not supported (no not-found default; JS gives undefined)`);
+          return { code: `(tsListFindD ${cbCode} ${recv.code} ${dflt})`, type: elem };
+        }
         if (prop === "slice") {
           if (expr.arguments.length < 1 || expr.arguments.length > 2) fail(expr, `slice takes 1 or 2 arguments (start[, stop]), got ${expr.arguments.length}`);
           const recv = transExpr(objNode, env);
@@ -571,7 +627,7 @@ export function translateSource(
           if (isListType(recv.type)) return { code: `(tsListSlice ${recv.code} ${start.code} ${endCode})`, type: recv.type };
           return fail(objNode, `slice needs a string or list receiver (got ${leanTypeCode(recv.type)})`);
         }
-        return fail(expr, `method '.${prop}()' is not supported in the subset (supported: toString(), padStart(), map(), slice())`);
+        return fail(expr, `method '.${prop}()' is not supported in the subset (supported: toString(), padStart(), map(), filter(), find(), slice())`);
       }
       const calleeName = ts.isIdentifier(expr.expression) ? expr.expression.text : undefined;
       // Imported library functions (not shadowed locally): infer their
@@ -647,7 +703,7 @@ export function translateSource(
         entries.push({ keyCode, value: v });
       }
       const vt = valType!;
-      const dflt = vt === "String" ? `""` : vt === "Int" ? "0" : vt === "Bool" ? "false" : undefined;
+      const dflt = defaultCode(vt);
       if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(vt)} are not supported (no out-of-bounds default)`);
       const kvName = freshVar("objKey", env);
       let code = dflt;
@@ -694,7 +750,7 @@ export function translateSource(
         const idxT = transExpr(expr.argumentExpression, env);
         if (idxT.type !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxT.type)})`);
         const elem = obj.type.elem;
-        const dflt = elem === "String" ? `""` : elem === "Int" ? "0" : elem === "Bool" ? "false" : undefined;
+        const dflt = defaultCode(elem);
         if (dflt === undefined) return fail(expr, `indexing a list of ${leanTypeCode(elem)} is not supported (no out-of-bounds default; JS gives undefined)`);
         return {
           code: `(tsListGetD ${obj.code} ${idxT.code} ${dflt})`,
@@ -710,7 +766,14 @@ export function translateSource(
       return fail(expr, `indexing a value of type ${leanTypeCode(obj.type)} is not supported`);
     }
     if (ts.isPropertyAccessExpression(expr)) {
-      return fail(expr, "property access is not supported; model objects as tuples and use index access like d[0]");
+      if (expr.name.text === "length") {
+        const recv = transExpr(expr.expression, env);
+        if (recv.type === "String" || isListType(recv.type)) {
+          return { code: `(${recv.code}.length : Int)`, type: "Int" };
+        }
+        return fail(expr, `.length is supported on strings and lists (got ${leanTypeCode(recv.type)})`);
+      }
+      return fail(expr, "property access is not supported; model objects as tuples and use index access like d[0] (.length on strings/lists is supported)");
     }
     return fail(expr, "unsupported expression in v1 subset");
   };
@@ -842,6 +905,7 @@ export function translateSource(
     return false;
   };
   const globalDefs: string[] = [];
+  const constLeanNames: string[] = [];
   for (const gd of globalDecls) {
     if (globals.has(gd.name)) fail(gd.node, `duplicate top-level const '${gd.name}'`);
     if (fnLikes.has(gd.name)) fail(gd.node, `'${gd.name}' is both a function and a top-level const`);
@@ -857,6 +921,7 @@ export function translateSource(
     const t = annotated ?? initT.type;
     if (isFunType(t)) fail(gd.node, `top-level const '${gd.name}' cannot hold a function`);
     globals.set(gd.name, { type: t });
+    constLeanNames.push(`${prefix}${leanIdent(gd.name)}`);
     globalDefs.push(`def ${prefix}${leanIdent(gd.name)} : ${leanTypeCode(t)} := ${initT.code}`);
   }
 
@@ -884,6 +949,7 @@ export function translateSource(
   return {
     prefix,
     functions,
+    consts: constLeanNames,
     entry: functions.find((f) => f.tsName === entryName)!,
     defsCode: [...globalDefs, ...defs].join("\n\n"),
   };

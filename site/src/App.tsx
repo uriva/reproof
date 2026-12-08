@@ -667,7 +667,8 @@ export function App() {
             ))}
           </div>
           <p className="text-xs text-neutral-400 dark:text-neutral-500 leading-relaxed">
-            Eleven worked examples — rename, extract/inline, reorder, De Morgan, a refuted behaviour change — live in
+            Thirty-one worked examples — rename, extract/inline, reorder, De Morgan, a refuted behaviour change, real
+            extractions from time-utils, silly-nlp and chord-ear — live in
             the{" "}
             <a
               href={`${GITHUB_URL}/tree/main/examples`}
