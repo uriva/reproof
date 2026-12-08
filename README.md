@@ -163,6 +163,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `18-last-weekday-delta` | inline wrap-around → adjust-on-delta | `grind` (∀ Int) |
 | `19-weekday-skeleton` | duplicated weekday skeleton → shared `shiftedWeekday` | `grind`, ∀ `dowOf`/`dayStart` functions (hermetic) |
 | `20-ordinal-suffix` | private ordinal copy → shared `getOrdinalSuffix` | bounded `rfl`, ∀ day ∈ 1..31 (`--bound`) |
+| `21-end-of-year` | raw `Temporal.from` object → `humanTimeToTimestamp` | `rfl`, ∀ `tzStrOf`/`yearOf`/`fromEpoch` (hermetic); extraction assumes omitted time fields default to 0 (Temporal spec) |
 
 ## Why Lean?
 
