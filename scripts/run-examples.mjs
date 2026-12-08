@@ -30,6 +30,7 @@ const cases = [
   { dir: "19-weekday-skeleton", entry: "weekdays", expect: 0 },
   { dir: "20-ordinal-suffix", entry: "suffixes", expect: 0, bound: "day=1..31" },
   { dir: "21-end-of-year", entry: "endOfYear", expect: 0 },
+  { dir: "22-daystart-reuse", entry: "dayStarts", expect: 0 },
 ];
 
 let failures = 0;
