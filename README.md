@@ -86,6 +86,47 @@ theorem old_combine_equiv_new_combine : ∀ (x : Int) (y : Int), old_combine x y
 
 Exit `3` is deliberately not `0`: absence of a found proof (or of a found counterexample) is not evidence either way. Raise `--timeout` (seconds per proof attempt) before concluding anything.
 
+## CI policy gate: `reproof check`
+
+The single-pair command answers "is *this* change a refactor?". `reproof check` turns that into a **repo policy** enforced in CI — for example: *anyone may land a proven refactor, but only listed authors may land a behaviour change*:
+
+```jsonc
+// reproof.config.json
+{
+  "version": 1,
+  "checks": [
+    {
+      "path": "src/pricing.ts",            // watched file (repo-relative)
+      "entry": "price",                    // function that must stay equivalent
+      "allowedNonRefactorAuthors": ["uriva", "maintainers-*", "bot@ci.example"]
+    }
+  ]
+}
+```
+
+```bash
+reproof check --base <pr-base-sha> --author <pr-author-login>
+# ✓ src/pricing.ts (price): proven pure refactor — allowed for anyone (...)
+# ✓ src/pricing.ts (price): behaviour change by uriva, who is in allowedNonRefactorAuthors. ...
+# ✗ src/pricing.ts (price): POLICY VIOLATION — behaviour change by mallory, who is not in ...
+```
+
+`--base` is read with `git show <base>:<path>`; unchanged files are skipped, new/deleted files count as behaviour changes, and unproven changes (inconclusive / outside the subset) are treated as non-refactors unless a check sets `"allowInconclusive": true`. Author matching is case-insensitive, supports `*` wildcards, and matches against `--author` and `--author-email`. Exits `0` (all policies satisfied), `2` (policy violated — CI fails), or `1` (config/git error).
+
+Minimal GitHub Actions wiring (full guide: [reproof.uriv.me](https://reproof.uriv.me)):
+
+```yaml
+- uses: actions/checkout@v5
+  with: { fetch-depth: 0 }
+- run: npm ci
+- env:
+    BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+  run: npx reproof check --base "$BASE_SHA" --author "$PR_AUTHOR"
+```
+
+Tip: protect `reproof.config.json` itself with CODEOWNERS/review — anyone who can edit the policy can add themselves to it. Install in your repo with `npm install -D github:uriva/reproof` and commit the lockfile.
+
 ## The v1 subset — and what "proven" means
 
 Proving equivalence of *arbitrary* TypeScript would mean formalising all of JavaScript. `reproof` instead defines a small, honest subset and proves equivalence *for that subset's semantics*:
@@ -131,10 +172,15 @@ Definitions in Lean are executable programs, so the same `def`s that get proved 
 translator/src/
   translate.ts       TS AST (supported subset) -> Lean defs, with type checking
   proof.ts           Lean file generation + tactic-candidate search via `lean`
+  prove.ts           shared core: classify a pair as proven/refuted/inconclusive/unsupported
   counterexample.ts  JS evaluation search for a refuting input
+  policy.ts          reproof.config.json parsing + author matching
+  check.ts           `reproof check`: the CI policy gate over a git base
   cli.ts             command-line interface and exit codes
 examples/            before.ts / after.ts pairs (see table above)
 scripts/run-examples.mjs   test runner: asserts each example's exit code
+scripts/run-policy-checks.mjs  integration test for `reproof check` (throwaway git repo)
+site/                landing page for reproof.uriv.me (Vite + React, noauth-style)
 Reproof.lean         tiny hand-written Lean library (the proofs are generated)
 generated/           per-run generated .lean files (gitignored)
 ```
@@ -144,7 +190,9 @@ generated/           per-run generated .lean files (gitignored)
 ```bash
 npm install
 npm run typecheck        # tsc over the translator
+npm run build            # compile translator -> dist/ (the `reproof` bin)
 npm run test:examples    # Lean proofs + refutations for all examples
+npm run test:policy      # `reproof check` policy scenarios in a temp git repo
 export PATH="$HOME/.elan/bin:$PATH" && lake build   # checks Reproof.lean
 ```
 

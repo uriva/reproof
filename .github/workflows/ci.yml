@@ -32,3 +32,13 @@ jobs:
 
       - name: Run all examples (proofs, refutation, rejection)
         run: npm run test:examples
+
+      - name: Run CI policy-gate scenarios
+        run: npm run test:policy
+
+      - name: Typecheck and build the landing site
+        working-directory: site
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build

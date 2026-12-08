@@ -1,0 +1,129 @@
+// Shared proving core: classify a (before, after, entry) triple as
+// proven | refuted | inconclusive | unsupported. Used by both the
+// single-pair CLI and the CI policy checker (`reproof check`).
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { findCounterexample, type Counterexample } from "./counterexample.js";
+import { buildLeanFile, proofCandidates, runLean } from "./proof.js";
+import { TranslateError, translateSource, type TranslatedUnit } from "./translate.js";
+
+export type Verdict = "proven" | "refuted" | "inconclusive" | "unsupported";
+
+export interface ProveResult {
+  verdict: Verdict;
+  /** Human-readable explanation (counterexample, signature change, error, ...). */
+  detail: string;
+  proofBody?: string;
+  attempt?: number;
+  totalAttempts?: number;
+  counterexample?: Counterexample | null;
+  oldUnit?: TranslatedUnit;
+  newUnit?: TranslatedUnit;
+}
+
+export interface ProveOptions {
+  timeoutMs: number;
+  leanCwd: string;
+  /** If set, (over)write each attempt's Lean file here. Otherwise a temp file is used. */
+  outFile?: string;
+  counterexample: boolean;
+  onStart?: (info: { totalAttempts: number; oldLeanName: string; newLeanName: string }) => void;
+  onAttemptFailed?: (info: { attempt: number; totalAttempts: number; proofBody: string }) => void;
+}
+
+export function findLeanCwd(start: string): string {
+  let dir = resolve(start);
+  for (;;) {
+    if (existsSync(join(dir, "lean-toolchain")) || existsSync(join(dir, "lakefile.lean"))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) return resolve(start);
+    dir = parent;
+  }
+}
+
+export function provePair(
+  beforeText: string,
+  afterText: string,
+  beforeName: string,
+  afterName: string,
+  entry: string,
+  opts: ProveOptions,
+): ProveResult {
+  let oldUnit: TranslatedUnit;
+  let newUnit: TranslatedUnit;
+  try {
+    oldUnit = translateSource(beforeText, beforeName, "old_", entry);
+    newUnit = translateSource(afterText, afterName, "new_", entry);
+  } catch (e) {
+    if (e instanceof TranslateError) return { verdict: "unsupported", detail: e.message };
+    throw e;
+  }
+
+  const o = oldUnit.entry;
+  const n = newUnit.entry;
+  const sigOf = (params: { type: string }[], ret: string) => `(${params.map((p) => p.type).join(", ")}) => ${ret}`;
+  if (
+    o.params.length !== n.params.length ||
+    o.params.some((p, i) => p.type !== n.params[i]!.type) ||
+    o.returnType !== n.returnType
+  ) {
+    return {
+      verdict: "refuted",
+      detail:
+        `the signature of '${entry}' changed\n  before: ${sigOf(o.params, o.returnType)}\n  after:  ${sigOf(n.params, n.returnType)}`,
+      oldUnit,
+      newUnit,
+    };
+  }
+
+  const candidates = proofCandidates(oldUnit, newUnit);
+  opts.onStart?.({ totalAttempts: candidates.length, oldLeanName: o.leanName, newLeanName: n.leanName });
+
+  const tmpDir = opts.outFile ? undefined : mkdtempSync(join(tmpdir(), "reproof-"));
+  const leanFile = opts.outFile ?? join(tmpDir!, "Proof.lean");
+  try {
+    for (const [i, proofBody] of candidates.entries()) {
+      mkdirSync(dirname(leanFile), { recursive: true });
+      writeFileSync(leanFile, buildLeanFile(oldUnit, newUnit, proofBody));
+      const run = runLean(leanFile, opts.leanCwd, opts.timeoutMs);
+      if (run.ok) {
+        return {
+          verdict: "proven",
+          detail: `∀ ${o.params.map((p) => `(${p.leanName} : ${p.type})`).join(" ") || "(no arguments)"}, ${o.leanName} = ${n.leanName}`,
+          proofBody,
+          attempt: i + 1,
+          totalAttempts: candidates.length,
+          oldUnit,
+          newUnit,
+        };
+      }
+      opts.onAttemptFailed?.({ attempt: i + 1, totalAttempts: candidates.length, proofBody });
+    }
+  } finally {
+    if (tmpDir) rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  if (opts.counterexample) {
+    try {
+      const cx = findCounterexample(
+        beforeText, afterText, beforeName, afterName,
+        oldUnit.functions.map((f) => f.tsName),
+        newUnit.functions.map((f) => f.tsName),
+        entry, o.params,
+      );
+      if (cx) {
+        return { verdict: "refuted", detail: "counterexample found", counterexample: cx, totalAttempts: candidates.length, oldUnit, newUnit };
+      }
+    } catch {
+      // Evaluation failed (e.g. the JS throws): fall through to inconclusive.
+    }
+  }
+  return {
+    verdict: "inconclusive",
+    detail: "no proof found, and no counterexample in the searched domain",
+    totalAttempts: candidates.length,
+    oldUnit,
+    newUnit,
+  };
+}

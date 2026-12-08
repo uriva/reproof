@@ -4,11 +4,14 @@
   "description": "Prove a TypeScript commit is a pure refactor by translating a pure TS subset to Lean and checking semantic equivalence.",
   "type": "module",
   "bin": {
-    "reproof": "./translator/src/cli.ts"
+    "reproof": "./dist/cli.js"
   },
   "scripts": {
     "prove": "tsx translator/src/cli.ts",
+    "build": "tsc -p translator/tsconfig.json",
+    "prepare": "tsc -p translator/tsconfig.json",
     "test:examples": "node scripts/run-examples.mjs",
+    "test:policy": "node scripts/run-policy-checks.mjs",
     "typecheck": "tsc --noEmit -p translator/tsconfig.json"
   },
   "engines": {

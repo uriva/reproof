@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("reproof-theme");
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var isDark = saved === "dark" || (saved !== "light" && prefersDark);
+          document.documentElement.classList.toggle("dark", isDark);
+          document.documentElement.style.colorScheme = isDark ? "dark" : "light";
+        } catch (e) {}
+      })();
+    </script>
+    <title>Reproof — Don't trust the commit message. Re-prove it.</title>
+    <link rel="canonical" href="https://reproof.uriv.me/" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0a0a0a" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta
+      name="description"
+      content="Reproof verifies that a TypeScript commit is a pure refactor — formally, in Lean — and lets you enforce authorship policies in CI/CD: anyone may refactor, only listed authors may change behaviour."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Reproof" />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:url" content="https://reproof.uriv.me/" />
+    <meta
+      property="og:title"
+      content="Reproof — Don't trust the commit message. Re-prove it."
+    />
+    <meta
+      property="og:description"
+      content="Prove a TypeScript commit is a pure refactor in Lean, then gate CI/CD on it: anyone may refactor, only listed authors may change behaviour."
+    />
+    <meta property="og:image" content="https://reproof.uriv.me/og-image.png" />
+    <meta property="og:image:secure_url" content="https://reproof.uriv.me/og-image.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Reproof — Don't trust the commit message. Re-prove it."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:url" content="https://reproof.uriv.me/" />
+    <meta name="twitter:title" content="Reproof — Don't trust the commit message. Re-prove it." />
+    <meta
+      name="twitter:description"
+      content="Prove a TypeScript commit is a pure refactor in Lean, then gate CI/CD on it: anyone may refactor, only listed authors may change behaviour."
+    />
+    <meta name="twitter:image" content="https://reproof.uriv.me/og-image.png" />
+    <meta name="twitter:image:alt" content="Reproof — Don't trust the commit message. Re-prove it." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
