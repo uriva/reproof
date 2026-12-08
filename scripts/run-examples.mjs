@@ -40,6 +40,7 @@ const cases = [
   { dir: "29-chord-rolling-reuse", entry: "rollingReuse", expect: 0 },
   { dir: "30-chord-rank-table", entry: "rankTitleBadge", expect: 0 },
   { dir: "31-chord-bonus-getters", entry: "bonusAndTops", expect: 0 },
+  { dir: "32-majesty-damage-text", entry: "damageTexts", expect: 0 },
 ];
 
 let failures = 0;

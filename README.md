@@ -45,7 +45,7 @@ $ npm run prove -- examples/09-behaviour-change/before.ts examples/09-behaviour-
   bump(0): before = 1, after = 2
 ```
 
-Run the whole example suite (31 cases, ~60 s):
+Run the whole example suite (32 cases, ~60 s):
 
 ```bash
 npm run test:examples
@@ -174,6 +174,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `29-chord-rolling-reuse` | inline rolling-points block → `computeRollingAccuracyPoints` delegation (chord-ear) | `rfl`, ∀ rolling function at window 8; loop body moved verbatim by inspection (kernel header) |
 | `30-chord-rank-table` | rank if-chain → `RANK_TITLES` table + `.find` (chord-ear) | `simp`+`grind`, ∀ Int; table verbatim, not-found default modelled (kernel header) |
 | `31-chord-bonus-getters` | XP bonus if-chain → ternary; matrix const inlined in top-confusion getters (chord-ear) | `rfl`, ∀ streak/derived/compute functions |
+| `32-majesty-damage-text` | floating damage-text push ×9 → shared `addDamageText` helper (majesty-game) | `rfl`, ∀ id/argument functions; per-site arguments verbatim (kernel header) |
 
 ## Why Lean?
 
