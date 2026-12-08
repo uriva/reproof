@@ -633,7 +633,7 @@ export function App() {
             </h2>
             <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
               Proving equivalence of <em>all</em> of JavaScript would mean formalising JavaScript. Reproof instead
-              defines a small subset — pure functions over integers and booleans — and proves equivalence for that
+              defines a small subset — pure functions over integers, booleans, strings and tuples — and proves equivalence for that
               semantics. Inside the boundary the proof is machine-checked; outside it, reproof says so instead of
               guessing.
             </p>

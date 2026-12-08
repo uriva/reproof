@@ -1,19 +1,26 @@
 // Counterexample search: when no proof is found, a behaviour-changing commit
 // should usually be *refutable* by a concrete input. We transpile both TS
 // versions to JS, run them on a small deterministic domain (small integers
-// first, both booleans), and report the first input where they disagree.
-// Finding none proves nothing (the domain is finite) -- the CLI says so.
+// first, both booleans, a few strings and tuples), and report the first
+// input where they disagree. Finding none proves nothing (the domain is
+// finite) -- the CLI says so.
+//
+// Imports resolve to the real installed library code (libload.ts), the
+// same code the inference engine executes — never to reproof-side shims.
+import { dirname, resolve } from "node:path";
 import ts from "typescript";
+import { loadLibraryExports } from "./libload.js";
 import type { ParamMeta } from "./translate.js";
+import type { LeanType } from "./types.js";
 
 export interface Counterexample {
-  args: (number | boolean)[];
+  args: unknown[];
   oldValue: unknown;
   newValue: unknown;
   tried: number;
 }
 
-type AnyFn = (...args: (number | boolean)[]) => unknown;
+type AnyFn = (...args: unknown[]) => unknown;
 
 function loadFunctions(sourceText: string, fileName: string, names: string[]): Record<string, AnyFn> {
   const { outputText } = ts.transpileModule(sourceText, {
@@ -21,12 +28,43 @@ function loadFunctions(sourceText: string, fileName: string, names: string[]): R
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
   const mod: { exports: Record<string, AnyFn> } = { exports: {} };
-  const fn = new Function("module", "exports", `${outputText}\nmodule.exports = { ${names.join(", ")} };`);
-  fn(mod, mod.exports);
+  const fromDir = dirname(resolve(fileName));
+  const requireStub = (spec: string): unknown => loadLibraryExports(spec, fromDir);
+  const fn = new Function("module", "exports", "require", `${outputText}\nmodule.exports = { ${names.join(", ")} };`);
+  fn(mod, mod.exports, requireStub);
   return mod.exports;
 }
 
 const INT_DOMAIN = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10];
+const STRING_DOMAIN = ["", "0", "5", "05", "a", "ab", "aa", "hello", ":", "-1"];
+
+function domainFor(t: LeanType): unknown[] {
+  if (t === "Int") return INT_DOMAIN;
+  if (t === "Bool") return [false, true];
+  if (t === "String") return STRING_DOMAIN;
+  if (t.kind === "prod") {
+    const a = domainFor(t.fst);
+    const b = domainFor(t.snd);
+    const out: unknown[] = [];
+    for (const x of a) for (const y of b) out.push([x, y]);
+    return out.slice(0, 512);
+  }
+  if (t.kind === "list") {
+    const e = domainFor(t.elem).slice(0, 3);
+    const out: unknown[][] = [[], [e[0]], [e[0], e[1]], [e[0], e[1], e[2]]];
+    return out.filter((a) => a.every((x) => x !== undefined));
+  }
+  // Function-typed parameters cannot be annotated in the subset, so this is
+  // unreachable for entry points; return no values (search finds nothing).
+  return [];
+}
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) return JSON.stringify(a) === JSON.stringify(b);
+  return false;
+}
 
 export function findCounterexample(
   beforeText: string,
@@ -45,9 +83,9 @@ export function findCounterexample(
   const newFn = newFns[entry];
   if (!oldFn || !newFn) return null;
 
-  const domains = params.map((p) => (p.type === "Int" ? INT_DOMAIN : [false, true]));
+  const domains = params.map((p) => domainFor(p.type));
   let tried = 0;
-  const args: (number | boolean)[] = new Array(params.length);
+  const args: unknown[] = new Array(params.length);
 
   const visit = (i: number): Counterexample | null => {
     if (tried >= maxCombos) return null;
@@ -55,8 +93,7 @@ export function findCounterexample(
       tried += 1;
       const a = oldFn(...args);
       const b = newFn(...args);
-      const equal = a === b || (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b));
-      return equal ? null : { args: [...args], oldValue: a, newValue: b, tried };
+      return valuesEqual(a, b) ? null : { args: [...args], oldValue: a, newValue: b, tried };
     }
     for (const v of domains[i]!) {
       args[i] = v;
@@ -70,5 +107,5 @@ export function findCounterexample(
 }
 
 export function formatValue(v: unknown): string {
-  return typeof v === "string" ? JSON.stringify(v) : String(v);
+  return typeof v === "string" || Array.isArray(v) ? JSON.stringify(v) : String(v);
 }

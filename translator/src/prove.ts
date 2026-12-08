@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
 import { buildLeanFile, proofCandidates, runLean } from "./proof.js";
-import { TranslateError, translateSource, type TranslatedUnit } from "./translate.js";
+import { TranslateError, leanTypeCode, sameLeanType, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
 
 export type Verdict = "proven" | "refuted" | "inconclusive" | "unsupported";
 
@@ -62,11 +62,11 @@ export function provePair(
 
   const o = oldUnit.entry;
   const n = newUnit.entry;
-  const sigOf = (params: { type: string }[], ret: string) => `(${params.map((p) => p.type).join(", ")}) => ${ret}`;
+  const sigOf = (params: { type: LeanType }[], ret: LeanType) => `(${params.map((p) => leanTypeCode(p.type)).join(", ")}) => ${leanTypeCode(ret)}`;
   if (
     o.params.length !== n.params.length ||
-    o.params.some((p, i) => p.type !== n.params[i]!.type) ||
-    o.returnType !== n.returnType
+    o.params.some((p, i) => !sameLeanType(p.type, n.params[i]!.type)) ||
+    !sameLeanType(o.returnType, n.returnType)
   ) {
     return {
       verdict: "refuted",
@@ -90,7 +90,7 @@ export function provePair(
       if (run.ok) {
         return {
           verdict: "proven",
-          detail: `∀ ${o.params.map((p) => `(${p.leanName} : ${p.type})`).join(" ") || "(no arguments)"}, ${o.leanName} = ${n.leanName}`,
+          detail: `∀ ${o.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ") || "(no arguments)"}, ${o.leanName} = ${n.leanName}`,
           proofBody,
           attempt: i + 1,
           totalAttempts: candidates.length,

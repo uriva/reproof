@@ -20,6 +20,9 @@ const cases = [
   { dir: "09-behaviour-change", entry: "bump", expect: 2 },
   { dir: "10-expand-square", entry: "expandSquare", expect: 0 },
   { dir: "11-unsupported-modulo", entry: "even", expect: 1 },
+  { dir: "12-string-clock", entry: "jsDate24Clock", expect: 0 },
+  { dir: "13-pad-behaviour-change", entry: "jsDate24Clock", expect: 2 },
+  { dir: "14-string-concat", entry: "concat2", expect: 0 },
 ];
 
 let failures = 0;

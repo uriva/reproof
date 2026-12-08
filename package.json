@@ -21,8 +21,9 @@
     "typescript": "^5.7.0"
   },
   "devDependencies": {
-    "tsx": "^4.19.0",
-    "@types/node": "^22.0.0"
+    "@types/node": "^22.0.0",
+    "gamla": "^118.0.0",
+    "tsx": "^4.19.0"
   },
   "license": "MIT",
   "keywords": [

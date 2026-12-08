@@ -63,7 +63,7 @@ after.ts  ─┘        (per-file checks)        └─▶ all tactics fail ─�
 1. **Parse** both files with the TypeScript compiler API and extract the entry function (and its in-file helpers) from each.
 2. **Translate** the supported subset compositionally to Lean definitions, prefixed `old_` / `new_`. Anything outside the subset is a loud error — never a silent mistranslation.
 3. **Prove** `∀ args, old args = new args` in Lean, trying a short list of tactics (`rfl`, `simp`, `grind`, `omega`, `split`, boolean `cases`, …) until the kernel accepts one. The generated file is plain core Lean — no Mathlib dependency.
-4. **Refute if unproven**: transpile both versions to JS and evaluate them on a small deterministic domain (small integers first, both booleans). A disagreement is a concrete counterexample.
+4. **Refute if unproven**: transpile both versions to JS and evaluate them on a small deterministic domain (small integers first, both booleans, a few strings and tuples). A disagreement is a concrete counterexample.
 
 Example `examples/06-reorder-lets` generates:
 
@@ -79,7 +79,7 @@ theorem old_combine_equiv_new_combine : ∀ (x : Int) (y : Int), old_combine x y
 
 | Code | Meaning |
 |------|---------|
-| `0` | **Proven** pure refactor (for the v1 subset semantics below) |
+| `0` | **Proven** pure refactor (for the subset semantics below) |
 | `2` | **Refuted**: a counterexample input was found, or the entry signature changed |
 | `3` | **Inconclusive**: no proof found and no counterexample in the searched domain |
 | `1` | Error: unsupported TS construct, missing Lean, bad arguments |
@@ -127,15 +127,15 @@ Minimal GitHub Actions wiring (full guide: [reproof.uriv.me](https://reproof.uri
 
 Tip: protect `reproof.config.json` itself with CODEOWNERS/review — anyone who can edit the policy can add themselves to it. Install in your repo with `npm install -D github:uriva/reproof` and commit the lockfile.
 
-## The v1 subset — and what "proven" means
+## The supported subset — and what "proven" means
 
 Proving equivalence of *arbitrary* TypeScript would mean formalising all of JavaScript. `reproof` instead defines a small, honest subset and proves equivalence *for that subset's semantics*:
 
-- Top-level functions only (`function f(...) {...}` or `const f = (x: number) => ...`); no imports or in-file state. Helpers in the same file are supported; the entry function is chosen with `--entry` (or inferred when unambiguous).
-- Parameters/returns annotated `: number` → Lean `Int`, `: boolean` → Lean `Bool`. (TS `number` here means *mathematical integer*: no floats, `NaN`, or `2^53` wrap-around. This is the main idealisation — see Limitations.)
+- Top-level functions only (`function f(...) {...}` or `const f = (x: number) => ...`); no in-file state. Helpers in the same file are supported; the entry function is chosen with `--entry` (or inferred when unambiguous). Imports of installed libraries are supported: reproof resolves the package (node_modules or Deno's npm cache, including `npm:` specifiers) and **infers each imported function's semantics by executing the real library code** with instrumented stub arguments, then differentially verifies the inferred definition against the real function over a probe suite before using it in Lean. Nothing about any specific library is hardcoded; a function reproof cannot infer or verify is rejected loudly. (The library must be installed — reproof executes its code.)
+- Parameters/returns annotated `: number` → Lean `Int`, `: boolean` → Lean `Bool`, `: string` → Lean `String`, or tuple types like `[number, string]` → Lean `Prod`. (TS `number` here means *mathematical integer*: no floats, `NaN`, or `2^53` wrap-around. This is the main idealisation — see Limitations.)
 - Bodies: `const`/`let` with initialisers, `return`, `if`/`else`, blocks. Statements compile to a single Lean expression (`return` is just the value; an `if` with fallthrough duplicates the continuation into both branches).
-- Expressions: integer literals, `true`/`false`, identifiers, `+ - *`, unary `- + !`, `< <= > >=` (→ `decide (...)`), `=== !== == !=` (→ `decide (... = ...)` / `≠`), `&& ||`, ternary `?:`, calls to sibling functions, parentheses, `as`/`!` stripping.
-- Rejected loudly: `/`, `%`, `**` (JS vs Lean semantics differ on negatives — roadmap), floats, strings, arrays/objects, mutation/assignment, loops, recursion (call-graph cycles), closures/first-class functions, method calls, expression statements, destructuring, default/rest/optional parameters.
+- Expressions: integer/string literals, `true`/`false`, identifiers, `+ - *` (with `+` also string concatenation), unary `- + !`, `< <= > >=` (→ `decide (...)`), `=== !== == !=` (→ `decide (... = ...)` / `≠`), `&& ||`, ternary `?:`, calls to sibling functions (including passing sibling functions as values to imported functions), tuple literals and indexing (`[a, b]`, `d[0]`), list literals (`string[]` annotations), template literals (`` `${x}:${y}` ``), `.toString()` on number/boolean/string, `.padStart(len[, fill])` on strings (modelled by a Lean `tsPadStart` definition implementing JS padStart semantics), parentheses, `as`/`!` stripping.
+- Rejected loudly: `/`, `%`, `**` (JS vs Lean semantics differ on negatives — roadmap), floats, general arrays and objects/property access (model records as tuples with index access), mutation/assignment, loops, recursion (call-graph cycles), lambdas/closures as values, methods other than `toString()`/`padStart()`, expression statements, destructuring, default/rest/optional parameters.
 
 So **✓ PROVEN means**: the Lean kernel checked that the two translations — which mirror the TS subset semantics construction-by-construction — are extensionally equal. It is a proof about the subset, not about full ECMAScript. That boundary is the point: within it, the proof is machine-checked, not "the tests pass".
 
@@ -154,6 +154,9 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `09-behaviour-change` | `x+1` → `x+2` (**not** a refactor) | counterexample `x=0` |
 | `10-expand-square` | `(x+1)*(x+1)` → `x*x+2*x+1` | `grind` |
 | `11-unsupported-modulo` | uses `%` | rejected (exit 1) |
+| `12-string-clock` | `pipe(juxt(...), join(":"))` → template + `pad2` helper | `rfl` |
+| `13-pad-behaviour-change` | `padStart(2)` → `padStart(3)` (**not** a refactor) | counterexample `[0, 0]` |
+| `14-string-concat` | `a + b` → `` `${a}${b}` `` | `rfl` |
 
 ## Why Lean?
 
@@ -163,7 +166,7 @@ Definitions in Lean are executable programs, so the same `def`s that get proved 
 
 - **JS numbers are not integers.** `/`, `%`, floats, and overflow need dedicated modelling (e.g. a `jsRem` with lemmas, or `Rat`/`Float` semantics) — planned, deliberately not faked.
 - **No state, loops, or recursion yet.** Mutation/assignment, `while`/`for`, and structural recursion (with a termination argument) would extend the subset substantially.
-- **One file, no imports, no closures/objects/strings/arrays.** Each is a semantics decision, not just parser work.
+- **One file; library inference is best-effort by design.** Imported functions are supported only when their behaviour on instrumented stub arguments synthesises to a term over inputs/arguments/literals (direct calls, or one level of currying) *and* that term passes differential verification against the real library; otherwise the kernel is rejected as unsupported. Proofs rest on inferred library definitions — the generated file says so. Objects are modelled as tuples with index access (`d[0]`, `d[1]`); there are no general object types or lambdas/closures as values in kernels. String length in the `padStart` model counts Lean chars, not JS UTF-16 code units (diverges only for astral-plane characters). Each extension is a semantics decision, not just parser work.
 - **Proof search is heuristic.** Failure ⇒ exit 3, not "behaviour changed". A Mathlib-backed candidate (`ring`, `nlinarith`) can be added behind the same interface.
 
 ## Project layout

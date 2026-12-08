@@ -87,7 +87,7 @@ export function proveMain(argv: string[]): number {
       console.log(`\n✓ PROVEN pure refactor: ${result.detail}`);
       console.log(`  proof (attempt ${result.attempt}/${result.totalAttempts}): ${result.proofBody}`);
       console.log(`  generated Lean: ${outPath}`);
-      console.log("  checked by the Lean kernel for the reproof v1 subset (pure Int/Bool functions).");
+      console.log("  checked by the Lean kernel for the reproof subset (pure functions over Int, Bool, String, tuples and lists).");
       return 0;
     }
     case "refuted": {

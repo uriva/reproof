@@ -4,15 +4,41 @@
 // is a TranslateError, never a silent mistranslation.
 //
 // Subset (see README for the full table):
-//   - top-level function declarations / const arrow functions, no imports
-//   - params and returns annotated `number` (-> Lean Int) or `boolean` (-> Bool)
+//   - top-level function declarations / const arrow functions; imports of
+//     installed libraries are allowed — reproof infers imported functions'
+//     semantics by executing the real library code (see inferlib.ts) and
+//     rejects loudly whatever it cannot infer and verify
+//   - params and returns annotated `number` (-> Lean Int), `boolean`
+//     (-> Bool), `string` (-> String), or tuple types like [number, string]
+//     (-> Lean Prod)
 //   - bodies: const/let declarations with initializers, return, if/else, blocks
-//   - expressions: integer literals, true/false, identifiers, + - * ! unary -,
-//     comparisons, equality, && ||, ternary, calls to sibling functions
-//   - no mutation, closures, recursion, floats, /, %, strings, arrays, objects
+//   - expressions: integer/string literals, true/false, identifiers,
+//     + - * ! unary -, comparisons, equality, && ||, ternary, calls to
+//     sibling functions, calls to imported library functions (semantics
+//     inferred by execution, see above), tuple/list literals and tuple
+//     indexing, template literals, .toString() / .padStart(), and sibling
+//     functions passed as values
+//   - no mutation, closures/lambdas as values, recursion, floats, /, %,
+//     general arrays/objects as variables
+import { dirname, resolve } from "node:path";
 import ts from "typescript";
+import { InferError, inferLibraryFunction, type Term } from "./inferlib.js";
+import {
+  flattenProd,
+  funType,
+  funTypeOfSig,
+  isFunType,
+  isListType,
+  isProdType,
+  leanTypeCode,
+  listType,
+  prodType,
+  sameLeanType,
+  type FunLeanType,
+  type LeanType,
+} from "./types.js";
 
-export type LeanType = "Int" | "Bool";
+export { leanTypeCode, sameLeanType, type LeanType } from "./types.js";
 
 export interface ParamMeta {
   tsName: string;
@@ -86,8 +112,30 @@ export function translateSource(
 
   // ---- collect top-level functions ----------------------------------------
   const fnLikes = new Map<string, FnLike>();
+  // Named imports from installed libraries. Their semantics are never
+  // hardcoded here: at each use site the translator infers a definition by
+  // executing the real library code (inferlib.ts) and fails loudly if that
+  // is impossible. Default/namespace/aliased imports are not supported.
+  const imports = new Map<string, string>(); // local name -> module specifier
   for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt)) {
+    if (ts.isImportDeclaration(stmt)) {
+      const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
+      if (!spec) fail(stmt, "import specifier must be a string literal");
+      const clause = stmt.importClause;
+      if (!clause || clause.isTypeOnly) {
+        fail(stmt, "only named value imports are supported (e.g. import { pipe } from \"some-library\")");
+      }
+      const bindings = (clause as ts.ImportClause).namedBindings;
+      if (!bindings || !ts.isNamedImports(bindings)) {
+        fail(stmt, "only named value imports are supported (e.g. import { pipe } from \"some-library\")");
+      }
+      for (const el of (bindings as ts.NamedImports).elements) {
+        if (el.propertyName) fail(el, "aliased imports are not supported; import under the exported name");
+        const prev = imports.get(el.name.text);
+        if (prev !== undefined && prev !== spec) fail(el, `'${el.name.text}' is imported from both '${prev}' and '${spec}'`);
+        imports.set(el.name.text, spec);
+      }
+    } else if (ts.isFunctionDeclaration(stmt)) {
       const fname = stmt.name;
       if (!fname) return fail(stmt, "anonymous functions are not supported");
       const fbody = stmt.body;
@@ -107,6 +155,9 @@ export function translateSource(
       fail(stmt, "unsupported top-level statement; reproof v1 files contain only function declarations");
     }
   }
+  for (const b of imports.keys()) {
+    if (fnLikes.has(b)) fail(fnLikes.get(b)!.node, `'${b}' is both an imported library function and a locally defined function`);
+  }
   if (!fnLikes.has(entryName)) {
     throw new TranslateError(
       `${fileName}: entry function '${entryName}' not found (defined: ${[...fnLikes.keys()].join(", ") || "none"})`,
@@ -118,7 +169,29 @@ export function translateSource(
     if (!node) return undefined;
     if (node.kind === ts.SyntaxKind.NumberKeyword) return "Int";
     if (node.kind === ts.SyntaxKind.BooleanKeyword) return "Bool";
-    return fail(at, `${what} must be annotated ': number' or ': boolean' in v1 (got ${node.getText(sf)})`);
+    if (node.kind === ts.SyntaxKind.StringKeyword) return "String";
+    if (ts.isTupleTypeNode(node)) {
+      if (node.elements.length < 2) return fail(at, `${what} tuple type needs at least 2 elements (got ${node.getText(sf)})`);
+      const elTypes = node.elements.map((el, i) => {
+        const t = annotationType(el, `${what} tuple element ${i + 1}`, at);
+        if (t === undefined) return fail(at, `${what} tuple element ${i + 1} needs a type`);
+        return t;
+      });
+      let t = elTypes[elTypes.length - 1]!;
+      for (let i = elTypes.length - 2; i >= 0; i--) t = prodType(elTypes[i]!, t);
+      return t;
+    }
+    if (ts.isArrayTypeNode(node)) {
+      const el = annotationType(node.elementType, `${what} array element`, at);
+      if (el === undefined) return fail(at, `${what} array element needs a type`);
+      return listType(el);
+    }
+    if (ts.isTypeReferenceNode(node) && node.typeName.getText(sf) === "Array" && node.typeArguments?.length === 1) {
+      const el = annotationType(node.typeArguments[0], `${what} array element`, at);
+      if (el === undefined) return fail(at, `${what} array element needs a type`);
+      return listType(el);
+    }
+    return fail(at, `${what} must be annotated ': number', ': boolean', ': string', a tuple type like '[number, string]', or an array type like 'string[]' (got ${node.getText(sf)})`);
   };
 
   interface Sig { params: ParamMeta[]; annotatedReturn: LeanType | undefined; returnType?: LeanType }
@@ -130,7 +203,7 @@ export function translateSource(
       if (p.initializer) fail(p, `default parameter values are not supported (parameter of '${name}')`);
       if (p.questionToken) fail(p, `optional parameters are not supported (parameter of '${name}')`);
       const t = annotationType(p.type, `parameter '${pName.text}' of '${name}'`, p);
-      if (!t) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit ': number' or ': boolean' annotation in v1`);
+      if (!t) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit ': number', ': boolean', ': string', or tuple annotation`);
       return { tsName: pName.text, leanName: leanIdent(pName.text), type: t };
     });
     const seen = new Set<string>();
@@ -146,10 +219,25 @@ export function translateSource(
 
   // ---- call graph: reject recursion, get callee-first order ----------------
   const calleesOf = (fn: FnLike): string[] => {
+    // Names bound inside the body (params, locals) shadow sibling functions:
+    // a parameter renamed to match the function name is not a self-call.
+    const bound = new Set<string>();
+    for (const p of fn.params) if (ts.isIdentifier(p.name)) bound.add(p.name.text);
+    const collectBound = (n: ts.Node): void => {
+      if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) bound.add(n.name.text);
+      n.forEachChild(collectBound);
+    };
+    collectBound(fn.body);
     const out: string[] = [];
     const walk = (n: ts.Node): void => {
-      if (ts.isCallExpression(n) && ts.isIdentifier(n.expression) && fnLikes.has(n.expression.text)) {
-        out.push(n.expression.text);
+      // Any reference to a sibling function (direct call or passed as a
+      // value to an imported library function like juxt/pipe) is a dependency. Property names
+      // (`d.hour`) and shadowed locals are not references.
+      if (
+        ts.isIdentifier(n) && fnLikes.has(n.text) && !bound.has(n.text) &&
+        !(n.parent && ts.isPropertyAccessExpression(n.parent) && n.parent.name === n)
+      ) {
+        out.push(n.text);
       }
       n.forEachChild(walk);
     };
@@ -172,6 +260,145 @@ export function translateSource(
   for (const name of fnLikes.keys()) visit(name, []);
 
   // ---- expression translation ----------------------------------------------
+  // Imported library functions: semantics are inferred by executing the
+  // real installed library (inferlib.ts) — never hardcoded per dependency.
+  // The inferred term is converted to Lean here and type-checked against
+  // the actual argument types at this use site.
+  let libCounter = 0;
+  const freshVar = (base: string, env: Map<string, LeanType>): string => {
+    for (;;) {
+      const cand = `${base}${++libCounter}`;
+      if (!env.has(cand) && !fnLikes.has(cand) && !imports.has(cand)) return cand;
+    }
+  };
+
+  interface TermCtx {
+    argCodes: string[];
+    argTypes: LeanType[];
+    inputVar?: string;
+    inputType?: LeanType;
+  }
+
+  const typeAtPath = (base: LeanType, path: number[], at: ts.Node, what: string): LeanType => {
+    let t = base;
+    for (const idx of path) {
+      if (!isProdType(t)) return fail(at, `${what} projects component ${idx} of non-tuple type ${leanTypeCode(t)} in inferred definition`);
+      if (idx === 0) t = t.fst;
+      else if (idx === 1) t = t.snd;
+      else return fail(at, `${what} projects out-of-range component ${idx} in inferred definition`);
+    }
+    return t;
+  };
+
+  const projectionCode = (base: string, path: number[]): string => {
+    let code = base;
+    for (const idx of path) code = idx === 0 ? `(${code}.1)` : `(${code}.2)`;
+    return code;
+  };
+
+  const convertTerm = (term: Term, ctx: TermCtx, expected: LeanType | undefined, at: ts.Node): TypedExpr => {
+    switch (term.k) {
+      case "input": {
+        if (!ctx.inputVar || !ctx.inputType) return fail(at, "inferred definition references an input outside a curried definition");
+        return { code: projectionCode(ctx.inputVar, term.path), type: typeAtPath(ctx.inputType, term.path, at, "inferred input") };
+      }
+      case "data": {
+        const base = ctx.argTypes[term.i];
+        if (base === undefined) return fail(at, "inferred definition references a missing argument");
+        return { code: projectionCode(ctx.argCodes[term.i]!, term.path), type: typeAtPath(base, term.path, at, "inferred argument") };
+      }
+      case "argFn": {
+        const t = ctx.argTypes[term.i];
+        if (t === undefined) return fail(at, "inferred definition references a missing argument");
+        return { code: ctx.argCodes[term.i]!, type: t };
+      }
+      case "lit": {
+        if (typeof term.v === "string") return { code: JSON.stringify(term.v), type: "String" };
+        if (typeof term.v === "boolean") return { code: term.v ? "true" : "false", type: "Bool" };
+        if (!Number.isInteger(term.v) || !Number.isSafeInteger(term.v)) return fail(at, `inferred literal ${term.v} is not an integer`);
+        return { code: `${term.v}`, type: "Int" };
+      }
+      case "call": {
+        const fc = convertTerm(term.fn, ctx, undefined, at);
+        if (!isFunType(fc.type)) return fail(at, `inferred definition calls a non-function value of type ${leanTypeCode(fc.type)}`);
+        const ac = convertTerm(term.arg, ctx, fc.type.dom, at);
+        if (!sameLeanType(ac.type, fc.type.dom)) return fail(at, `inferred call argument has type ${leanTypeCode(ac.type)}, expected ${leanTypeCode(fc.type.dom)}`);
+        return { code: `(${fc.code} ${ac.code})`, type: fc.type.cod };
+      }
+      case "concat": {
+        const parts = term.parts.map((p) => {
+          const c = convertTerm(p, ctx, "String", at);
+          if (c.type === "String") return c.code;
+          if (c.type === "Int" || c.type === "Bool") return `(toString ${c.code})`;
+          return fail(at, `inferred string concatenation contains ${leanTypeCode(c.type)}`);
+        });
+        if (parts.length === 0) return { code: `""`, type: "String" };
+        return { code: parts.reduce((acc, x) => `(${acc} ++ ${x})`), type: "String" };
+      }
+      case "array": {
+        if (expected && isListType(expected)) {
+          const elems = term.elems.map((e) => {
+            const c = convertTerm(e, ctx, expected.elem, at);
+            if (!sameLeanType(c.type, expected.elem)) return fail(at, `inferred array element has type ${leanTypeCode(c.type)}, expected ${leanTypeCode(expected.elem)}`);
+            return c.code;
+          });
+          return { code: `[${elems.join(", ")}]`, type: expected };
+        }
+        if (expected && isProdType(expected)) {
+          const comps = flattenProd(expected)!;
+          if (term.elems.length !== comps.length) return fail(at, `inferred tuple has ${term.elems.length} components, expected ${comps.length}`);
+          const elems = term.elems.map((e, i) => {
+            const c = convertTerm(e, ctx, comps[i], at);
+            if (!sameLeanType(c.type, comps[i]!)) return fail(at, `inferred tuple component ${i + 1} has type ${leanTypeCode(c.type)}, expected ${leanTypeCode(comps[i]!)}`);
+            return c.code;
+          });
+          let code = elems[elems.length - 1]!;
+          for (let i = elems.length - 2; i >= 0; i--) code = `(${elems[i]}, ${code})`;
+          return { code, type: expected };
+        }
+        const elems = term.elems.map((e) => convertTerm(e, ctx, undefined, at));
+        if (elems.length === 0) return fail(at, "inferred empty array has ambiguous type");
+        if (elems.every((e) => sameLeanType(e.type, elems[0]!.type))) {
+          return { code: `[${elems.map((e) => e.code).join(", ")}]`, type: listType(elems[0]!.type) };
+        }
+        let t: LeanType = elems[elems.length - 1]!.type;
+        let code = elems[elems.length - 1]!.code;
+        for (let i = elems.length - 2; i >= 0; i--) {
+          code = `(${elems[i]!.code}, ${code})`;
+          t = prodType(elems[i]!.type, t);
+        }
+        return { code, type: t };
+      }
+      case "intercalate": {
+        if (!ctx.inputVar || !ctx.inputType || !isListType(ctx.inputType) || ctx.inputType.elem !== "String") {
+          return fail(at, "inferred intercalate definition received a non-string-list input");
+        }
+        if (ctx.argTypes[term.sepIndex] !== "String") return fail(at, "inferred intercalate separator is not a string argument");
+        let code = `(tsIntercalate ${ctx.argCodes[term.sepIndex]!} ${ctx.inputVar})`;
+        if (term.prefix) code = `(${JSON.stringify(term.prefix)} ++ ${code})`;
+        if (term.suffix) code = `(${code} ++ ${JSON.stringify(term.suffix)})`;
+        return { code, type: "String" };
+      }
+    }
+  };
+
+  const transLibraryCall = (name: string, spec: string, expr: ts.CallExpression, env: Map<string, LeanType>): TypedExpr => {
+    const argTs = expr.arguments.map((a) => transExpr(a, env));
+    let def: ReturnType<typeof inferLibraryFunction>;
+    try {
+      def = inferLibraryFunction(spec, name, argTs.map((t) => t.type), dirname(resolve(fileName)));
+    } catch (e) {
+      if (e instanceof InferError) return fail(expr, e.message);
+      throw e;
+    }
+    const ctx: TermCtx = { argCodes: argTs.map((t) => t.code), argTypes: argTs.map((t) => t.type) };
+    if (def.kind === "direct") return convertTerm(def.term, ctx, undefined, expr);
+    const inputType = def.inputType!;
+    const v = freshVar("libArg", env);
+    const body = convertTerm(def.term, { ...ctx, inputVar: v, inputType }, undefined, expr);
+    return { code: `(fun (${v} : ${leanTypeCode(inputType)}) => ${body.code})`, type: funType(inputType, body.type) };
+  };
+
   const transExpr = (expr: ts.Expression, env: Map<string, LeanType>): TypedExpr => {
     if (ts.isNumericLiteral(expr)) {
       const value = Number(expr.text);
@@ -184,7 +411,14 @@ export function translateSource(
     if (ts.isIdentifier(expr)) {
       const t = env.get(expr.text);
       if (t) return { code: leanIdent(expr.text), type: t };
-      if (fnLikes.has(expr.text)) fail(expr, `function '${expr.text}' used as a value; closures / first-class functions are not supported in v1`);
+      const sig = sigs.get(expr.text);
+      if (sig && fnLikes.has(expr.text)) {
+        if (sig.returnType === undefined) return fail(expr, `function '${expr.text}' used as a value before it is translated`);
+        return {
+          code: `${prefix}${leanIdent(expr.text)}`,
+          type: funTypeOfSig(sig.params.map((p) => p.type), sig.returnType),
+        };
+      }
       return fail(expr, `unknown identifier '${expr.text}'`);
     }
     if (ts.isParenthesizedExpression(expr)) return transExpr(expr.expression, env);
@@ -213,29 +447,117 @@ export function translateSource(
       if (cond.type !== "Bool") fail(expr.condition, "ternary condition must be Bool");
       const thenT = transExpr(expr.whenTrue, env);
       const elseT = transExpr(expr.whenFalse, env);
-      if (thenT.type !== elseT.type) fail(expr, `ternary branches must have the same type (got ${thenT.type} and ${elseT.type})`);
+      if (!sameLeanType(thenT.type, elseT.type)) fail(expr, `ternary branches must have the same type (got ${leanTypeCode(thenT.type)} and ${leanTypeCode(elseT.type)})`);
       return { code: `(if ${cond.code} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
     }
     if (ts.isCallExpression(expr)) {
-      const calleeNode = asIdent(expr.expression, expr, "only direct calls to named sibling functions are supported (no method/property calls)");
-      const callee = calleeNode.text;
-      if (env.has(callee)) fail(expr, `'${callee}' is a local variable here; calling values is not supported in v1`);
-      const sig = sigs.get(callee);
-      if (!sig) return fail(expr, `call to unknown function '${callee}' (imports are not supported)`);
-      const sigParams = sig.params;
-      const sigReturn = sig.returnType;
-      if (sigReturn === undefined) return fail(expr, `call to not-yet-translated function '${callee}'`);
-      if (expr.arguments.length !== sigParams.length) {
-        fail(expr, `call to '${callee}' has ${expr.arguments.length} argument(s), expected ${sigParams.length}`);
+      // Method calls: x.toString(), s.padStart(len[, fill])
+      if (ts.isPropertyAccessExpression(expr.expression)) {
+        const prop = expr.expression.name.text;
+        const objNode = expr.expression.expression;
+        if (prop === "toString") {
+          if (expr.arguments.length !== 0) fail(expr, "toString() takes no arguments");
+          const obj = transExpr(objNode, env);
+          if (obj.type === "String") return obj;
+          if (obj.type === "Int" || obj.type === "Bool") return { code: `(toString ${obj.code})`, type: "String" };
+          return fail(expr, `toString() is supported on number/boolean/string, got ${leanTypeCode(obj.type)}`);
+        }
+        if (prop === "padStart") {
+          if (expr.arguments.length < 1 || expr.arguments.length > 2) fail(expr, `padStart takes 1 or 2 arguments (targetLength[, padString]), got ${expr.arguments.length}`);
+          const obj = transExpr(objNode, env);
+          if (obj.type !== "String") fail(objNode, `padStart needs a string receiver (got ${leanTypeCode(obj.type)})`);
+          const len = transExpr(expr.arguments[0]!, env);
+          if (len.type !== "Int") fail(expr.arguments[0]!, `padStart targetLength must be a number (got ${leanTypeCode(len.type)})`);
+          let fillCode = `" "`;
+          if (expr.arguments.length === 2) {
+            const fill = transExpr(expr.arguments[1]!, env);
+            if (fill.type !== "String") fail(expr.arguments[1]!, `padStart padString must be a string (got ${leanTypeCode(fill.type)})`);
+            fillCode = fill.code;
+          }
+          return { code: `(tsPadStart ${obj.code} ${len.code} ${fillCode})`, type: "String" };
+        }
+        return fail(expr, `method '.${prop}()' is not supported in the subset (supported: toString(), padStart())`);
       }
-      const args = expr.arguments.map((a, i) => {
-        const t = transExpr(a, env);
-        const expected = sigParams[i]!.type;
-        if (t.type !== expected) fail(a, `argument ${i + 1} of '${callee}' must be ${expected}, got ${t.type}`);
-        return t.code;
-      });
-      const head = `${prefix}${leanIdent(callee)}`;
-      return { code: args.length ? `(${head} ${args.join(" ")})` : `${head}`, type: sigReturn };
+      const calleeName = ts.isIdentifier(expr.expression) ? expr.expression.text : undefined;
+      // Imported library functions (not shadowed locally): infer their
+      // semantics by executing the real library (see inferlib.ts).
+      if (calleeName && imports.has(calleeName) && !env.has(calleeName) && !fnLikes.has(calleeName)) {
+        return transLibraryCall(calleeName, imports.get(calleeName)!, expr, env);
+      }
+      // General application: direct call to a sibling function, application
+      // of a library result (pipe(...)(x), join(":")(p)), or of a local
+      // function value. Function types are consumed one layer per argument;
+      // leftover layers mean a partial application.
+      const calleeT = transExpr(expr.expression, env);
+      let curType: LeanType = calleeT.type;
+      const argCodes: string[] = [];
+      for (const [i, a] of expr.arguments.entries()) {
+        if (!isFunType(curType)) {
+          return fail(expr, calleeName
+            ? `call to '${calleeName}' has too many arguments (argument ${i + 1} has no parameter to bind to)`
+            : `too many arguments in call (argument ${i + 1} has no parameter to bind to)`);
+        }
+        const at = transExpr(a, env);
+        if (!sameLeanType(at.type, curType.dom)) {
+          return fail(a, calleeName
+            ? `argument ${i + 1} of '${calleeName}' must be ${leanTypeCode(curType.dom)}, got ${leanTypeCode(at.type)}`
+            : `call argument ${i + 1} must be ${leanTypeCode(curType.dom)}, got ${leanTypeCode(at.type)}`);
+        }
+        argCodes.push(at.code);
+        curType = curType.cod;
+      }
+      return { code: argCodes.length ? `(${calleeT.code} ${argCodes.join(" ")})` : calleeT.code, type: curType };
+    }
+    if (ts.isStringLiteral(expr)) return { code: JSON.stringify(expr.text), type: "String" };
+    if (ts.isNoSubstitutionTemplateLiteral(expr)) return { code: JSON.stringify(expr.text), type: "String" };
+    if (ts.isTemplateExpression(expr)) {
+      const terms: string[] = [];
+      if (expr.head.text) terms.push(JSON.stringify(expr.head.text));
+      for (const span of expr.templateSpans) {
+        const e = transExpr(span.expression, env);
+        if (e.type === "String") terms.push(e.code);
+        else if (e.type === "Int" || e.type === "Bool") terms.push(`(toString ${e.code})`);
+        else return fail(span.expression, `template interpolation must be number/boolean/string (got ${leanTypeCode(e.type)})`);
+        if (span.literal.text) terms.push(JSON.stringify(span.literal.text));
+      }
+      if (terms.length === 0) return { code: `""`, type: "String" };
+      return { code: terms.reduce((acc, t) => `(${acc} ++ ${t})`), type: "String" };
+    }
+    if (ts.isArrayLiteralExpression(expr)) {
+      if (expr.elements.length === 0) return fail(expr, "empty array literals are not supported (the element type cannot be inferred)");
+      const els = expr.elements.map((el) => transExpr(el, env));
+      if (els.every((e) => sameLeanType(e.type, els[0]!.type))) {
+        return { code: `[${els.map((e) => e.code).join(", ")}]`, type: listType(els[0]!.type) };
+      }
+      let t: LeanType = els[els.length - 1]!.type;
+      let code = els[els.length - 1]!.code;
+      for (let i = els.length - 2; i >= 0; i--) {
+        code = `(${els[i]!.code}, ${code})`;
+        t = prodType(els[i]!.type, t);
+      }
+      return { code, type: t };
+    }
+    if (ts.isElementAccessExpression(expr)) {
+      if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "tuple indexing needs a numeric literal index like d[0]");
+      const idx = Number(expr.argumentExpression.text);
+      if (!Number.isInteger(idx) || idx < 0) return fail(expr, `tuple index must be a non-negative integer (got ${expr.argumentExpression.getText(sf)})`);
+      const obj = transExpr(expr.expression, env);
+      if (isListType(obj.type)) return fail(expr, "indexing a list is not supported; model fixed-size records as tuples");
+      const proj = (code: string, ty: LeanType, i: number, depth: number): TypedExpr | undefined => {
+        if (i === 0) {
+          if (typeof ty !== "string" && ty.kind === "prod") return { code: `(${code}.1)`, type: ty.fst };
+          // The final component itself, reached via .2 steps: (A × B) index 1 is B.
+          return depth > 0 ? { code, type: ty } : undefined;
+        }
+        if (typeof ty === "string" || ty.kind !== "prod") return undefined;
+        return proj(`(${code}.2)`, ty.snd, i - 1, depth + 1);
+      };
+      const r = proj(obj.code, obj.type, idx, 0);
+      if (!r) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(obj.type)}`);
+      return r;
+    }
+    if (ts.isPropertyAccessExpression(expr)) {
+      return fail(expr, "property access is not supported; model objects as tuples and use index access like d[0]");
     }
     return fail(expr, "unsupported expression in v1 subset");
   };
@@ -252,13 +574,15 @@ export function translateSource(
     const l = transExpr(expr.left, env);
     const r = transExpr(expr.right, env);
     const needInt = (what: string): void => {
-      if (l.type !== "Int" || r.type !== "Int") fail(expr, `${what} needs Int operands (got ${l.type} and ${r.type})`);
+      if (l.type !== "Int" || r.type !== "Int") fail(expr, `${what} needs Int operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
     };
     const needBool = (what: string): void => {
-      if (l.type !== "Bool" || r.type !== "Bool") fail(expr, `${what} needs Bool operands (got ${l.type} and ${r.type})`);
+      if (l.type !== "Bool" || r.type !== "Bool") fail(expr, `${what} needs Bool operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
     };
     switch (op) {
-      case ts.SyntaxKind.PlusToken: needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
+      case ts.SyntaxKind.PlusToken:
+        if (l.type === "String" && r.type === "String") return { code: `(${l.code} ++ ${r.code})`, type: "String" };
+        needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
       case ts.SyntaxKind.MinusToken: needInt("'-'"); return { code: `(${l.code} - ${r.code})`, type: "Int" };
       case ts.SyntaxKind.AsteriskToken: needInt("'*'"); return { code: `(${l.code} * ${r.code})`, type: "Int" };
       case ts.SyntaxKind.LessThanToken: needInt("'<'"); return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
@@ -267,11 +591,13 @@ export function translateSource(
       case ts.SyntaxKind.GreaterThanEqualsToken: needInt("'>='"); return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
       case ts.SyntaxKind.EqualsEqualsToken:
       case ts.SyntaxKind.EqualsEqualsEqualsToken:
-        if (l.type !== r.type) fail(expr, `equality operands must have the same type (got ${l.type} and ${r.type})`);
+        if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
+        if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
         return { code: `(decide (${l.code} = ${r.code}))`, type: "Bool" };
       case ts.SyntaxKind.ExclamationEqualsToken:
       case ts.SyntaxKind.ExclamationEqualsEqualsToken:
-        if (l.type !== r.type) fail(expr, `equality operands must have the same type (got ${l.type} and ${r.type})`);
+        if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
+        if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
         return { code: `(decide (${l.code} ≠ ${r.code}))`, type: "Bool" };
       case ts.SyntaxKind.AmpersandAmpersandToken: needBool("'&&'"); return { code: `(${l.code} && ${r.code})`, type: "Bool" };
       case ts.SyntaxKind.BarBarToken: needBool("'||'"); return { code: `(${l.code} || ${r.code})`, type: "Bool" };
@@ -288,7 +614,7 @@ export function translateSource(
     const [first, ...rest] = stmts as [ts.Statement, ...ts.Statement[]];
     if (ts.isReturnStatement(first)) {
       const retExpr = first.expression;
-      if (!retExpr) return fail(first, "bare 'return;' is not supported (v1 functions return Int or Bool)");
+      if (!retExpr) return fail(first, "bare 'return;' is not supported (v1 functions return a value)");
       return transExpr(retExpr, envIn);
     }
     if (ts.isVariableStatement(first)) {
@@ -301,11 +627,11 @@ export function translateSource(
         if (!declInit) return fail(decl, `'${declName.text}' needs an initializer in v1`);
         const init = transExpr(declInit, env);
         const annotated = annotationType(decl.type, `variable '${declName.text}'`, decl);
-        if (annotated && annotated !== init.type) fail(decl, `variable '${declName.text}' is annotated ${annotated} but its initializer is ${init.type}`);
+        if (annotated && !sameLeanType(annotated, init.type)) fail(decl, `variable '${declName.text}' is annotated ${leanTypeCode(annotated)} but its initializer is ${leanTypeCode(init.type)}`);
         const env2 = new Map(env);
         env2.set(declName.text, init.type);
         const inner = go(i + 1, env2);
-        return { code: `(let ${leanIdent(declName.text)} : ${init.type} := ${init.code}; ${inner.code})`, type: inner.type };
+        return { code: `(let ${leanIdent(declName.text)} : ${leanTypeCode(init.type)} := ${init.code}; ${inner.code})`, type: inner.type };
       };
       return go(0, envIn);
     }
@@ -316,7 +642,7 @@ export function translateSource(
       const elseT = first.elseStatement
         ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn))
         : transStmts(rest, new Map(envIn));
-      if (thenT.type !== elseT.type) fail(first, `'if' branches must have the same type (got ${thenT.type} and ${elseT.type})`);
+      if (!sameLeanType(thenT.type, elseT.type)) fail(first, `'if' branches must have the same type (got ${leanTypeCode(thenT.type)} and ${leanTypeCode(elseT.type)})`);
       return { code: `(if ${cond.code} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
     }
     if (ts.isBlock(first)) return transStmts([...first.statements, ...rest], envIn);
@@ -331,13 +657,16 @@ export function translateSource(
     const sig = sigs.get(name)!;
     const env = new Map<string, LeanType>(sig.params.map((p) => [p.tsName, p.type]));
     const body = ts.isBlock(fn.body) ? transStmts(fn.body.statements, env) : transExpr(fn.body, env);
-    if (sig.annotatedReturn && sig.annotatedReturn !== body.type) {
-      fail(fn.node, `'${name}' is annotated to return ${sig.annotatedReturn} but its body returns ${body.type}`);
+    if (sig.annotatedReturn && !sameLeanType(sig.annotatedReturn, body.type)) {
+      fail(fn.node, `'${name}' is annotated to return ${leanTypeCode(sig.annotatedReturn)} but its body returns ${leanTypeCode(body.type)}`);
+    }
+    if (isFunType(body.type)) {
+      fail(fn.node, `'${name}' returns a function (partial application); functions returning functions are not supported`);
     }
     sig.returnType = sig.annotatedReturn ?? body.type;
     const leanName = `${prefix}${leanIdent(name)}`;
-    const paramsCode = sig.params.map((p) => `(${p.leanName} : ${p.type})`).join(" ");
-    defs.push(paramsCode ? `def ${leanName} ${paramsCode} : ${sig.returnType} := ${body.code}` : `def ${leanName} : ${sig.returnType} := ${body.code}`);
+    const paramsCode = sig.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
+    defs.push(paramsCode ? `def ${leanName} ${paramsCode} : ${leanTypeCode(sig.returnType)} := ${body.code}` : `def ${leanName} : ${leanTypeCode(sig.returnType)} := ${body.code}`);
     functions.push({ tsName: name, leanName, params: sig.params, returnType: sig.returnType });
   }
 
