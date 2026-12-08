@@ -33,6 +33,7 @@ const cases = [
   { dir: "22-daystart-reuse", entry: "dayStarts", expect: 0 },
   { dir: "23-night-end-inline", entry: "isNight", expect: 0 },
   { dir: "24-countby-dedup", entry: "trio", expect: 0 },
+  { dir: "25-letin-to-consts", entry: "approxEq", expect: 0 },
 ];
 
 let failures = 0;

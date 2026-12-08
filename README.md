@@ -167,6 +167,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `22-daystart-reuse` | open-coded `startOfDay` chains → `dayStart` | `rfl`, ∀ `startOfDay`/context-tz (hermetic) |
 | `23-night-end-inline` | single-use `nightEnd` const → inlined | `rfl` (∀ Int); extraction models gamla `smaller(d)` as `< d` (verified vs installed gamla) |
 | `24-countby-dedup` | triplicated counting loop → `countBy` (silly-nlp) | `rfl`, ∀ count/downstream functions; loop-sharing + dead-store removal by inspection (kernel header) |
+| `25-letin-to-consts` | nested `letIn` → plain consts (silly-nlp ×4 sites) | `rfl`, ∀ modelled ops (representative site); same elimination at other sites, target tests cover |
 
 ## Why Lean?
 
