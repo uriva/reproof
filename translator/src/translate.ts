@@ -117,6 +117,9 @@ export function translateSource(
   // executing the real library code (inferlib.ts) and fails loudly if that
   // is impossible. Default/namespace/aliased imports are not supported.
   const imports = new Map<string, string>(); // local name -> module specifier
+  // Top-level literal tables (const data), emitted before the functions.
+  const globals = new Map<string, { type: LeanType }>();
+  const globalDecls: { name: string; init: ts.Expression; typeNode: ts.TypeNode | undefined; node: ts.Node }[] = [];
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt)) {
       const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
@@ -145,14 +148,15 @@ export function translateSource(
       for (const decl of stmt.declarationList.declarations) {
         const dname = asIdent(decl.name, decl, "destructuring declarations are not supported");
         const init = decl.initializer;
-        if (!init) return fail(decl, "top-level variables are not supported; only functions (the values being proved about)");
+        if (!init) return fail(decl, "top-level variables need an initializer (a function or a literal table)");
         if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) {
-          return fail(decl, "top-level variables are not supported; only functions (the values being proved about)");
+          globalDecls.push({ name: dname.text, init, typeNode: decl.type, node: decl });
+          continue;
         }
         register(fnLikes, dname.text, init.parameters, init.body, init.type, decl, fail);
       }
     } else if (stmt.kind !== ts.SyntaxKind.EmptyStatement) {
-      fail(stmt, "unsupported top-level statement; reproof v1 files contain only function declarations");
+      fail(stmt, "unsupported top-level statement; reproof files contain only function declarations, literal const tables, and imports");
     }
   }
   for (const b of imports.keys()) {
@@ -399,6 +403,37 @@ export function translateSource(
     return { code: `(fun (${v} : ${leanTypeCode(inputType)}) => ${body.code})`, type: funType(inputType, body.type) };
   };
 
+  const transLambda = (
+    node: ts.ArrowFunction | ts.FunctionExpression,
+    env: Map<string, LeanType>,
+    overrides?: Map<string, LeanType>,
+  ): TypedExpr => {
+    if (ts.isFunctionExpression(node) && node.name) fail(node, "named function expressions are not supported");
+    if (node.parameters.length === 0) fail(node, "lambdas need at least 1 parameter");
+    const paramTypes: LeanType[] = [];
+    const env2 = new Map(env);
+    const binders: string[] = [];
+    const seen = new Set<string>();
+    for (const p of node.parameters) {
+      const pName = asIdent(p.name, p, "lambda parameter must be a plain identifier");
+      if (seen.has(pName.text)) fail(p, `duplicate lambda parameter '${pName.text}'`);
+      seen.add(pName.text);
+      if (p.dotDotDotToken) fail(p, "rest parameters are not supported in lambdas");
+      if (p.initializer) fail(p, "default parameter values are not supported in lambdas");
+      if (p.questionToken) fail(p, "optional parameters are not supported in lambdas");
+      const annotated = annotationType(p.type, `lambda parameter '${pName.text}'`, p);
+      const locked = overrides?.get(pName.text);
+      const t = locked ?? annotated;
+      if (!t) return fail(p, `lambda parameter '${pName.text}' needs a type annotation (only .map callbacks get an inferred parameter type)`);
+      if (locked && annotated && !sameLeanType(locked, annotated)) fail(p, `lambda parameter '${pName.text}' is annotated ${leanTypeCode(annotated)} but the context expects ${leanTypeCode(locked)}`);
+      paramTypes.push(t);
+      env2.set(pName.text, t);
+      binders.push(`(${leanIdent(pName.text)} : ${leanTypeCode(t)})`);
+    }
+    const body = ts.isBlock(node.body) ? transStmts(node.body.statements, env2) : transExpr(node.body, env2);
+    return { code: `(fun ${binders.join(" ")} => ${body.code})`, type: funTypeOfSig(paramTypes, body.type) };
+  };
+
   const transExpr = (expr: ts.Expression, env: Map<string, LeanType>): TypedExpr => {
     if (ts.isNumericLiteral(expr)) {
       const value = Number(expr.text);
@@ -411,6 +446,8 @@ export function translateSource(
     if (ts.isIdentifier(expr)) {
       const t = env.get(expr.text);
       if (t) return { code: leanIdent(expr.text), type: t };
+      const g = globals.get(expr.text);
+      if (g) return { code: `${prefix}${leanIdent(expr.text)}`, type: g.type };
       const sig = sigs.get(expr.text);
       if (sig && fnLikes.has(expr.text)) {
         if (sig.returnType === undefined) return fail(expr, `function '${expr.text}' used as a value before it is translated`);
@@ -476,7 +513,55 @@ export function translateSource(
           }
           return { code: `(tsPadStart ${obj.code} ${len.code} ${fillCode})`, type: "String" };
         }
-        return fail(expr, `method '.${prop}()' is not supported in the subset (supported: toString(), padStart())`);
+        if (prop === "map") {
+          if (expr.arguments.length !== 1) fail(expr, `map takes exactly 1 argument (the callback), got ${expr.arguments.length}`);
+          const recv = transExpr(objNode, env);
+          if (!isListType(recv.type)) return fail(objNode, `.map needs a list receiver (got ${leanTypeCode(recv.type)})`);
+          const elem = recv.type.elem;
+          const cbNode = expr.arguments[0]!;
+          let cbCode: string;
+          let cbCod: LeanType;
+          if (ts.isArrowFunction(cbNode) || ts.isFunctionExpression(cbNode)) {
+            if (cbNode.parameters.length > 1) fail(cbNode, ".map callbacks with more than 1 parameter are not supported");
+            if (cbNode.parameters.length === 0) {
+              const body = ts.isBlock(cbNode.body) ? transStmts(cbNode.body.statements, env) : transExpr(cbNode.body, env);
+              const v = freshVar("mapElem", env);
+              cbCode = `(fun (${v} : ${leanTypeCode(elem)}) => ${body.code})`;
+              cbCod = body.type;
+            } else {
+              const p0 = cbNode.parameters[0]!;
+              const pName = asIdent(p0.name, p0, ".map callback parameter must be a plain identifier");
+              const cb = transLambda(cbNode, env, new Map([[pName.text, elem]]));
+              cbCode = cb.code;
+              cbCod = (cb.type as FunLeanType).cod;
+            }
+          } else {
+            const cb = transExpr(cbNode, env);
+            if (!isFunType(cb.type)) return fail(cbNode, `.map callback must be a function (got ${leanTypeCode(cb.type)})`);
+            if (!sameLeanType(cb.type.dom, elem)) return fail(cbNode, `.map callback must accept ${leanTypeCode(elem)} (got ${leanTypeCode(cb.type.dom)})`);
+            cbCode = cb.code;
+            cbCod = cb.type.cod;
+          }
+          return { code: `(List.map ${cbCode} ${recv.code})`, type: listType(cbCod) };
+        }
+        if (prop === "slice") {
+          if (expr.arguments.length < 1 || expr.arguments.length > 2) fail(expr, `slice takes 1 or 2 arguments (start[, stop]), got ${expr.arguments.length}`);
+          const recv = transExpr(objNode, env);
+          const start = transExpr(expr.arguments[0]!, env);
+          if (start.type !== "Int") fail(expr.arguments[0]!, `slice start must be a number (got ${leanTypeCode(start.type)})`);
+          let endCode: string;
+          if (expr.arguments.length === 2) {
+            const stop = transExpr(expr.arguments[1]!, env);
+            if (stop.type !== "Int") fail(expr.arguments[1]!, `slice stop must be a number (got ${leanTypeCode(stop.type)})`);
+            endCode = stop.code;
+          } else {
+            endCode = `(${recv.code}.length : Int)`;
+          }
+          if (recv.type === "String") return { code: `(tsSlice ${recv.code} ${start.code} ${endCode})`, type: "String" };
+          if (isListType(recv.type)) return { code: `(tsListSlice ${recv.code} ${start.code} ${endCode})`, type: recv.type };
+          return fail(objNode, `slice needs a string or list receiver (got ${leanTypeCode(recv.type)})`);
+        }
+        return fail(expr, `method '.${prop}()' is not supported in the subset (supported: toString(), padStart(), map(), slice())`);
       }
       const calleeName = ts.isIdentifier(expr.expression) ? expr.expression.text : undefined;
       // Imported library functions (not shadowed locally): infer their
@@ -523,6 +608,7 @@ export function translateSource(
       if (terms.length === 0) return { code: `""`, type: "String" };
       return { code: terms.reduce((acc, t) => `(${acc} ++ ${t})`), type: "String" };
     }
+    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return transLambda(expr, env);
     if (ts.isArrayLiteralExpression(expr)) {
       if (expr.elements.length === 0) return fail(expr, "empty array literals are not supported (the element type cannot be inferred)");
       const els = expr.elements.map((el) => transExpr(el, env));
@@ -649,6 +735,39 @@ export function translateSource(
     return fail(first, "unsupported statement in v1 subset (only const/let declarations, return, if/else and blocks)");
   };
 
+  // ---- translate top-level literal tables (globals) -------------------------
+  const isLiteralish = (e: ts.Expression, allowed: Set<string>): boolean => {
+    if (ts.isStringLiteral(e) || ts.isNumericLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return true;
+    if (e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword) return true;
+    if (ts.isIdentifier(e)) return allowed.has(e.text);
+    if (ts.isParenthesizedExpression(e)) return isLiteralish(e.expression, allowed);
+    if (ts.isPrefixUnaryExpression(e) && (e.operator === ts.SyntaxKind.MinusToken || e.operator === ts.SyntaxKind.PlusToken)) {
+      return isLiteralish(e.operand, allowed);
+    }
+    if (ts.isArrayLiteralExpression(e)) return e.elements.every((el) => isLiteralish(el, allowed));
+    if (ts.isTemplateExpression(e)) return e.templateSpans.every((s) => isLiteralish(s.expression, allowed));
+    if (ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e)) return isLiteralish(e.expression, allowed);
+    return false;
+  };
+  const globalDefs: string[] = [];
+  for (const gd of globalDecls) {
+    if (globals.has(gd.name)) fail(gd.node, `duplicate top-level const '${gd.name}'`);
+    if (fnLikes.has(gd.name)) fail(gd.node, `'${gd.name}' is both a function and a top-level const`);
+    if (imports.has(gd.name)) fail(gd.node, `'${gd.name}' is both imported and a top-level const`);
+    if (!isLiteralish(gd.init, new Set(globals.keys()))) {
+      fail(gd.node, `top-level const '${gd.name}' must be a literal table (literal arrays/strings/numbers, optionally referencing earlier consts)`);
+    }
+    const initT = transExpr(gd.init, new Map([...globals].map(([n, v]) => [n, v.type])));
+    const annotated = annotationType(gd.typeNode, `const '${gd.name}'`, gd.node);
+    if (annotated && !sameLeanType(annotated, initT.type)) {
+      fail(gd.node, `const '${gd.name}' is annotated ${leanTypeCode(annotated)} but its initializer is ${leanTypeCode(initT.type)}`);
+    }
+    const t = annotated ?? initT.type;
+    if (isFunType(t)) fail(gd.node, `top-level const '${gd.name}' cannot hold a function`);
+    globals.set(gd.name, { type: t });
+    globalDefs.push(`def ${prefix}${leanIdent(gd.name)} : ${leanTypeCode(t)} := ${initT.code}`);
+  }
+
   // ---- translate functions in callee-first order ---------------------------
   const functions: FnMeta[] = [];
   const defs: string[] = [];
@@ -674,7 +793,7 @@ export function translateSource(
     prefix,
     functions,
     entry: functions.find((f) => f.tsName === entryName)!,
-    defsCode: defs.join("\n\n"),
+    defsCode: [...globalDefs, ...defs].join("\n\n"),
   };
 }
 

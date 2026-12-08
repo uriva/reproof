@@ -23,6 +23,10 @@ const cases = [
   { dir: "12-string-clock", entry: "jsDate24Clock", expect: 0 },
   { dir: "13-pad-behaviour-change", entry: "jsDate24Clock", expect: 2 },
   { dir: "14-string-concat", entry: "concat2", expect: 0 },
+  { dir: "15-month-acronyms", entry: "monthAcronyms", expect: 0 },
+  { dir: "16-slice-behaviour-change", entry: "monthAcronyms", expect: 2 },
+  { dir: "17-next-weekday-delta", entry: "deltaNext", expect: 0 },
+  { dir: "18-last-weekday-delta", entry: "deltaLast", expect: 0 },
 ];
 
 let failures = 0;
