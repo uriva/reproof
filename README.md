@@ -166,6 +166,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `21-end-of-year` | raw `Temporal.from` object → `humanTimeToTimestamp` | `rfl`, ∀ `tzStrOf`/`yearOf`/`fromEpoch` (hermetic); extraction assumes omitted time fields default to 0 (Temporal spec) |
 | `22-daystart-reuse` | open-coded `startOfDay` chains → `dayStart` | `rfl`, ∀ `startOfDay`/context-tz (hermetic) |
 | `23-night-end-inline` | single-use `nightEnd` const → inlined | `rfl` (∀ Int); extraction models gamla `smaller(d)` as `< d` (verified vs installed gamla) |
+| `24-countby-dedup` | triplicated counting loop → `countBy` (silly-nlp) | `rfl`, ∀ count/downstream functions; loop-sharing + dead-store removal by inspection (kernel header) |
 
 ## Why Lean?
 
