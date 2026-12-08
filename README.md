@@ -165,6 +165,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `20-ordinal-suffix` | private ordinal copy → shared `getOrdinalSuffix` | bounded `rfl`, ∀ day ∈ 1..31 (`--bound`) |
 | `21-end-of-year` | raw `Temporal.from` object → `humanTimeToTimestamp` | `rfl`, ∀ `tzStrOf`/`yearOf`/`fromEpoch` (hermetic); extraction assumes omitted time fields default to 0 (Temporal spec) |
 | `22-daystart-reuse` | open-coded `startOfDay` chains → `dayStart` | `rfl`, ∀ `startOfDay`/context-tz (hermetic) |
+| `23-night-end-inline` | single-use `nightEnd` const → inlined | `rfl` (∀ Int); extraction models gamla `smaller(d)` as `< d` (verified vs installed gamla) |
 
 ## Why Lean?
 
