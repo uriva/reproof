@@ -1,0 +1,47 @@
+// Runs every example through the prover and checks the verdict:
+// refactors must exit 0 (proven), the behaviour change must exit 2 (refuted),
+// and unsupported constructs must exit 1 (rejected, never mistranslated).
+// Usage: npm run test:examples   (requires node, npm, and Lean via elan)
+import { spawnSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+const cases = [
+  { dir: "01-rename-variable", entry: "score", expect: 0 },
+  { dir: "02-extract-variable", entry: "squarePlusOne", expect: 0 },
+  { dir: "03-extract-function", entry: "price", expect: 0 },
+  { dir: "04-inline-function", entry: "price", expect: 0 },
+  { dir: "05-if-to-ternary", entry: "isPositive", expect: 0 },
+  { dir: "06-reorder-lets", entry: "combine", expect: 0 },
+  { dir: "07-simplify-identities", entry: "identity", expect: 0 },
+  { dir: "08-de-morgan", entry: "notBoth", expect: 0 },
+  { dir: "09-behaviour-change", entry: "bump", expect: 2 },
+  { dir: "10-expand-square", entry: "expandSquare", expect: 0 },
+  { dir: "11-unsupported-modulo", entry: "even", expect: 1 },
+];
+
+let failures = 0;
+for (const c of cases) {
+  const before = join("examples", c.dir, "before.ts");
+  const after = join("examples", c.dir, "after.ts");
+  console.log(`\n=== ${c.dir} (entry: ${c.entry}, expected exit ${c.expect}) ===`);
+  const res = spawnSync(
+    "npm",
+    ["run", "--silent", "prove", "--", before, after, "--entry", c.entry, "--timeout", "20", "--out", join("generated", `${c.dir}.lean`)],
+    { cwd: repoRoot, encoding: "utf8", timeout: 10 * 60 * 1000 },
+  );
+  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  console.log(out.trim().split("\n").slice(-4).join("\n"));
+  if (res.status === c.expect) {
+    console.log(`PASS (${c.dir})`);
+  } else {
+    failures += 1;
+    console.log(`FAIL (${c.dir}): expected exit ${c.expect}, got ${res.status}`);
+    if (res.error) console.log(String(res.error));
+  }
+}
+
+console.log(failures === 0 ? "\nAll examples passed." : `\n${failures} example(s) FAILED.`);
+process.exit(failures === 0 ? 0 : 1);

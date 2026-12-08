@@ -1,0 +1,32 @@
+{
+  "name": "reproof",
+  "version": "0.1.0",
+  "description": "Prove a TypeScript commit is a pure refactor by translating a pure TS subset to Lean and checking semantic equivalence.",
+  "type": "module",
+  "bin": {
+    "reproof": "./translator/src/cli.ts"
+  },
+  "scripts": {
+    "prove": "tsx translator/src/cli.ts",
+    "test:examples": "node scripts/run-examples.mjs",
+    "typecheck": "tsc --noEmit -p translator/tsconfig.json"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "typescript": "^5.7.0"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.0",
+    "@types/node": "^22.0.0"
+  },
+  "license": "MIT",
+  "keywords": [
+    "lean",
+    "formal-verification",
+    "typescript",
+    "refactoring",
+    "theorem-proving"
+  ]
+}

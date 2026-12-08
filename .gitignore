@@ -1,0 +1,8 @@
+node_modules/
+dist/
+generated/
+.checkout/
+*.olean
+.leancache/
+.lake/
+.DS_Store
