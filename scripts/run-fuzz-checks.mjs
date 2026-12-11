@@ -1,0 +1,125 @@
+// Integration tests for `reproof fuzz` (adversarial JS differential checker).
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const cli = join(repoRoot, "dist", "cli.js");
+const tmp = mkdtempSync(join(tmpdir(), "reproof-fuzz-test-"));
+
+let failures = 0;
+
+function check(name, beforeCode, afterCode, entry, expectExit, expectSubstr) {
+  const b = join(tmp, `${name}_before.ts`);
+  const a = join(tmp, `${name}_after.ts`);
+  writeFileSync(b, beforeCode);
+  writeFileSync(a, afterCode);
+  const res = spawnSync("node", [cli, "fuzz", b, a, "--entry", entry, "--timeout-ms", "150"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  const ok = res.status === expectExit && (!expectSubstr || out.includes(expectSubstr));
+  if (ok) {
+    console.log(`PASS (${name}) — exit ${res.status}, expected ${expectExit}`);
+  } else {
+    failures += 1;
+    console.log(`FAIL (${name}) — exit ${res.status}, expected ${expectExit}\n${out}`);
+  }
+}
+
+try {
+  // 1. Clean refactor passes
+  check(
+    "clean-add-refactor",
+    `export function dbl(x: number): number { return x + x; }`,
+    `export function dbl(x: number): number { return x * 2; }`,
+    "dbl",
+    0,
+  );
+
+  // 2. Catches Symbol.isConcatSpreadable = undefined bug
+  check(
+    "isConcatSpreadable-undefined",
+    `export const mapCat = <T, G>(f: (x: T) => G) => (xs: T[]): unknown[] => {
+      const m: unknown[] = []; for (const x of xs) m.push(f(x));
+      return m.reduce((a: unknown[], b: unknown) => a.concat(b), []);
+    };`,
+    `const sp = (b: unknown): boolean => {
+      if (b === null || (typeof b !== "object" && typeof b !== "function")) return false;
+      if (!(Symbol.isConcatSpreadable in b)) return Array.isArray(b);
+      return !!(b as Record<symbol, unknown>)[Symbol.isConcatSpreadable];
+    };
+    export const mapCat = <T, G>(f: (x: T) => G) => (xs: T[]): unknown[] => {
+      const m: unknown[] = []; for (const x of xs) m.push(f(x));
+      const r: unknown[] = [];
+      for (const c of m) {
+        if (!sp(c)) { r.push(c); continue; }
+        const len = Math.max(0, Math.floor((c as { length: number }).length) || 0);
+        for (let i = 0; i < len; i++) { if (i in (c as object)) r.push((c as Record<number, unknown>)[i]); else r.length += 1; }
+      }
+      return r;
+    };`,
+    "mapCat",
+    2,
+    "spreadable=undefined",
+  );
+
+  // 3. Catches infinite loop on length: Infinity via vm timeout
+  check(
+    "infinite-spreadable-timeout",
+    `export const mapCat = <T, G>(f: (x: T) => G) => (xs: T[]): unknown[] => {
+      const m: unknown[] = []; for (const x of xs) m.push(f(x));
+      return m.reduce((a: unknown[], b: unknown) => a.concat(b), []);
+    };`,
+    `const sp = (b: unknown): boolean => {
+      if (b === null || (typeof b !== "object" && typeof b !== "function")) return false;
+      const v = (b as Record<symbol, unknown>)[Symbol.isConcatSpreadable];
+      return v !== undefined ? Boolean(v) : Array.isArray(b);
+    };
+    export const mapCat = <T, G>(f: (x: T) => G) => (xs: T[]): unknown[] => {
+      const m: unknown[] = []; for (const x of xs) m.push(f(x));
+      const r: unknown[] = [];
+      for (const c of m) {
+        if (!sp(c)) { r.push(c); continue; }
+        const len = Math.max(0, Math.floor((c as { length: number }).length) || 0);
+        for (let i = 0; i < len; i++) { if (i in (c as object)) r.push((c as Record<number, unknown>)[i]); else r.length += 1; }
+      }
+      return r;
+    };`,
+    "mapCat",
+    2,
+    "TIMEOUT",
+  );
+
+  // 4. Catches IEEE-754 float drift in range(-9.9, -3.9)
+  check(
+    "range-float-drift",
+    `export function range(s: number, e: number): number[] {
+      const r: number[] = []; for (let i = s; i < e; i++) r.push(i); return r;
+    }`,
+    `export function range(s: number, e: number): number[] {
+      const c = e > s ? Math.ceil(e - s) : 0;
+      const r = new Array(c); for (let i = 0; i < c; i++) r[i] = s + i; return r;
+    }`,
+    "range",
+    2,
+    "-9.9",
+  );
+
+  // 5. Catches sync-vs-async return mismatch
+  check(
+    "sync-vs-async-mismatch",
+    `export const apply = (f: (x: number) => unknown) => (xs: number[]) => xs.map(f);`,
+    `export const apply = (f: (x: number) => unknown) => async (xs: number[]) => xs.map(f);`,
+    "apply",
+    2,
+  );
+} finally {
+  rmSync(tmp, { recursive: true, force: true });
+}
+
+console.log(failures === 0 ? "\nAll fuzz checks passed." : `\n${failures} fuzz check(s) FAILED.`);
+process.exit(failures === 0 ? 0 : 1);

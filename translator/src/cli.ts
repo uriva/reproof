@@ -15,11 +15,13 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { checkMain } from "./check.js";
 import { formatValue } from "./counterexample.js";
+import { fuzzPair } from "./fuzz.js";
 import { findLeanCwd, provePair } from "./prove.js";
 import { listTopLevelFunctions } from "./translate.js";
 
 const PROVE_USAGE =
   "usage: reproof BEFORE.ts AFTER.ts --entry <fnName> [--out PATH] [--timeout SECONDS] [--no-counterexample] [--bound PARAM=LO..HI]\n" +
+  "       reproof fuzz BEFORE.ts AFTER.ts --entry <fnName> [--timeout-ms MS]\n" +
   "       reproof check [--config reproof.config.json] --base <git-ref> --author <login-or-email> [--timeout SECONDS]";
 
 export function proveMain(argv: string[]): number {
@@ -98,7 +100,7 @@ export function proveMain(argv: string[]): number {
       console.log(`\n✓ PROVEN pure refactor: ${result.detail}`);
       console.log(`  proof (attempt ${result.attempt}/${result.totalAttempts}): ${result.proofBody}`);
       console.log(`  generated Lean: ${outPath}`);
-      console.log("  checked by the Lean kernel for the reproof subset (pure functions over Int, Bool, String, tuples and lists).");
+      console.log("  checked by the Lean kernel for the reproof subset (pure functions, loops, records, options, and algebraic TsAsync).");
       return 0;
     }
     case "refuted": {
@@ -122,9 +124,52 @@ export function proveMain(argv: string[]): number {
   }
 }
 
-function main(): number {
+async function fuzzMain(argv: string[]): Promise<number> {
+  const positional: string[] = [];
+  let entry: string | undefined;
+  let timeoutMs = 150;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i]!;
+    if (a === "--entry") entry = argv[++i];
+    else if (a === "--timeout-ms") timeoutMs = Number(argv[++i]);
+    else positional.push(a);
+  }
+  if (positional.length !== 2) {
+    console.error("usage: reproof fuzz BEFORE.ts AFTER.ts --entry <fnName> [--timeout-ms MS]");
+    return 1;
+  }
+  const [before, after] = positional as [string, string];
+  if (!entry) {
+    const beforeNames = listTopLevelFunctions(readFileSync(before, "utf8"), before);
+    const afterNames = new Set(listTopLevelFunctions(readFileSync(after, "utf8"), after));
+    const common = beforeNames.filter((n) => afterNames.has(n));
+    if (common.length === 1) entry = common[0]!;
+    else {
+      console.error(`--entry is required (common functions: ${common.join(", ") || "none"})`);
+      return 1;
+    }
+  }
+  const res = await fuzzPair(before, after, entry, timeoutMs);
+  if (res.error) {
+    console.error(`✗ fuzz error: ${res.error}`);
+    return 1;
+  }
+  if (!res.ok && res.discrepancy) {
+    const d = res.discrepancy;
+    console.log(`\n✗ JS differential discrepancy found after ${d.tried} probe(s):`);
+    console.log(`  ${d.label}`);
+    console.log(`  before: ${d.before}`);
+    console.log(`  after:  ${d.after}`);
+    return 2;
+  }
+  console.log(`\n✓ JS differential fuzz passed (${res.tried} adversarial probes, no discrepancies).`);
+  return 0;
+}
+
+async function main(): Promise<number> {
   const argv = process.argv.slice(2);
   if (argv[0] === "check") return checkMain(argv.slice(1));
+  if (argv[0] === "fuzz") return fuzzMain(argv.slice(1));
   if (argv[0] === "--help" || argv[0] === "-h" || argv.length === 0) {
     console.log(PROVE_USAGE);
     return argv.length === 0 ? 1 : 0;
@@ -132,4 +177,4 @@ function main(): number {
   return proveMain(argv);
 }
 
-process.exit(main());
+main().then((code) => process.exit(code));

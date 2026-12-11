@@ -1,17 +1,28 @@
 // Lean type representation shared by the translator, the library-inference
 // engine, and the counterexample search.
 
+export interface RecordField {
+  name: string;
+  type: LeanType;
+}
+
 export type LeanType =
   | "Int"
   | "Bool"
   | "String"
   | { kind: "prod"; fst: LeanType; snd: LeanType }
   | { kind: "fun"; dom: LeanType; cod: LeanType }
-  | { kind: "list"; elem: LeanType };
+  | { kind: "list"; elem: LeanType }
+  | { kind: "option"; elem: LeanType }
+  | { kind: "async"; elem: LeanType }
+  | { kind: "record"; fields: RecordField[] };
 
 export type ProdLeanType = Extract<LeanType, { kind: "prod" }>;
 export type FunLeanType = Extract<LeanType, { kind: "fun" }>;
 export type ListLeanType = Extract<LeanType, { kind: "list" }>;
+export type OptionLeanType = Extract<LeanType, { kind: "option" }>;
+export type AsyncLeanType = Extract<LeanType, { kind: "async" }>;
+export type RecordLeanType = Extract<LeanType, { kind: "record" }>;
 
 export function leanTypeCode(t: LeanType): string {
   if (typeof t === "string") return t;
@@ -22,20 +33,61 @@ export function leanTypeCode(t: LeanType): string {
       return `(${leanTypeCode(t.dom)} → ${leanTypeCode(t.cod)})`;
     case "list":
       return `(List ${leanTypeCode(t.elem)})`;
+    case "option":
+      return `(Option ${leanTypeCode(t.elem)})`;
+    case "async":
+      return `(TsAsync ${leanTypeCode(t.elem)})`;
+    case "record": {
+      if (t.fields.length === 0) return "Unit";
+      let code = leanTypeCode(t.fields[t.fields.length - 1]!.type);
+      for (let i = t.fields.length - 2; i >= 0; i--) {
+        code = `(${leanTypeCode(t.fields[i]!.type)} × ${code})`;
+      }
+      return code;
+    }
+  }
+}
+
+/** Structural key distinguishing records with different field names even if
+ *  their underlying Lean tuple types coincide. */
+export function typeKey(t: LeanType): string {
+  if (typeof t === "string") return t;
+  switch (t.kind) {
+    case "prod":
+      return `prod(${typeKey(t.fst)},${typeKey(t.snd)})`;
+    case "fun":
+      return `fun(${typeKey(t.dom)},${typeKey(t.cod)})`;
+    case "list":
+      return `list(${typeKey(t.elem)})`;
+    case "option":
+      return `option(${typeKey(t.elem)})`;
+    case "async":
+      return `async(${typeKey(t.elem)})`;
+    case "record":
+      return `record(${t.fields.map((f) => `${f.name}:${typeKey(f.type)}`).join(",")})`;
   }
 }
 
 export function sameLeanType(a: LeanType, b: LeanType): boolean {
-  return leanTypeCode(a) === leanTypeCode(b);
+  return typeKey(a) === typeKey(b);
 }
 
 export const prodType = (fst: LeanType, snd: LeanType): LeanType => ({ kind: "prod", fst, snd });
 export const funType = (dom: LeanType, cod: LeanType): LeanType => ({ kind: "fun", dom, cod });
 export const listType = (elem: LeanType): LeanType => ({ kind: "list", elem });
+export const optionType = (elem: LeanType): LeanType => ({ kind: "option", elem });
+export const asyncType = (elem: LeanType): LeanType => ({ kind: "async", elem });
+export const recordType = (fields: RecordField[]): RecordLeanType => ({
+  kind: "record",
+  fields: [...fields].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+});
 
 export const isProdType = (t: LeanType): t is ProdLeanType => typeof t !== "string" && t.kind === "prod";
 export const isFunType = (t: LeanType): t is FunLeanType => typeof t !== "string" && t.kind === "fun";
 export const isListType = (t: LeanType): t is ListLeanType => typeof t !== "string" && t.kind === "list";
+export const isOptionType = (t: LeanType): t is OptionLeanType => typeof t !== "string" && t.kind === "option";
+export const isAsyncType = (t: LeanType): t is AsyncLeanType => typeof t !== "string" && t.kind === "async";
+export const isRecordType = (t: LeanType): t is RecordLeanType => typeof t !== "string" && t.kind === "record";
 
 export function funTypeOfSig(paramTypes: LeanType[], returnType: LeanType): LeanType {
   let t = returnType;
@@ -43,10 +95,27 @@ export function funTypeOfSig(paramTypes: LeanType[], returnType: LeanType): Lean
   return t;
 }
 
+/** Build a right-nested tuple expression from >= 1 components. */
+export function tupleExpr(parts: string[]): string {
+  if (parts.length === 0) return "()";
+  let code = parts[parts.length - 1]!;
+  for (let i = parts.length - 2; i >= 0; i--) code = `(${parts[i]}, ${code})`;
+  return code;
+}
+
+/** Project component `idx` (0-based) out of a right-nested tuple of length `len`. */
+export function tupleProj(base: string, idx: number, len: number): string {
+  if (len === 1) return base;
+  let code = base;
+  for (let i = 0; i < idx; i++) code = `(${code}.2)`;
+  if (idx < len - 1) code = `(${code}.1)`;
+  return code;
+}
+
 /** Flatten a right-nested tuple type: (A × (B × C)) -> [A, B, C]. */
 export function flattenProd(t: LeanType): LeanType[] | undefined {
   if (typeof t === "string") return undefined;
-  if (t.kind === "list" || t.kind === "fun") return undefined;
+  if (t.kind !== "prod") return undefined;
   const out: LeanType[] = [t.fst];
   let cur: LeanType = t.snd;
   while (typeof cur !== "string" && cur.kind === "prod") {

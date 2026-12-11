@@ -56,6 +56,14 @@ const cases = [
   { dir: "45-prompt2bot-geo-pairs", entry: "pairTwo", expect: 0 },
   { dir: "46-prompt2bot-geo-coords", entry: "parseLine", expect: 0 },
   { dir: "47-supergreen-delete-account", entry: "cleanupTwo", expect: 0 },
+  { dir: "48-loop-sum", entry: "sum", expect: 0 },
+  { dir: "49-loop-filter", entry: "keep", expect: 0 },
+  { dir: "50-loop-mapcat", entry: "mapCat", expect: 0 },
+  { dir: "51-loop-range", entry: "range", expect: 0 },
+  { dir: "52-record-option", entry: "applyBonus", expect: 0 },
+  { dir: "53-async-complement", entry: "negateAsync", expect: 0 },
+  { dir: "54-async-await-refactor", entry: "pipeline", expect: 0 },
+  { dir: "55-unsupported-loop-break", entry: "firstPos", expect: 1 },
 ];
 
 let failures = 0;

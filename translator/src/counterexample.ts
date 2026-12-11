@@ -30,8 +30,18 @@ function loadFunctions(sourceText: string, fileName: string, names: string[]): R
   const mod: { exports: Record<string, AnyFn> } = { exports: {} };
   const fromDir = dirname(resolve(fileName));
   const requireStub = (spec: string): unknown => loadLibraryExports(spec, fromDir);
-  const fn = new Function("module", "exports", "require", `${outputText}\nmodule.exports = { ${names.join(", ")} };`);
-  fn(mod, mod.exports, requireStub);
+  const defaultIsPromise = (x: unknown): boolean =>
+    x != null && typeof (x as { then?: unknown }).then === "function" &&
+    typeof (x as { catch?: unknown }).catch === "function" &&
+    typeof (x as { finally?: unknown }).finally === "function";
+  const fn = new Function(
+    "module",
+    "exports",
+    "require",
+    "isPromise",
+    `${outputText}\nmodule.exports = { ${names.join(", ")} };`,
+  );
+  fn(mod, mod.exports, requireStub, defaultIsPromise);
   return mod.exports;
 }
 
@@ -65,15 +75,39 @@ function domainFor(t: LeanType): unknown[] {
     const out: unknown[][] = [[], [e[0]], [e[0], e[1]], [e[0], e[1], e[2]]];
     return out.filter((a) => a.every((x) => x !== undefined));
   }
-  // Function-typed parameters cannot be annotated in the subset, so this is
-  // unreachable for entry points; return no values (search finds nothing).
+  if (t.kind === "option") {
+    return [null, ...domainFor(t.elem).slice(0, 5)];
+  }
+  if (t.kind === "async") {
+    return domainFor(t.elem).slice(0, 5);
+  }
+  if (t.kind === "record") {
+    const fieldDoms = t.fields.map((f) => domainFor(f.type).slice(0, 3));
+    const out: Record<string, unknown>[] = [];
+    const build = (idx: number, cur: Record<string, unknown>): void => {
+      if (out.length >= 64) return;
+      if (idx === t.fields.length) {
+        out.push({ ...cur });
+        return;
+      }
+      const f = t.fields[idx]!;
+      for (const v of fieldDoms[idx]!) {
+        cur[f.name] = v;
+        build(idx + 1, cur);
+      }
+    };
+    build(0, {});
+    return out;
+  }
   return [];
 }
 
 function valuesEqual(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
-  if (Array.isArray(a) && Array.isArray(b)) return JSON.stringify(a) === JSON.stringify(b);
+  if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+    return JSON.stringify(a) === JSON.stringify(b);
+  }
   return false;
 }
 

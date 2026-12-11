@@ -12,6 +12,7 @@
     "prepare": "tsc -p translator/tsconfig.json",
     "test:examples": "node scripts/run-examples.mjs",
     "test:policy": "node scripts/run-policy-checks.mjs",
+    "test:fuzz": "node scripts/run-fuzz-checks.mjs",
     "typecheck": "tsc --noEmit -p translator/tsconfig.json"
   },
   "engines": {
