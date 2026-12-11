@@ -179,6 +179,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `34-gamla-pipe-direct` | generic `reduce` fold over stages → direct stage loop (gamla `pipe`) | `rfl`, ∀ `x`/`f`/`g`/`h`; async chaining-before-stage, spread/`this`, errorBoundry stated (kernel header) |
 | `35-gamla-mapcat-direct` | `pipe(map(f), reduce(concat))` O(n²) → collect + single flatten (gamla `mapCat`) | `rfl`, ∀ `xs`/`f`/`append` (3-chunk fold); async/holes/spreadable/read-timing stated (kernel header) |
 | `36-gamla-map-direct` | push-loop + `results.some(isPromise)` → preallocated indexed loop, deferred promise scan (gamla `map`) | `rfl` (η), ∀ `xs`/`f`; async/mutation/getter-timing stated (kernel header) |
+| `37-gamla-stack-direct` | `pipe(zip-pairing, map-apply)` → pair-build phase + direct apply loop (gamla `stack`) | `rfl`, ∀ `a`/`b`/`f`/`g` (2 pairs); truncation/array-like/errorBoundry counts stated (kernel header) |
 
 ## Why Lean?
 
