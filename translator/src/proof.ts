@@ -14,6 +14,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { leanTypeCode, type TranslatedUnit } from "./translate.js";
+import { isListType } from "./types.js";
 
 /** A bounded-domain hypothesis for one entry parameter (by Lean name):
  *  the theorem becomes ∀ …, lo ≤ p → p ≤ hi → old … = new …. */
@@ -144,6 +145,21 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}grind [${defs}]`,
     `by ${intro}simp [${defs}]; grind`,
   ].filter((c, i, arr) => arr.indexOf(c) === i);
+  // List-induction candidates (appended last, so kernels the tactics above
+  // already close never pay for them): equivalences over List.map/filter/
+  // find-style combinators usually need induction on a list parameter --
+  // e.g. map(pair).filter(snd).map(fst) = filter pred -- which plain
+  // simp/grind cannot close on a universally quantified list. Induction on
+  // the first list parameter, then simp_all with the induction hypothesis,
+  // closes that class (the IH is about the tail for the same other params).
+  const listParams = oldUnit.entry.params.filter((p) => isListType(p.type));
+  if (listParams.length > 0) {
+    const lp = listParams[0]!.leanName;
+    candidates.push(
+      `by ${intro}induction ${lp} <;> simp_all [${defs}]`,
+      `by ${intro}induction ${lp} <;> simp_all [${defs}] <;> grind`,
+    );
+  }
   // `cases <empty>` candidate is invalid when there are no Bool params.
   return candidates.filter((c) => !c.includes("cases  <;>"));
 }
