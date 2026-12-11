@@ -46,6 +46,7 @@ const cases = [
   { dir: "35-gamla-mapcat-direct", entry: "cat3", expect: 0 },
   { dir: "36-gamla-map-direct", entry: "mapped", expect: 0 },
   { dir: "37-gamla-stack-direct", entry: "applied", expect: 0 },
+  { dir: "38-gamla-zip-direct", entry: "zipped", expect: 0 },
 ];
 
 let failures = 0;
