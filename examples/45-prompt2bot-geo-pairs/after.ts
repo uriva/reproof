@@ -21,7 +21,17 @@
 //   (reproof example 35) plus full-path differential JS checks in
 //   prompt2bot (crafted KMZs with 0/1/many folders and placemarks).
 // - The no-Folder Document branch is the same per-folder pairing
-//   with the constant name "" (the kernel quantifies over all names).
+//   with the constant name "" (the kernel quantifies over all names),
+//   keeping the old `if (doc)` guard: no Document element yields []
+//   (new ternary yields [] exactly when the [0] lookup is undefined).
+// - unzipKml's entry loop becomes sequentialMap over the retained
+//   .kml-filtered entries: sequential await per entry, first
+//   rejection abandons later entries and skips terminateWorkers --
+//   exactly the old loop -- with `await zipReader.close()` retained
+//   between the empty-check and the loop at the same point. This
+//   sequential correspondence is outside this pairing kernel and
+//   differentially verified in prompt2bot (entry-order, decoy and
+//   duplicate doc.kml entries, no-.kml throw).
 // - DOM element types, getElementsByTagName exceptions, and object
 //   identity are outside the subset; the collection expressions are
 //   retained verbatim, and placemark count here is fixed at two per
