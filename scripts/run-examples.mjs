@@ -47,6 +47,7 @@ const cases = [
   { dir: "36-gamla-map-direct", entry: "mapped", expect: 0 },
   { dir: "37-gamla-stack-direct", entry: "applied", expect: 0 },
   { dir: "38-gamla-zip-direct", entry: "zipped", expect: 0 },
+  { dir: "39-gamla-sortkey-direct", entry: "sortedNeg", expect: 0 },
 ];
 
 let failures = 0;
