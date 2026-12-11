@@ -186,6 +186,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `41-gamla-sum-direct` | `sum` via generic `reduce` (`isPromise` + `addition` calls/element) → direct `+=` loop (gamla `sum`) | `simp`, ∀ `a`/`b` (2 elements); operation-sequence identity (float assoc/coercion), indexed-read behaviour stated (kernel header) |
 | `42-gamla-range-direct` | push loop → preallocated indexed fill (gamla `range`) | `simp`, ∀ `a` (2 elements); fractional/NaN bounds, infinite-end `RangeError` deviation stated (kernel header) |
 | `43-gamla-complement-direct` | `complement` via `pipe(f, not)` stages → direct apply+negate (gamla `complement`) | `rfl`, ∀ `x`/`pred`; async `.then` continuation, single suffix, first-stage `this` preserved (kernel header) |
+| `44-gamla-repeat-direct` | push loop → preallocated indexed fill (gamla `repeat`) | `rfl`, ∀ `e` (2 elements); fractional/NaN counts, infinite-count `RangeError` deviation stated (kernel header) |
 
 ## Why Lean?
 
