@@ -53,6 +53,8 @@ const cases = [
   { dir: "42-gamla-range-direct", entry: "twoFrom", expect: 0 },
   { dir: "43-gamla-complement-direct", entry: "negated", expect: 0 },
   { dir: "44-gamla-repeat-direct", entry: "twice", expect: 0 },
+  { dir: "45-prompt2bot-geo-pairs", entry: "pairTwo", expect: 0 },
+  { dir: "46-prompt2bot-geo-coords", entry: "parseLine", expect: 0 },
 ];
 
 let failures = 0;
