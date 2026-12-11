@@ -183,6 +183,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `38-gamla-zip-direct` | `range(minLen).map(i => args.map(arr => arr[i]))` → preallocated row loop (gamla `zip`) | `rfl`, ∀ `a`/`b` (2 rows); length/index getter order preserved, `zip([])` hang → `[]` and `Infinity` length hang → `RangeError` flagged deviations (kernel header) |
 | `39-gamla-sortkey-direct` | comparator recomputes `key()` per comparison → decorate-once paired sort (gamla `sortKey` sync path) | `rfl`, ∀ `a`/`b` (2 elements, pure key); impure-key call-count change, sort stability, async branch stated (kernel header) |
 | `40-gamla-minmax-direct` | `min`/`max` recompute `key(s)`/`key(x)` (sync: 4 calls/step) → cached incumbent key loop (gamla `min`/`max`) | `rfl`, ∀ `a`/`b` (2 elements, pure key); tie rules, lazy first key, async-step reshaping stated (kernel header) |
+| `41-gamla-sum-direct` | `sum` via generic `reduce` (`isPromise` + `addition` calls/element) → direct `+=` loop (gamla `sum`) | `simp`, ∀ `a`/`b` (2 elements); operation-sequence identity (float assoc/coercion), indexed-read behaviour stated (kernel header) |
 
 ## Why Lean?
 

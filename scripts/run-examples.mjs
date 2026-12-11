@@ -49,6 +49,7 @@ const cases = [
   { dir: "38-gamla-zip-direct", entry: "zipped", expect: 0 },
   { dir: "39-gamla-sortkey-direct", entry: "sortedNeg", expect: 0 },
   { dir: "40-gamla-minmax-direct", entry: "smaller2", expect: 0 },
+  { dir: "41-gamla-sum-direct", entry: "total2", expect: 0 },
 ];
 
 let failures = 0;
