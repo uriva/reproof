@@ -42,6 +42,7 @@ const cases = [
   { dir: "31-chord-bonus-getters", entry: "bonusAndTops", expect: 0 },
   { dir: "32-majesty-damage-text", entry: "damageTexts", expect: 0 },
   { dir: "33-gamla-filter-direct", entry: "keepKept", expect: 0 },
+  { dir: "34-gamla-pipe-direct", entry: "pipe3", expect: 0 },
 ];
 
 let failures = 0;

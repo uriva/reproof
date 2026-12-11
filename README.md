@@ -176,6 +176,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `31-chord-bonus-getters` | XP bonus if-chain → ternary; matrix const inlined in top-confusion getters (chord-ear) | `rfl`, ∀ streak/derived/compute functions |
 | `32-majesty-damage-text` | floating damage-text push ×9 → shared `addDamageText` helper (majesty-game) | `rfl`, ∀ id/argument functions; per-site arguments verbatim (kernel header) |
 | `33-gamla-filter-direct` | `pipe(map(pairRight(f)), filter(second), map(head))` → direct loop (gamla `filter`) | list induction + `simp_all`/`grind`, ∀ `xs`/`pred`; async tail + errorBoundry shape stated (kernel header) |
+| `34-gamla-pipe-direct` | generic `reduce` fold over stages → direct stage loop (gamla `pipe`) | `rfl`, ∀ `x`/`f`/`g`/`h`; async chaining-before-stage, spread/`this`, errorBoundry stated (kernel header) |
 
 ## Why Lean?
 
