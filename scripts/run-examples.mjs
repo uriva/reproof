@@ -55,6 +55,7 @@ const cases = [
   { dir: "44-gamla-repeat-direct", entry: "twice", expect: 0 },
   { dir: "45-prompt2bot-geo-pairs", entry: "pairTwo", expect: 0 },
   { dir: "46-prompt2bot-geo-coords", entry: "parseLine", expect: 0 },
+  { dir: "47-supergreen-delete-account", entry: "cleanupTwo", expect: 0 },
 ];
 
 let failures = 0;

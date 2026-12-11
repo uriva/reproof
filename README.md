@@ -188,7 +188,8 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `43-gamla-complement-direct` | `complement` via `pipe(f, not)` stages → direct apply+negate (gamla `complement`) | `rfl`, ∀ `x`/`pred`; async `.then` continuation, single suffix, first-stage `this` preserved (kernel header) |
 | `44-gamla-repeat-direct` | push loop → preallocated indexed fill (gamla `repeat`) | `rfl`, ∀ `e` (2 elements); fractional/NaN counts, infinite-count `RangeError` deviation stated (kernel header) |
 | `45-prompt2bot-geo-pairs` | nested folder/placemark push loop → gamla `mapCat`+`map` pairing (prompt2bot `geo.ts`) | `rfl`, ∀ `name`/`p0`/`p1`/`pairUp` (2 placemarks); once-per-folder name read, outer flattening, Document branch stated (kernel header) |
-| `46-prompt2bot-geo-coords` | triplicated nested coord-parse map → one gamla-`map` helper (prompt2bot `geo.ts`) | `rfl` (helper unfolding), ∀ `tokens`/`num`; Number arity, Polygon null rule, Point branch kept verbatim stated (kernel header) |
+| `46-prompt2bot-geo-coords` | triplicated nested coord-parse map → one gamla-`map` helper (prompt2bot `geo.ts`) | `rfl` (helper unfolding), ∀ `tokens`/`num`; per-coordinate `[lng, lat]` destructure, Polygon null rule, Point branch kept verbatim stated (kernel header) |
+| `47-supergreen-delete-account` | 7 per-platform account-cleanup loops → one generic helper (gamla `sequentialMap`+`concat`) with per-platform builders (supergreen `deleteUserAccount.ts`) | `rfl` (helper unfolding), ∀ 2 accounts/predicates/builders/`cat`; sequential account order, async deleteOps points, callbacks stated (kernel header) |
 
 ## Why Lean?
 
