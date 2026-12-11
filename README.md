@@ -177,6 +177,7 @@ So **✓ PROVEN means**: the Lean kernel checked that the two translations — w
 | `32-majesty-damage-text` | floating damage-text push ×9 → shared `addDamageText` helper (majesty-game) | `rfl`, ∀ id/argument functions; per-site arguments verbatim (kernel header) |
 | `33-gamla-filter-direct` | `pipe(map(pairRight(f)), filter(second), map(head))` → direct loop (gamla `filter`) | list induction + `simp_all`/`grind`, ∀ `xs`/`pred`; async tail + errorBoundry shape stated (kernel header) |
 | `34-gamla-pipe-direct` | generic `reduce` fold over stages → direct stage loop (gamla `pipe`) | `rfl`, ∀ `x`/`f`/`g`/`h`; async chaining-before-stage, spread/`this`, errorBoundry stated (kernel header) |
+| `35-gamla-mapcat-direct` | `pipe(map(f), reduce(concat))` O(n²) → collect + single flatten (gamla `mapCat`) | `rfl`, ∀ `xs`/`f`/`append` (3-chunk fold); async/holes/spreadable/read-timing stated (kernel header) |
 
 ## Why Lean?
 
