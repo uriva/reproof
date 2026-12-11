@@ -51,6 +51,7 @@ const cases = [
   { dir: "40-gamla-minmax-direct", entry: "smaller2", expect: 0 },
   { dir: "41-gamla-sum-direct", entry: "total2", expect: 0 },
   { dir: "42-gamla-range-direct", entry: "twoFrom", expect: 0 },
+  { dir: "43-gamla-complement-direct", entry: "negated", expect: 0 },
 ];
 
 let failures = 0;
