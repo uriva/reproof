@@ -64,6 +64,15 @@ const cases = [
   { dir: "53-async-complement", entry: "negateAsync", expect: 0 },
   { dir: "54-async-await-refactor", entry: "pipeline", expect: 0 },
   { dir: "55-unsupported-loop-break", entry: "firstPos", expect: 1 },
+  { dir: "56-despaghetti-parallel-async", entry: "loadBoth", expect: 0 },
+  { dir: "57-despaghetti-loop-continue", entry: "sumValidCorrect", expect: 0 },
+  { dir: "58-despaghetti-for-push-to-map", entry: "getSupporters", expect: 0 },
+  { dir: "59-despaghetti-array-spread-init-last", entry: "appendToLast", expect: 0 },
+  { dir: "60-despaghetti-evaluate-objective", entry: "evalDestroyLairs", expect: 0 },
+  { dir: "61-despaghetti-ternary-chain", entry: "extractError", expect: 0 },
+  { dir: "62-despaghetti-destructure-math-abs", entry: "boxElevation", expect: 0 },
+  { dir: "63-despaghetti-argmax-reduce", entry: "findBest", expect: 0 },
+  { dir: "64-despaghetti-data-driven-some", entry: "isBlockedSuffix", expect: 0 },
 ];
 
 let failures = 0;
