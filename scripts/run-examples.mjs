@@ -73,6 +73,18 @@ const cases = [
   { dir: "62-despaghetti-destructure-math-abs", entry: "boxElevation", expect: 0 },
   { dir: "63-despaghetti-argmax-reduce", entry: "findBest", expect: 0 },
   { dir: "64-despaghetti-data-driven-some", entry: "isBlockedSuffix", expect: 0 },
+  { dir: "65-bestface-elo", entry: "filterFreshPairs", expect: 0 },
+  { dir: "66-bestface-galeshapley", entry: "galeShapleyDecisions", expect: 0 },
+  { dir: "67-bestface-store", entry: "mergeAndVote", expect: 0 },
+  { dir: "68-judge-whatsapp-parser", entry: "foldChatStep", expect: 0 },
+  { dir: "69-judge-case-storage", entry: "lookupConversation", expect: 0 },
+  { dir: "70-judge-alice-brief", entry: "sendBrief", expect: 0 },
+  { dir: "71-talktime-clustering", entry: "partitionAnchors", expect: 0 },
+  { dir: "72-talktime-voice-profiles", entry: "removeAndFindBest", expect: 0 },
+  { dir: "73-talktime-pwa-install", entry: "triggerInstallFlow", expect: 0 },
+  { dir: "74-chess-stockfish", entry: "evalAfterScore", expect: 0 },
+  { dir: "75-chordear-progression", entry: "partitionProgression", expect: 0 },
+  { dir: "76-chordear-advancement", entry: "evalAndThird", expect: 0 },
 ];
 
 let failures = 0;

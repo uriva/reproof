@@ -83,7 +83,9 @@ const LEAN_KEYWORDS = new Set([
   "namespace", "open", "variable", "variables", "axiom", "constant",
   "opaque", "partial", "mutual", "where", "with", "do", "for", "return",
   "try", "catch", "throw", "unfold", "simp", "intro", "exact", "apply",
-  "some", "none", "end",
+  "some", "none", "end", "prefix", "infix", "infixl", "infixr", "postfix",
+  "syntax", "macro", "notation", "fun", "by", "have", "show", "from",
+  "import", "section", "attribute", "deriving",
 ]);
 
 export function leanIdent(tsName: string): string {
@@ -1193,11 +1195,12 @@ export function translateSource(
     }
     if (ts.isObjectLiteralExpression(expr)) {
       if (expr.properties.length === 0) return fail(expr, "empty object literals are not supported");
+      const recExpected = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
       // Decide between finite-map object literal ({ 1: "st", 2: "nd" }) and structural record ({ a: 1, b: "x" }).
       const allNumericOrStringKeys = expr.properties.every(
         (p) => ts.isPropertyAssignment(p) && (ts.isNumericLiteral(p.name) || ts.isStringLiteral(p.name)),
       );
-      if (allNumericOrStringKeys && !(expected && isRecordType(expected))) {
+      if (allNumericOrStringKeys && !(recExpected && isRecordType(recExpected))) {
         const entries: { keyCode: string; value: TypedExpr }[] = [];
         let keyType: "Int" | "String" | undefined;
         let valType: LeanType | undefined;
@@ -1859,6 +1862,41 @@ export function translateSource(
         const decl = decls[i]!;
         const declInit = decl.initializer;
         if (!declInit) return fail(decl, "variable declarations need an initializer");
+
+        // `const x = cond ? await a : b;` or `const x = cond ? a : await b;` inside an async function
+        if (
+          ts.isConditionalExpression(declInit) &&
+          (ts.isAwaitExpression(declInit.whenTrue) || ts.isAwaitExpression(declInit.whenFalse))
+        ) {
+          if (!curCtx.inAsync) return fail(declInit, "'await' is only allowed inside an async function");
+          if (loopStateVars) return fail(declInit, "'await' inside loops is not yet supported");
+          const declName = asIdent(decl.name, decl, "awaited conditional variable must be a plain identifier");
+          const annotated = annotationType(decl.type, `variable '${declName.text}'`, decl);
+          const cond = transExpr(declInit.condition, env, "Bool", curCtx);
+          if (cond.type !== "Bool") fail(declInit.condition, "ternary condition must be Bool");
+          const translateBranch = (br: ts.Expression, hint?: LeanType): TypedExpr => {
+            if (ts.isAwaitExpression(br)) {
+              const inner = transExpr(br.expression, env, hint ? asyncType(hint) : undefined, curCtx);
+              return isAsyncType(inner.type) ? inner : { code: `(TsAsync.ok ${inner.code})`, type: asyncType(inner.type) };
+            }
+            const raw = transExpr(br, env, hint, curCtx);
+            const coerced = hint ? coerceExpr(raw, hint, br, "ternary branch") : raw;
+            return { code: `(TsAsync.sync ${coerced.code})`, type: asyncType(coerced.type) };
+          };
+          const tBr = translateBranch(declInit.whenTrue, annotated);
+          const inferredHint = annotated ?? (isAsyncType(tBr.type) ? tBr.type.elem : tBr.type);
+          const fBr = translateBranch(declInit.whenFalse, inferredHint);
+          const [tUnified, fUnified] = unifyBranches(tBr, fBr, declInit, "conditional await");
+          const innerType = (tUnified.type as { kind: "async"; elem: LeanType }).elem;
+          const env2 = new Map(env);
+          env2.set(declName.text, innerType);
+          const inner = go(i + 1, env2, curCtx);
+          const asyncSrc = `(if ${cond.code} then ${tUnified.code} else ${fUnified.code})`;
+          if (isAsyncType(inner.type)) {
+            return { code: `(tsThen ${asyncSrc} (fun (${leanIdent(declName.text)} : ${leanTypeCode(innerType)}) => ${inner.code}))`, type: inner.type };
+          }
+          return { code: `(tsThenPure ${asyncSrc} (fun (${leanIdent(declName.text)} : ${leanTypeCode(innerType)}) => ${inner.code}))`, type: asyncType(inner.type) };
+        }
 
         // `const x = await expr;` or `const [a, b] = await expr;` inside an async function
         if (ts.isAwaitExpression(declInit)) {
