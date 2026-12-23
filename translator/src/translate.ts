@@ -168,18 +168,17 @@ export function translateSource(
       const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
       if (!spec) fail(stmt, "import specifier must be a string literal");
       const clause = stmt.importClause;
-      if (!clause || clause.isTypeOnly) {
-        fail(stmt, "only named value imports are supported (e.g. import { pipe } from \"some-library\")");
-      }
+      if (!clause || clause.isTypeOnly) continue;
       const bindings = (clause as ts.ImportClause).namedBindings;
       if (!bindings || !ts.isNamedImports(bindings)) {
         fail(stmt, "only named value imports are supported (e.g. import { pipe } from \"some-library\")");
       }
       for (const el of (bindings as ts.NamedImports).elements) {
-        if (el.propertyName) fail(el, "aliased imports are not supported; import under the exported name");
-        const prev = imports.get(el.name.text);
-        if (prev !== undefined && prev !== spec) fail(el, `'${el.name.text}' is imported from both '${prev}' and '${spec}'`);
-        imports.set(el.name.text, spec);
+        if (el.isTypeOnly) continue;
+        const localName = el.name.text;
+        const prev = imports.get(localName);
+        if (prev !== undefined && prev !== spec) fail(el, `'${localName}' is imported from both '${prev}' and '${spec}'`);
+        imports.set(localName, spec);
       }
     } else if (ts.isTypeAliasDeclaration(stmt)) {
       if (stmt.typeParameters?.length) fail(stmt, "generic type aliases are not supported");
@@ -2666,9 +2665,30 @@ export function translateSource(
     if (ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e)) return isLiteralish(e.expression, allowed);
     return false;
   };
+  // Collect only top-level consts reachable from `order` (transitively).
+  const globalDeclNames = new Set(globalDecls.map((g) => g.name));
+  const usedGlobals = new Set<string>();
+  const collectUsedIds = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && globalDeclNames.has(node.text)) {
+      usedGlobals.add(node.text);
+    }
+    node.forEachChild(collectUsedIds);
+  };
+  for (const name of order) collectUsedIds(fnLikes.get(name)!.body);
+  let grewGlobals = true;
+  while (grewGlobals) {
+    grewGlobals = false;
+    for (const gd of globalDecls) {
+      if (!usedGlobals.has(gd.name)) continue;
+      const beforeSize = usedGlobals.size;
+      collectUsedIds(gd.init);
+      if (usedGlobals.size > beforeSize) grewGlobals = true;
+    }
+  }
   const globalDefs: string[] = [];
   const constLeanNames: string[] = [];
   for (const gd of globalDecls) {
+    if (!usedGlobals.has(gd.name)) continue;
     if (globals.has(gd.name)) fail(gd.node, `duplicate top-level const '${gd.name}'`);
     if (fnLikes.has(gd.name)) fail(gd.node, `'${gd.name}' is both a function and a top-level const`);
     if (imports.has(gd.name)) fail(gd.node, `'${gd.name}' is both imported and a top-level const`);
