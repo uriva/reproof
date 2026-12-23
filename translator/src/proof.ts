@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { leanTypeCode, type TranslatedUnit } from "./translate.js";
-import { isAsyncType, isListType, isOptionType } from "./types.js";
+import { collectOpaqueTypes, isAsyncType, isListType, isOptionType } from "./types.js";
 
 /** A bounded-domain hypothesis for one entry parameter (by Lean name):
  *  the theorem becomes ∀ …, lo ≤ p → p ≤ hi → old … = new …. */
@@ -78,6 +78,12 @@ const ASYNC_DEFS = [
 export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, proofBody: string, bounds: ParamBound[] = []): string {
   const o = oldUnit.entry;
   const n = newUnit.entry;
+  const opaqueNames = new Set<string>();
+  for (const fn of [...oldUnit.functions, ...newUnit.functions]) {
+    for (const p of fn.params) collectOpaqueTypes(p.type, opaqueNames);
+    collectOpaqueTypes(fn.returnType, opaqueNames);
+  }
+  const opaqueDecls = [...opaqueNames].sort().map((name) => `opaque TsOpaque_${name} : Type`).join("\n");
   const binders = o.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
   const vars = o.params.map((p) => p.leanName).join(" ");
   const theoremName = `${o.leanName}_equiv_${n.leanName}`;
@@ -495,6 +501,7 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "    | none => simp [Option.orElse, ih]",
     "    | some r => simp [Option.orElse, ih]",
     "",
+    ...(opaqueDecls ? [opaqueDecls, ""] : []),
     oldUnit.defsCode,
     "",
     newUnit.defsCode,

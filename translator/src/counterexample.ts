@@ -99,6 +99,9 @@ function domainFor(t: LeanType): unknown[] {
     build(0, {});
     return out;
   }
+  if (t.kind === "opaque") {
+    return [{ __opaque: t.name, id: 1 }, { __opaque: t.name, id: 2 }];
+  }
   return [];
 }
 

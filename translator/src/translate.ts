@@ -39,6 +39,7 @@ import {
   leanTypeCode,
   listType,
   optionType,
+  opaqueType,
   prodType,
   recordType,
   sameLeanType,
@@ -158,6 +159,7 @@ export function translateSource(
   // ---- collect top-level functions, type aliases, interfaces, consts -------
   const fnLikes = new Map<string, FnLike>();
   const imports = new Map<string, string>(); // local name -> module specifier
+  const typeImports = new Set<string>(); // imported type-only names (treated as opaque types)
   const typeAliases = new Map<string, ts.TypeNode>();
   const interfaces = new Map<string, ts.InterfaceDeclaration>();
   const globals = new Map<string, { type: LeanType }>();
@@ -168,13 +170,23 @@ export function translateSource(
       const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
       if (!spec) fail(stmt, "import specifier must be a string literal");
       const clause = stmt.importClause;
-      if (!clause || clause.isTypeOnly) continue;
+      if (!clause) continue;
+      if (clause.isTypeOnly) {
+        if (clause.name) typeImports.add(clause.name.text);
+        if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) typeImports.add(el.name.text);
+        }
+        continue;
+      }
       const bindings = (clause as ts.ImportClause).namedBindings;
       if (!bindings || !ts.isNamedImports(bindings)) {
         fail(stmt, "only named value imports are supported (e.g. import { pipe } from \"some-library\")");
       }
       for (const el of (bindings as ts.NamedImports).elements) {
-        if (el.isTypeOnly) continue;
+        if (el.isTypeOnly) {
+          typeImports.add(el.name.text);
+          continue;
+        }
         const localName = el.name.text;
         const prev = imports.get(localName);
         if (prev !== undefined && prev !== spec) fail(el, `'${localName}' is imported from both '${prev}' and '${spec}'`);
@@ -368,6 +380,9 @@ export function translateSource(
         const next = new Set(resolving);
         next.add(refName);
         return parseRecordMembers(interfaces.get(refName)!.members, what, at, next);
+      }
+      if (typeImports.has(refName) && !node.typeArguments?.length) {
+        return opaqueType(refName);
       }
     }
     return fail(at, `${what} must be annotated ': number', ': boolean', ': string', a tuple, record, array, nullable (T | null), or Promise<T> type (got ${node.getText(sf)})`);

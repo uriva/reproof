@@ -101,6 +101,7 @@ const cases = [
   { dir: "90-class-readonly-getters-to-fn", entry: "nearest", expect: 0 },
   { dir: "91-stateful-class-to-functions", entry: "runSelection", expect: 0 },
   { dir: "92-join-filter-boolean-defaults", entry: "formatSummary", expect: 0 },
+  { dir: "93-opaque-imported-types", entry: "PanelLeaveGuard__canLeave", expect: 0 },
 ];
 
 let failures = 0;

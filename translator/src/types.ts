@@ -15,7 +15,8 @@ export type LeanType =
   | { kind: "list"; elem: LeanType }
   | { kind: "option"; elem: LeanType }
   | { kind: "async"; elem: LeanType }
-  | { kind: "record"; fields: RecordField[] };
+  | { kind: "record"; fields: RecordField[] }
+  | { kind: "opaque"; name: string };
 
 export type ProdLeanType = Extract<LeanType, { kind: "prod" }>;
 export type FunLeanType = Extract<LeanType, { kind: "fun" }>;
@@ -23,6 +24,7 @@ export type ListLeanType = Extract<LeanType, { kind: "list" }>;
 export type OptionLeanType = Extract<LeanType, { kind: "option" }>;
 export type AsyncLeanType = Extract<LeanType, { kind: "async" }>;
 export type RecordLeanType = Extract<LeanType, { kind: "record" }>;
+export type OpaqueLeanType = Extract<LeanType, { kind: "opaque" }>;
 
 export function leanTypeCode(t: LeanType): string {
   if (typeof t === "string") return t;
@@ -45,6 +47,8 @@ export function leanTypeCode(t: LeanType): string {
       }
       return code;
     }
+    case "opaque":
+      return `TsOpaque_${t.name}`;
   }
 }
 
@@ -65,6 +69,8 @@ export function typeKey(t: LeanType): string {
       return `async(${typeKey(t.elem)})`;
     case "record":
       return `record(${t.fields.map((f) => `${f.name}:${typeKey(f.type)}`).join(",")})`;
+    case "opaque":
+      return `opaque(${t.name})`;
   }
 }
 
@@ -81,6 +87,7 @@ export const recordType = (fields: RecordField[]): RecordLeanType => ({
   kind: "record",
   fields: [...fields].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
 });
+export const opaqueType = (name: string): OpaqueLeanType => ({ kind: "opaque", name });
 
 export const isProdType = (t: LeanType): t is ProdLeanType => typeof t !== "string" && t.kind === "prod";
 export const isFunType = (t: LeanType): t is FunLeanType => typeof t !== "string" && t.kind === "fun";
@@ -88,6 +95,32 @@ export const isListType = (t: LeanType): t is ListLeanType => typeof t !== "stri
 export const isOptionType = (t: LeanType): t is OptionLeanType => typeof t !== "string" && t.kind === "option";
 export const isAsyncType = (t: LeanType): t is AsyncLeanType => typeof t !== "string" && t.kind === "async";
 export const isRecordType = (t: LeanType): t is RecordLeanType => typeof t !== "string" && t.kind === "record";
+export const isOpaqueType = (t: LeanType): t is OpaqueLeanType => typeof t !== "string" && t.kind === "opaque";
+
+export function collectOpaqueTypes(t: LeanType, out: Set<string>): void {
+  if (typeof t === "string") return;
+  switch (t.kind) {
+    case "opaque":
+      out.add(t.name);
+      return;
+    case "prod":
+      collectOpaqueTypes(t.fst, out);
+      collectOpaqueTypes(t.snd, out);
+      return;
+    case "fun":
+      collectOpaqueTypes(t.dom, out);
+      collectOpaqueTypes(t.cod, out);
+      return;
+    case "list":
+    case "option":
+    case "async":
+      collectOpaqueTypes(t.elem, out);
+      return;
+    case "record":
+      for (const f of t.fields) collectOpaqueTypes(f.type, out);
+      return;
+  }
+}
 
 export function funTypeOfSig(paramTypes: LeanType[], returnType: LeanType): LeanType {
   let t = returnType;
