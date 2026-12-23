@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
 import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
 import { TranslateError, leanTypeCode, sameLeanType, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
@@ -14,6 +15,7 @@ export interface ProveResult {
   verdict: Verdict;
   /** Human-readable explanation (counterexample, signature change, error, ...). */
   detail: string;
+  proofMethod?: "lean" | "type-erasure";
   proofBody?: string;
   attempt?: number;
   totalAttempts?: number;
@@ -45,6 +47,40 @@ export function findLeanCwd(start: string): string {
   }
 }
 
+/** True when `before` and `after` transpile to identical JavaScript token streams
+ *  (after TypeScript type & comment erasure), proving zero runtime semantic change. */
+export function erasedJsTokensEqual(
+  beforeText: string,
+  afterText: string,
+  beforeName = "before.ts",
+  afterName = "after.ts",
+): boolean {
+  const compilerOptions: ts.CompilerOptions = {
+    target: ts.ScriptTarget.ESNext,
+    module: ts.ModuleKind.ESNext,
+    removeComments: true,
+    verbatimModuleSyntax: false,
+  };
+  const jsA = ts.transpileModule(beforeText, { fileName: beforeName, compilerOptions }).outputText;
+  const jsB = ts.transpileModule(afterText, { fileName: afterName, compilerOptions }).outputText;
+  const scanTokens = (js: string): string[] => {
+    const sc = ts.createScanner(ts.ScriptTarget.ESNext, true);
+    sc.setText(js);
+    const out: string[] = [];
+    while (sc.scan() !== ts.SyntaxKind.EndOfFileToken) {
+      out.push(`${sc.getToken()}:${sc.getTokenText()}`);
+    }
+    return out;
+  };
+  const tokA = scanTokens(jsA);
+  const tokB = scanTokens(jsB);
+  if (tokA.length !== tokB.length) return false;
+  for (let i = 0; i < tokA.length; i++) {
+    if (tokA[i] !== tokB[i]) return false;
+  }
+  return true;
+}
+
 export function provePair(
   beforeText: string,
   afterText: string,
@@ -61,7 +97,17 @@ export function provePair(
     oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir]);
     newUnit = translateSource(afterText, afterName, "new_", entry, [afterDir, beforeDir]);
   } catch (e) {
-    if (e instanceof TranslateError) return { verdict: "unsupported", detail: e.message };
+    if (e instanceof TranslateError) {
+      if (erasedJsTokensEqual(beforeText, afterText, beforeName, afterName)) {
+        return {
+          verdict: "proven",
+          proofMethod: "type-erasure",
+          detail: "type-erasure: identical emitted JavaScript (0 runtime tokens changed)",
+          proofBody: "type-erasure (identical JS)",
+        };
+      }
+      return { verdict: "unsupported", detail: e.message };
+    }
     throw e;
   }
 

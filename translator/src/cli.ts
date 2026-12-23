@@ -16,7 +16,7 @@ import { join, resolve } from "node:path";
 import { checkMain } from "./check.js";
 import { formatValue } from "./counterexample.js";
 import { fuzzPair } from "./fuzz.js";
-import { findLeanCwd, provePair } from "./prove.js";
+import { erasedJsTokensEqual, findLeanCwd, provePair } from "./prove.js";
 import { listTopLevelFunctions } from "./translate.js";
 
 const PROVE_USAGE =
@@ -66,6 +66,7 @@ export function proveMain(argv: string[]): number {
     const afterNames = new Set(listTopLevelFunctions(afterText, after));
     const common = beforeNames.filter((n) => afterNames.has(n));
     if (common.length === 1) entry = common[0]!;
+    else if (erasedJsTokensEqual(beforeText, afterText, before, after)) entry = "__type_erasure__";
     else {
       console.error(`--entry is required (could not infer a unique common function; common: ${common.join(", ") || "none"})`);
       return 1;
@@ -98,9 +99,14 @@ export function proveMain(argv: string[]): number {
   switch (result.verdict) {
     case "proven": {
       console.log(`\n✓ PROVEN pure refactor: ${result.detail}`);
-      console.log(`  proof (attempt ${result.attempt}/${result.totalAttempts}): ${result.proofBody}`);
-      console.log(`  generated Lean: ${outPath}`);
-      console.log("  checked by the Lean kernel for the reproof subset (pure functions, loops, records, options, and algebraic TsAsync).");
+      if (result.proofMethod === "type-erasure") {
+        console.log(`  proof: ${result.proofBody}`);
+        console.log("  checked by TypeScript type erasure (identical emitted JavaScript, 0 runtime tokens changed).");
+      } else {
+        console.log(`  proof (attempt ${result.attempt}/${result.totalAttempts}): ${result.proofBody}`);
+        console.log(`  generated Lean: ${outPath}`);
+        console.log("  checked by the Lean kernel for the reproof subset (pure functions, loops, records, options, and algebraic TsAsync).");
+      }
       return 0;
     }
     case "refuted": {
