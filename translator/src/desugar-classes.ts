@@ -32,6 +32,7 @@ interface ClassInfo {
   fields: FieldInfo[];
   inlineConstFields: FieldInfo[];
   ctorParams: { name: string; typeText: string; isParamProp: boolean }[];
+  ctorPrelude: string[];
   ctorBody?: ts.Block;
   methods: Map<string, MethodInfo>;
   staticMethods: Map<string, MethodInfo>;
@@ -59,11 +60,14 @@ const isParamProp = (p: ts.ParameterDeclaration): boolean =>
 function inferFieldTypeFromInit(init: ts.Expression, sf: ts.SourceFile): string | undefined {
   if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) return "string";
   if (ts.isNumericLiteral(init)) return "number";
+  if (ts.isBigIntLiteral(init)) return "bigint";
   if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) return "boolean";
-  if (ts.isNewExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "Set" && init.typeArguments?.length === 1) {
-    return `${init.typeArguments[0]!.getText(sf)}[]`;
+  if (ts.isNewExpression(init) && ts.isIdentifier(init.expression)) {
+    const cname = init.expression.text;
+    if (cname === "Set" && init.typeArguments?.length === 1) return `${init.typeArguments[0]!.getText(sf)}[]`;
+    return cname;
   }
-  return undefined;
+  return "unknown";
 }
 
 function collectThisMutations(body: ts.Block | ts.Expression, fieldNames: Set<string>): { mutatesField: boolean; calledThisMethods: Set<string> } {
@@ -456,17 +460,24 @@ export function desugarClasses(
     const staticMethods = new Map<string, MethodInfo>();
     const getters = new Map<string, MethodInfo>();
 
+    const ctorPrelude: string[] = [];
     for (const member of stmt.members) {
       if (ts.isConstructorDeclaration(member)) {
-        for (const p of member.parameters) {
-          if (!ts.isIdentifier(p.name)) fail(p, "destructured constructor parameters are not supported");
-          if (!p.type) fail(p, `constructor parameter '${p.name.text}' needs a type annotation`);
+        for (let pi = 0; pi < member.parameters.length; pi++) {
+          const p = member.parameters[pi]!;
+          const pTypeText = p.type ? p.type.getText(sf) : "unknown";
+          if (!ts.isIdentifier(p.name)) {
+            const synName = `__ctorParam${pi}`;
+            ctorParams.push({ name: synName, typeText: pTypeText, isParamProp: false });
+            ctorPrelude.push(`  const ${p.name.getText(sf)} = ${synName};`);
+            continue;
+          }
           const paramProp = isParamProp(p);
-          ctorParams.push({ name: p.name.text, typeText: p.type.getText(sf), isParamProp: paramProp });
+          ctorParams.push({ name: p.name.text, typeText: pTypeText, isParamProp: paramProp });
           if (paramProp) {
             allProps.push({
               name: p.name.text,
-              typeText: p.type.getText(sf),
+              typeText: pTypeText,
               fromCtorParam: true,
               isReadonly: hasModifier(p, ts.SyntaxKind.ReadonlyKeyword),
             });
@@ -496,8 +507,7 @@ export function desugarClasses(
           continue;
         }
         const initText = member.initializer?.getText(sf);
-        const typeText = member.type?.getText(sf) ?? (member.initializer ? inferFieldTypeFromInit(member.initializer, sf) : undefined);
-        if (!typeText) fail(member, `class field '${propName}' needs a type annotation`);
+        const typeText = member.type?.getText(sf) ?? (member.initializer ? inferFieldTypeFromInit(member.initializer, sf) : "unknown") ?? "unknown";
         allProps.push({
           name: propName,
           typeText,
@@ -582,6 +592,7 @@ export function desugarClasses(
       fields,
       inlineConstFields,
       ctorParams,
+      ctorPrelude,
       ctorBody,
       methods,
       staticMethods,
@@ -605,15 +616,16 @@ export function desugarClasses(
           if (f.initText) return `${f.name}: ${f.initText}`;
           return f.name;
         });
-        if (cls.ctorBody && cls.ctorBody.statements.length > 0) {
+        if ((cls.ctorBody && cls.ctorBody.statements.length > 0) || cls.ctorPrelude.length > 0) {
           const decls = cls.fields
             .filter((f) => !f.fromCtorParam)
             .map((f) => `  let ${f.name}: ${f.typeText} = ${f.initText ?? "0"};`)
             .join("\n");
-          const bodyText = cls.ctorBody.statements
+          const bodyText = (cls.ctorBody?.statements ?? [])
             .map((s) => `  ${s.getText(sf).replace(/\bthis\./g, "")}`)
             .join("\n");
-          lines.push(`function ${cls.name}__new(${ctorSig}): ${cls.name}__State {\n${decls}\n${bodyText}\n  return { ${cls.fields.map((f) => f.name).join(", ")} };\n}`);
+          const preludeText = cls.ctorPrelude.join("\n");
+          lines.push(`function ${cls.name}__new(${ctorSig}): ${cls.name}__State {\n${preludeText}\n${decls}\n${bodyText}\n  return { ${cls.fields.map((f) => f.name).join(", ")} };\n}`);
         } else {
           lines.push(`function ${cls.name}__new(${ctorSig}): ${cls.name}__State {\n  return { ${initProps.join(", ")} };\n}`);
         }
@@ -658,7 +670,7 @@ export function desugarClasses(
         } else {
           const fParams = cls.fields.map((f) => `${f.name}: ${f.typeText}`).join(", ");
           const sigParams = fParams ? (m.paramsText ? `${fParams}, ${m.paramsText}` : fParams) : m.paramsText;
-          const retAnn = m.returnTypeText && m.returnTypeText !== "void" ? `: ${m.returnTypeText}` : "";
+          const retAnn = m.returnTypeText ? `: ${m.returnTypeText}` : "";
           lines.push(`${asyncKw}function ${cls.name}__${m.name}(${sigParams})${retAnn} {\n${body}\n}`);
         }
       }

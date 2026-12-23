@@ -103,6 +103,7 @@ const cases = [
   { dir: "92-join-filter-boolean-defaults", entry: "formatSummary", expect: 0 },
   { dir: "93-opaque-imported-types", entry: "PanelLeaveGuard__canLeave", expect: 0 },
   { dir: "94-cross-file-pick-method-sig", entry: "StatusBanner__summary", expect: 0 },
+  { dir: "95-void-effect-world-monad", entry: "DialogActions__finish", expect: 0 },
 ];
 
 let failures = 0;
