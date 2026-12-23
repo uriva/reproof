@@ -679,22 +679,13 @@ export function desugarClasses(
       if (!topLevelFnNames.has(entryName)) {
         const target = cls.methods.get(entryName) ?? cls.getters.get(entryName);
         if (target && !cls.isStateful) {
-          const fParams = cls.fields.map((f) => `${f.name}: ${f.typeText}`).join(", ");
+          const body = rewriteMethodBody(target.body, sf, cls, target);
+          // Only include constructor fields actually referenced by the desugared body (dead-field elimination).
+          const usedFields = cls.fields.filter((f) => new RegExp(`\\b${f.name}\\b`).test(body));
+          const fParams = usedFields.map((f) => `${f.name}: ${f.typeText}`).join(", ");
           const sigParams = fParams ? (target.paramsText ? `${fParams}, ${target.paramsText}` : fParams) : target.paramsText;
-          const paramNames = [
-            ...cls.fields.map((f) => f.name),
-            ...target.paramNodes.map((p, idx) => (ts.isIdentifier(p.name) ? p.name.text : `__p${idx}`)),
-          ].join(", ");
-          // For destructured parameters, forward the exact parameter list by delegating directly via alias!
-          const hasDestructuredParam = target.paramNodes.some((p) => !ts.isIdentifier(p.name));
-          if (hasDestructuredParam) {
-            const retAnn = target.returnTypeText && target.returnTypeText !== "void" ? `: ${target.returnTypeText}` : "";
-            const body = rewriteMethodBody(target.body, sf, cls, target);
-            lines.push(`export function ${entryName}(${sigParams})${retAnn} {\n${body}\n}`);
-          } else {
-            const retAnn = target.returnTypeText && target.returnTypeText !== "void" ? `: ${target.returnTypeText}` : "";
-            lines.push(`export function ${entryName}(${sigParams})${retAnn} {\n  return ${cls.name}__${target.name}(${paramNames});\n}`);
-          }
+          const retAnn = target.returnTypeText && target.returnTypeText !== "void" ? `: ${target.returnTypeText}` : "";
+          lines.push(`export function ${entryName}(${sigParams})${retAnn} {\n${body}\n}`);
         }
       }
 
