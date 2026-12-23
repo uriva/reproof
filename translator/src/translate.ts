@@ -374,44 +374,6 @@ export function translateSource(
     return fail(at, `${what} must be annotated ': number', ': boolean', ': string', a tuple, record, array, nullable (T | null), or Promise<T> type (got ${node.getText(sf)})`);
   };
 
-  interface Sig {
-    params: ParamMeta[];
-    paramNodes: readonly ts.ParameterDeclaration[];
-    annotatedReturn: LeanType | undefined;
-    returnType?: LeanType;
-  }
-  const sigs = new Map<string, Sig>();
-  for (const [name, fn] of fnLikes) {
-    const params: ParamMeta[] = fn.params.map((p, idx) => {
-      if (p.dotDotDotToken) fail(p, `rest parameters are not supported (parameter of '${name}')`);
-      if (p.initializer) fail(p, `default parameter values are not supported (parameter of '${name}')`);
-      if (p.questionToken) fail(p, `optional parameters are not supported (parameter of '${name}')`);
-      if (ts.isIdentifier(p.name)) {
-        const pName = p.name;
-        const t = annotationType(p.type, `parameter '${pName.text}' of '${name}'`, p);
-        if (!t) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit type annotation`);
-        return { tsName: pName.text, leanName: leanIdent(pName.text), type: t };
-      }
-      if (ts.isObjectBindingPattern(p.name) || ts.isArrayBindingPattern(p.name)) {
-        const t = annotationType(p.type, `destructured parameter #${idx + 1} of '${name}'`, p);
-        if (!t) return fail(p, `destructured parameter #${idx + 1} of '${name}' needs an explicit type annotation`);
-        const synth = `param_${idx}`;
-        return { tsName: synth, leanName: synth, type: t };
-      }
-      return fail(p, `parameter of '${name}' must be an identifier or destructuring pattern`);
-    });
-    const seen = new Set<string>();
-    for (const p of params) {
-      if (seen.has(p.tsName)) fail(fn.node, `duplicate parameter '${p.tsName}' in '${name}'`);
-      seen.add(p.tsName);
-    }
-    sigs.set(name, {
-      params,
-      paramNodes: fn.params,
-      annotatedReturn: annotationType(fn.returnTypeNode, `return type of '${name}'`, fn.node),
-    });
-  }
-
   // ---- call graph: reject recursion, get callee-first order ----------------
   const calleesOf = (fn: FnLike): string[] => {
     const bound = new Set<string>();
@@ -456,7 +418,46 @@ export function translateSource(
     state.set(name, "done");
     order.push(name);
   };
-  for (const name of fnLikes.keys()) visit(name, []);
+  visit(entryName, []);
+
+  interface Sig {
+    params: ParamMeta[];
+    paramNodes: readonly ts.ParameterDeclaration[];
+    annotatedReturn: LeanType | undefined;
+    returnType?: LeanType;
+  }
+  const sigs = new Map<string, Sig>();
+  for (const name of order) {
+    const fn = fnLikes.get(name)!;
+    const params: ParamMeta[] = fn.params.map((p, idx) => {
+      if (p.dotDotDotToken) fail(p, `rest parameters are not supported (parameter of '${name}')`);
+      if (p.initializer) fail(p, `default parameter values are not supported (parameter of '${name}')`);
+      if (p.questionToken) fail(p, `optional parameters are not supported (parameter of '${name}')`);
+      if (ts.isIdentifier(p.name)) {
+        const pName = p.name;
+        const t = annotationType(p.type, `parameter '${pName.text}' of '${name}'`, p);
+        if (!t) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit type annotation`);
+        return { tsName: pName.text, leanName: leanIdent(pName.text), type: t };
+      }
+      if (ts.isObjectBindingPattern(p.name) || ts.isArrayBindingPattern(p.name)) {
+        const t = annotationType(p.type, `destructured parameter #${idx + 1} of '${name}'`, p);
+        if (!t) return fail(p, `destructured parameter #${idx + 1} of '${name}' needs an explicit type annotation`);
+        const synth = `param_${idx}`;
+        return { tsName: synth, leanName: synth, type: t };
+      }
+      return fail(p, `parameter of '${name}' must be an identifier or destructuring pattern`);
+    });
+    const seen = new Set<string>();
+    for (const p of params) {
+      if (seen.has(p.tsName)) fail(fn.node, `duplicate parameter '${p.tsName}' in '${name}'`);
+      seen.add(p.tsName);
+    }
+    sigs.set(name, {
+      params,
+      paramNodes: fn.params,
+      annotatedReturn: annotationType(fn.returnTypeNode, `return type of '${name}'`, fn.node),
+    });
+  }
 
   // ---- helpers -------------------------------------------------------------
   let libCounter = 0;

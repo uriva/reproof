@@ -19,8 +19,9 @@ interface MethodInfo {
   isVoid: boolean;
   mutates: boolean;
   paramsText: string;
+  paramNodes: readonly ts.ParameterDeclaration[];
   returnTypeText: string;
-  body: ts.Block;
+  body: ts.Block | ts.Expression;
   node: ts.ClassElement;
 }
 
@@ -57,7 +58,7 @@ function inferFieldTypeFromInit(init: ts.Expression, sf: ts.SourceFile): string 
   return undefined;
 }
 
-function collectThisMutations(body: ts.Block, fieldNames: Set<string>): { mutatesField: boolean; calledThisMethods: Set<string> } {
+function collectThisMutations(body: ts.Block | ts.Expression, fieldNames: Set<string>): { mutatesField: boolean; calledThisMethods: Set<string> } {
   let mutatesField = false;
   const calledThisMethods = new Set<string>();
   const walk = (n: ts.Node): void => {
@@ -102,7 +103,7 @@ function collectThisMutations(body: ts.Block, fieldNames: Set<string>): { mutate
 }
 
 function rewriteMethodBody(
-  body: ts.Block,
+  body: ts.Block | ts.Expression,
   sf: ts.SourceFile,
   cls: ClassInfo,
   method: MethodInfo,
@@ -219,6 +220,13 @@ function rewriteMethodBody(
     return out + raw.slice(cursor);
   };
 
+  if (!ts.isBlock(body)) {
+    const exprOut = rewriteExpr(body);
+    if (cls.isStateful && method.mutates) {
+      return method.isVoid ? `  ${exprOut};\n  return ${statePackExpr};` : `  return [${statePackExpr}, ${exprOut}];`;
+    }
+    return `  return ${exprOut};`;
+  }
   const stmtsOut = body.statements.map((s) => `  ${rewriteStmt(s)}`);
   if (cls.isStateful && method.mutates && method.isVoid) {
     stmtsOut.push(`  return ${statePackExpr};`);
@@ -442,6 +450,23 @@ export function desugarClasses(
       } else if (ts.isPropertyDeclaration(member)) {
         if (hasModifier(member, ts.SyntaxKind.StaticKeyword)) continue;
         if (!ts.isIdentifier(member.name)) fail(member, "computed class property names are not supported");
+        if (member.initializer && ts.isArrowFunction(member.initializer)) {
+          const arrow = member.initializer;
+          const isVoid = arrow.type?.kind === ts.SyntaxKind.VoidKeyword;
+          methods.set(member.name.text, {
+            name: member.name.text,
+            isGetter: false,
+            isAsync: hasModifier(arrow, ts.SyntaxKind.AsyncKeyword),
+            isVoid,
+            mutates: false,
+            paramsText: arrow.parameters.map((p) => p.getText(sf)).join(", "),
+            paramNodes: arrow.parameters,
+            returnTypeText: arrow.type ? arrow.type.getText(sf) : "",
+            body: arrow.body,
+            node: member,
+          });
+          continue;
+        }
         const initText = member.initializer?.getText(sf);
         const typeText = member.type?.getText(sf) ?? (member.initializer ? inferFieldTypeFromInit(member.initializer, sf) : undefined);
         if (!typeText) fail(member, `class field '${member.name.text}' needs a type annotation`);
@@ -464,6 +489,7 @@ export function desugarClasses(
           isVoid,
           mutates: false,
           paramsText: member.parameters.map((p) => p.getText(sf)).join(", "),
+          paramNodes: member.parameters,
           returnTypeText: member.type ? member.type.getText(sf) : "void",
           body: member.body,
           node: member,
@@ -479,6 +505,7 @@ export function desugarClasses(
           isVoid: false,
           mutates: false,
           paramsText: "",
+          paramNodes: [],
           returnTypeText: member.type ? member.type.getText(sf) : "",
           body: member.body,
           node: member,
@@ -601,13 +628,10 @@ export function desugarClasses(
           const sigParams = fParams ? (target.paramsText ? `${fParams}, ${target.paramsText}` : fParams) : target.paramsText;
           const paramNames = [
             ...cls.fields.map((f) => f.name),
-            ...(ts.isMethodDeclaration(target.node)
-              ? target.node.parameters.map((p, idx) => (ts.isIdentifier(p.name) ? p.name.text : `__p${idx}`))
-              : []),
+            ...target.paramNodes.map((p, idx) => (ts.isIdentifier(p.name) ? p.name.text : `__p${idx}`)),
           ].join(", ");
           // For destructured parameters, forward the exact parameter list by delegating directly via alias!
-          const hasDestructuredParam =
-            ts.isMethodDeclaration(target.node) && target.node.parameters.some((p) => !ts.isIdentifier(p.name));
+          const hasDestructuredParam = target.paramNodes.some((p) => !ts.isIdentifier(p.name));
           if (hasDestructuredParam) {
             const retAnn = target.returnTypeText && target.returnTypeText !== "void" ? `: ${target.returnTypeText}` : "";
             const body = rewriteMethodBody(target.body, sf, cls, target);
