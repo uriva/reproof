@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
+import { checkUntypedCallers, formatUntypedCallerRefutation } from "./export-check.js";
 import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
 import { TranslateError, leanTypeCode, sameLeanType, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
 
@@ -89,6 +90,14 @@ export function provePair(
   entry: string,
   opts: ProveOptions,
 ): ProveResult {
+  const untypedHits = checkUntypedCallers(beforeText, afterText, beforeName, afterName);
+  if (untypedHits.length > 0) {
+    return {
+      verdict: "refuted",
+      detail: formatUntypedCallerRefutation(untypedHits),
+    };
+  }
+
   let oldUnit: TranslatedUnit;
   let newUnit: TranslatedUnit;
   try {

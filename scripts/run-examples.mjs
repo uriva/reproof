@@ -105,6 +105,7 @@ const cases = [
   { dir: "94-cross-file-pick-method-sig", entry: "StatusBanner__summary", expect: 0 },
   { dir: "95-void-effect-world-monad", entry: "DialogActions__finish", expect: 0 },
   { dir: "96-type-erasure-inline-interfaces", entry: "SaveController__save", expect: 0 },
+  { dir: "97-untyped-caller-guard", entry: "isAllowed", expect: 2 },
 ];
 
 let failures = 0;
