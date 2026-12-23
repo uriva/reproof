@@ -77,6 +77,19 @@ flag that intentional improvement explicitly in the diff summary.
 Target-source comments: short (≤ ~4 lines), stating only load-bearing
 invariants a future refactor must not break.
 
+## Anonymize all examples
+
+`reproof` is a public repository. Any example added under `examples/`
+(especially when mined from private or third-party repositories) **must
+be fully anonymized**:
+
+- Never include source repository names, author handles, file paths,
+  private domain jargon, proprietary error messages, or distinctive
+  identifiers from the originating codebase.
+- Use generic, self-explanatory directory names (describing the language
+  feature or refactor pattern, e.g. `79-indexof-range-selection`) and
+  generic identifiers (`items`, `tasks`, `bounds`, `statusMessage`, etc.).
+
 ## Continuous Simplification
 
 - **Actively simplify as you go:** Every time you touch a file or fix a bug,

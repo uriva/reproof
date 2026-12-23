@@ -120,6 +120,8 @@ interface StmtCtx {
   expectedReturn?: LeanType;
   /** When translating a loop body, `xs[i]` replacement: { arrName, idxName, elemVar, elemType }. */
   indexSub?: { arrName: string; idxName: string; elemVar: string; elemType: LeanType };
+  /** Inside a `for-of` loop lowered with early-return support. */
+  earlyReturn?: { retVar: string; retType: LeanType; directOption: boolean };
 }
 
 function hasAsyncModifier(node: ts.HasModifiers): boolean {
@@ -282,15 +284,31 @@ export function translateSource(
     if (ts.isTypeLiteralNode(node)) {
       return parseRecordMembers(node.members, what, at, resolving);
     }
+    if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) {
+      return "String";
+    }
     if (ts.isUnionTypeNode(node)) {
       // Support:
       //  1. T | null / T | undefined / T | null | undefined -> Option T
-      //  2. T | Promise<T> / Promise<T> | T -> TsAsync T
+      //  2. String literal unions ('a' | 'b' [| null]) -> String (or Option String)
+      //  3. T | Promise<T> / Promise<T> | T -> TsAsync T
       const nonNullish = node.types.filter((m) => !isNullishTypeNode(m));
       if (nonNullish.length < node.types.length && nonNullish.length === 1) {
         const inner = annotationType(nonNullish[0], `${what} nullable base`, at, resolving);
         if (!inner) return fail(at, `${what} nullable type needs a valid base type`);
         return isOptionType(inner) ? inner : optionType(inner);
+      }
+      if (nonNullish.length >= 2) {
+        const allStrings = nonNullish.every((m) => {
+          try {
+            return annotationType(m, `${what} union member`, at, resolving) === "String";
+          } catch {
+            return false;
+          }
+        });
+        if (allStrings) {
+          return nonNullish.length < node.types.length ? optionType("String") : "String";
+        }
       }
       if (node.types.length === 2) {
         const t0 = annotationType(node.types[0], `${what} union member 1`, at, resolving);
@@ -300,7 +318,7 @@ export function translateSource(
           if (isAsyncType(t1) && sameLeanType(t1.elem, t0)) return t1;
         }
       }
-      return fail(at, `${what}: only nullable unions (T | null | undefined) and sync-or-async unions (T | Promise<T>) are supported (got ${node.getText(sf)})`);
+      return fail(at, `${what}: only nullable unions (T | null | undefined), string literal unions, and sync-or-async unions (T | Promise<T>) are supported (got ${node.getText(sf)})`);
     }
     if (ts.isTypeReferenceNode(node)) {
       const refName = node.typeName.getText(sf);
@@ -898,6 +916,33 @@ export function translateSource(
           type: thenT.type,
         };
       }
+      // Narrow `(x !== null && rhs) ? thenBranch : elseBranch`
+      if (
+        ts.isBinaryExpression(expr.condition) &&
+        expr.condition.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        const leftCheck = parseNullCheck(expr.condition.left, env);
+        if (leftCheck && !leftCheck.isNullCheck) {
+          const { varName, innerType } = leftCheck;
+          const vLean = leanIdent(varName);
+          const narrowEnv = new Map(env);
+          narrowEnv.set(varName, innerType);
+          const rhsCond = transExpr(expr.condition.right, narrowEnv, "Bool", sctx);
+          if (rhsCond.type !== "Bool") fail(expr.condition.right, "&& right operand must be Bool");
+          const thenRaw = transExpr(expr.whenTrue, narrowEnv, expected, sctx);
+          const elseRaw = transExpr(
+            expr.whenFalse,
+            env,
+            expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) ? thenRaw.type : undefined),
+            sctx,
+          );
+          const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
+          return {
+            code: `(match ${vLean} with | none => ${elseT.code} | some ${vLean} => (if ${rhsCond.code} then ${thenT.code} else ${elseT.code}))`,
+            type: thenT.type,
+          };
+        }
+      }
       const cond = transExpr(expr.condition, env, "Bool", sctx);
       if (cond.type !== "Bool") fail(expr.condition, "ternary condition must be Bool");
       const thenRaw = transExpr(expr.whenTrue, env, expected, sctx);
@@ -925,7 +970,30 @@ export function translateSource(
             if (arg.type !== "Int") fail(expr, `Math.abs argument must be Int (got ${leanTypeCode(arg.type)})`);
             return { code: `(Int.ofNat (Int.natAbs ${arg.code}))`, type: "Int" };
           }
+          if (prop === "floor" || prop === "ceil" || prop === "trunc" || prop === "round") {
+            if (expr.arguments.length !== 1) fail(expr, `Math.${prop} requires exactly 1 argument`);
+            let inner = expr.arguments[0]!;
+            while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+            if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.SlashToken) {
+              if (prop === "round") fail(expr, "Math.round(a / b) is not supported in the Int subset");
+              const l = transExpr(inner.left, env, "Int", sctx);
+              const r = transExpr(inner.right, env, "Int", sctx);
+              if (l.type !== "Int" || r.type !== "Int") {
+                fail(inner, `Math.${prop}(a / b) requires Int operands (got ${leanTypeCode(l.type)}, ${leanTypeCode(r.type)})`);
+              }
+              const fn = prop === "floor" ? "tsFloorDiv" : prop === "ceil" ? "tsCeilDiv" : "tsDiv";
+              return { code: `(${fn} ${l.code} ${r.code})`, type: "Int" };
+            }
+            const arg = transExpr(inner, env, "Int", sctx);
+            if (arg.type !== "Int") fail(expr, `Math.${prop} argument must be Int (got ${leanTypeCode(arg.type)})`);
+            return arg;
+          }
           return fail(expr, `Math.${prop}() is not supported in the Int subset`);
+        }
+
+        if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "freeze") {
+          if (expr.arguments.length !== 1) fail(expr, "Object.freeze requires exactly 1 argument");
+          return transExpr(expr.arguments[0]!, env, expected, sctx);
         }
 
         if (ts.isIdentifier(objNode) && objNode.text === "Promise" && !env.has("Promise")) {
@@ -1043,8 +1111,33 @@ export function translateSource(
           if (prop === "some") return { code: `(List.any ${recv.code} ${cb.code})`, type: "Bool" };
           if (prop === "every") return { code: `(List.all ${recv.code} ${cb.code})`, type: "Bool" };
           const dflt = defaultCode(elem);
-          if (dflt === undefined) return fail(expr, `.find() over elements of type ${leanTypeCode(elem)} is not supported (no not-found default; JS gives undefined)`);
+          const parentWantsOption =
+            (expected !== undefined && isOptionType(expected)) ||
+            (expr.parent !== undefined &&
+              ((ts.isPropertyAccessExpression(expr.parent) && expr.parent.questionDotToken !== undefined) ||
+                (ts.isBinaryExpression(expr.parent) && expr.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)));
+          if (parentWantsOption || dflt === undefined) {
+            return { code: `(List.find? ${cb.code} ${recv.code})`, type: optionType(elem) };
+          }
           return { code: `(tsListFindD ${cb.code} ${recv.code} ${dflt})`, type: elem };
+        }
+        if (prop === "findIndex") {
+          if (expr.arguments.length !== 1) fail(expr, `.findIndex() takes exactly 1 argument (the predicate)`);
+          const recv = transExpr(objNode, env, undefined, sctx);
+          if (!isListType(recv.type)) return fail(objNode, `.findIndex needs a list receiver (got ${leanTypeCode(recv.type)})`);
+          const cb = transUnaryCb(expr.arguments[0]!, recv.type.elem, env, sctx, "findIndex", "Bool");
+          if (cb.cod !== "Bool") return fail(expr.arguments[0]!, `.findIndex() predicate must return boolean (got ${leanTypeCode(cb.cod)})`);
+          return { code: `(tsListFindIndex ${cb.code} ${recv.code})`, type: "Int" };
+        }
+        if (prop === "indexOf") {
+          if (expr.arguments.length !== 1) fail(expr, `.indexOf() takes exactly 1 argument`);
+          const recv = transExpr(objNode, env, undefined, sctx);
+          if (!isListType(recv.type)) return fail(objNode, `.indexOf needs a list receiver (got ${leanTypeCode(recv.type)})`);
+          const needle = transExpr(expr.arguments[0]!, env, recv.type.elem, sctx);
+          if (!sameLeanType(needle.type, recv.type.elem)) return fail(expr.arguments[0]!, `.indexOf() argument must be ${leanTypeCode(recv.type.elem)}`);
+          if (isFunType(recv.type.elem)) return fail(expr, `.indexOf() on function lists is not supported`);
+          const ev = freshVar("idxEl", env);
+          return { code: `(tsListFindIndex (fun (${ev} : ${leanTypeCode(recv.type.elem)}) => decide (${ev} = ${needle.code})) ${recv.code})`, type: "Int" };
         }
         if (prop === "reduce") {
           if (expr.arguments.length !== 2) fail(expr, `.reduce() requires 2 arguments (reducer, initialValue)`);
@@ -1151,6 +1244,14 @@ export function translateSource(
         const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
         if (!isAsyncType(arg.type)) fail(expr.arguments[0]!, `isPromise() expects a Promise / T | Promise<T> argument (got ${leanTypeCode(arg.type)})`);
         return { code: `(tsIsPromise ${arg.code})`, type: "Bool" };
+      }
+      if (calleeName === "String" && !env.has("String") && !fnLikes.has("String") && !imports.has("String")) {
+        if (expr.arguments.length !== 1) fail(expr, "String() takes exactly 1 argument");
+        const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
+        if (arg.type === "String") return arg;
+        if (arg.type === "Int") return { code: `(toString ${arg.code})`, type: "String" };
+        if (arg.type === "Bool") return { code: `(if ${arg.code} then "true" else "false")`, type: "String" };
+        return fail(expr, `String() is only supported on string, number, or boolean (got ${leanTypeCode(arg.type)})`);
       }
       // Imported library functions (not shadowed locally)
       if (calleeName && imports.has(calleeName) && !env.has(calleeName) && !fnLikes.has(calleeName)) {
@@ -1372,6 +1473,24 @@ export function translateSource(
     }
     if (ts.isPropertyAccessExpression(expr)) {
       const recv = transExpr(expr.expression, env, undefined, sctx);
+      if (expr.questionDotToken && isOptionType(recv.type)) {
+        const inner = recv.type.elem;
+        const v = freshVar("optVal", env);
+        if (expr.name.text === "length" && (inner === "String" || isListType(inner))) {
+          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => (${v}.length : Int)) ${recv.code})`, type: optionType("Int") };
+        }
+        if (isRecordType(inner)) {
+          const idx = inner.fields.findIndex((f) => f.name === expr.name.text);
+          if (idx === -1) return fail(expr, `record has no property '${expr.name.text}' (available: ${inner.fields.map((f) => f.name).join(", ")})`);
+          const fieldType = inner.fields[idx]!.type;
+          const proj = tupleProj(v, idx, inner.fields.length);
+          if (isOptionType(fieldType)) {
+            return { code: `(Option.bind ${recv.code} (fun (${v} : ${leanTypeCode(inner)}) => ${proj}))`, type: fieldType };
+          }
+          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => ${proj}) ${recv.code})`, type: optionType(fieldType) };
+        }
+        return fail(expr, `optional chaining '.?.${expr.name.text}' is not supported on type ${leanTypeCode(recv.type)}`);
+      }
       if (expr.name.text === "length" && (recv.type === "String" || isListType(recv.type))) {
         return { code: `(${recv.code}.length : Int)`, type: "Int" };
       }
@@ -1443,6 +1562,30 @@ export function translateSource(
       }
     }
 
+    // Short-circuit null narrowing: `x !== null && rhs` / `x === null || rhs`
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const nc = parseNullCheck(expr.left, env);
+      if (nc && !nc.isNullCheck) {
+        const vLean = leanIdent(nc.varName);
+        const narrowEnv = new Map(env);
+        narrowEnv.set(nc.varName, nc.innerType);
+        const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
+        if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+        return { code: `(match ${vLean} with | none => false | some ${vLean} => ${rhs.code})`, type: "Bool" };
+      }
+    }
+    if (op === ts.SyntaxKind.BarBarToken) {
+      const nc = parseNullCheck(expr.left, env);
+      if (nc && nc.isNullCheck) {
+        const vLean = leanIdent(nc.varName);
+        const narrowEnv = new Map(env);
+        narrowEnv.set(nc.varName, nc.innerType);
+        const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
+        if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+        return { code: `(match ${vLean} with | none => true | some ${vLean} => ${rhs.code})`, type: "Bool" };
+      }
+    }
+
     const l = transExpr(expr.left, env, undefined, sctx);
     const r = transExpr(expr.right, env, undefined, sctx);
     const needInt = (what: string): void => {
@@ -1492,13 +1635,41 @@ export function translateSource(
   // ---- loop analysis helpers -----------------------------------------------
   const branchStmts = (s: ts.Statement): ts.Statement[] => (ts.isBlock(s) ? [...s.statements] : [s]);
 
+  const hasReturnStmt = (stmts: readonly ts.Statement[]): boolean => {
+    for (const s of stmts) {
+      if (ts.isReturnStatement(s)) return true;
+      if (ts.isBlock(s) && hasReturnStmt(s.statements)) return true;
+      if (ts.isIfStatement(s)) {
+        if (hasReturnStmt(branchStmts(s.thenStatement))) return true;
+        if (s.elseStatement && hasReturnStmt(branchStmts(s.elseStatement))) return true;
+      }
+    }
+    return false;
+  };
+
+  const hasNullishReturn = (stmts: readonly ts.Statement[]): boolean => {
+    for (const s of stmts) {
+      if (ts.isReturnStatement(s)) {
+        const e = s.expression;
+        if (!e || e.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(e) && e.text === "undefined")) return true;
+      }
+      if (ts.isBlock(s) && hasNullishReturn(s.statements)) return true;
+      if (ts.isIfStatement(s)) {
+        if (hasNullishReturn(branchStmts(s.thenStatement))) return true;
+        if (s.elseStatement && hasNullishReturn(branchStmts(s.elseStatement))) return true;
+      }
+    }
+    return false;
+  };
+
   /** Collect variables from outer `env` mutated by a statement block (loop body).
-   *  Also rejects break/continue/return/throw inside loops loudly. */
+   *  Also rejects break/return/throw inside loops loudly (unless allowReturn is set). */
   const collectLoopMutations = (
     bodyStmts: readonly ts.Statement[],
     env: Map<string, LeanType>,
     sctx: StmtCtx,
     loopBound: Set<string>,
+    allowReturn = false,
   ): string[] => {
     const mutated = new Set<string>();
     const innerBound = new Set(loopBound);
@@ -1511,6 +1682,7 @@ export function translateSource(
         return;
       }
       if (ts.isReturnStatement(s)) {
+        if (allowReturn) return;
         fail(s, "early 'return' inside loops is not supported in the reproof subset");
       }
       if (ts.isThrowStatement(s)) {
@@ -1789,7 +1961,20 @@ export function translateSource(
     }
 
     if (ts.isReturnStatement(first)) {
-      if (loopStateVars) fail(first, "early 'return' inside loops is not supported");
+      if (loopStateVars) {
+        if (!sctx.earlyReturn) return fail(first, "early 'return' inside loops is not supported");
+        const retExpr = first.expression;
+        if (!retExpr) return fail(first, "bare 'return;' is not supported (functions must return a value)");
+        const { retVar, retType, directOption } = sctx.earlyReturn;
+        const valRaw = transExpr(retExpr, envIn, retType, sctx);
+        const val = coerceExpr(valRaw, retType, first, "early return statement");
+        const retSlotCode = directOption ? val.code : `(some ${val.code})`;
+        const codes = loopStateVars.map((v) => (v === retVar ? retSlotCode : leanIdent(v)));
+        const types = loopStateVars.map((v) => envIn.get(v)!);
+        let t = types[types.length - 1]!;
+        for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
+        return { code: tupleExpr(codes), type: t };
+      }
       const retExpr = first.expression;
       if (!retExpr) return fail(first, "bare 'return;' is not supported (functions must return a value)");
       // Support `return await expr;` inside async functions.
@@ -2039,6 +2224,62 @@ export function translateSource(
       const iterExpr = transExpr(first.expression, envIn, undefined, sctx);
       if (!isListType(iterExpr.type)) return fail(first.expression, `for-of requires an array/list iterable (got ${leanTypeCode(iterExpr.type)})`);
       const bodyStmts = branchStmts(first.statement);
+      if (!loopStateVars && !sctx.inAsync && sctx.expectedReturn && hasReturnStmt(bodyStmts)) {
+        const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([elemIdent.text]), true);
+        const retType = sctx.expectedReturn;
+        const restIsNullReturn =
+          rest.length === 1 &&
+          ts.isReturnStatement(rest[0]!) &&
+          rest[0]!.expression !== undefined &&
+          (rest[0]!.expression.kind === ts.SyntaxKind.NullKeyword ||
+            (ts.isIdentifier(rest[0]!.expression) && rest[0]!.expression.text === "undefined"));
+        const directOption = isOptionType(retType) && restIsNullReturn && !hasNullishReturn(bodyStmts);
+        const retSlotType = directOption ? retType : optionType(retType);
+        const retVar = freshVar("retOpt", envIn);
+        const stateVars = [retVar, ...mutated];
+        const stateTypes = [retSlotType, ...mutated.map((v) => envIn.get(v)!)];
+        let stateType = stateTypes[stateTypes.length - 1]!;
+        for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
+        const initState = tupleExpr(["none", ...mutated.map((v) => leanIdent(v))]);
+
+        const bodyEnv = new Map(envIn);
+        bodyEnv.set(retVar, retSlotType);
+        bodyEnv.set(elemIdent.text, iterExpr.type.elem);
+        const accVar = freshVar("acc", bodyEnv);
+        const bodyRes = transStmts(
+          bodyStmts,
+          bodyEnv,
+          { ...sctx, earlyReturn: { retVar, retType, directOption } },
+          stateVars,
+        );
+        let stepBody = bodyRes.code;
+        for (let i = stateVars.length - 1; i >= 0; i--) {
+          const v = stateVars[i]!;
+          const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
+          stepBody = `(let ${leanIdent(v)} : ${leanTypeCode(stateTypes[i]!)} := ${proj}; ${stepBody})`;
+        }
+        const retProj = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
+        const guardedStep = `(match ${retProj} with | some _ => ${accVar} | none => ${stepBody})`;
+        const foldCode = `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${leanIdent(elemIdent.text)} : ${leanTypeCode(iterExpr.type.elem)}) => ${guardedStep}) ${initState} ${iterExpr.code})`;
+
+        if (directOption && mutated.length === 0) {
+          return { code: foldCode, type: retType };
+        }
+        const resVar = freshVar("loopRes", envIn);
+        const afterEnv = new Map(envIn);
+        afterEnv.set(retVar, retSlotType);
+        const fallback = transStmts(rest, afterEnv, sctx, undefined);
+        const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
+        let afterCode = directOption
+          ? `(match ${retValProj} with | some r => some r | none => ${fallback.code})`
+          : `(match ${retValProj} with | some r => r | none => ${fallback.code})`;
+        for (let i = mutated.length - 1; i >= 0; i--) {
+          const v = mutated[i]!;
+          const proj = tupleProj(resVar, i + 1, stateVars.length);
+          afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
+        }
+        return { code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`, type: retType };
+      }
       const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([elemIdent.text]));
       if (mutated.length === 0) {
         // Pure side-effect-free loop has no effect on return value
@@ -2149,6 +2390,85 @@ export function translateSource(
         : transStmts(rest, new Map(envIn), sctx, loopStateVars);
       const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
       return { code: `(if ${cond.code} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
+    }
+
+    if (ts.isSwitchStatement(first)) {
+      const scrut = transExpr(first.expression, envIn, undefined, sctx);
+      if (scrut.type !== "Int" && scrut.type !== "String" && scrut.type !== "Bool") {
+        return fail(first.expression, `switch expression must be number, string, or boolean (got ${leanTypeCode(scrut.type)})`);
+      }
+      const swVar = freshVar("sw", envIn);
+      const clauses = first.caseBlock.clauses;
+      const groups: { exprs: ts.Expression[]; stmts: ts.Statement[]; terminatesWithBreak: boolean }[] = [];
+      let pendingExprs: ts.Expression[] = [];
+      let defaultStmts: ts.Statement[] | undefined;
+      let defaultBreaks = false;
+
+      const unwrapSingleBlock = (stmts: readonly ts.Statement[]): readonly ts.Statement[] =>
+        stmts.length === 1 && ts.isBlock(stmts[0]!) ? unwrapSingleBlock(stmts[0]!.statements) : stmts;
+      const stripTrailingBreak = (rawStmts: readonly ts.Statement[]): { body: ts.Statement[]; hasBreak: boolean } => {
+        const stmts = unwrapSingleBlock(rawStmts);
+        if (stmts.length > 0 && ts.isBreakStatement(stmts[stmts.length - 1]!)) {
+          return { body: stmts.slice(0, -1), hasBreak: true };
+        }
+        return { body: [...stmts], hasBreak: false };
+      };
+      const endsInReturn = (rawStmts: readonly ts.Statement[]): boolean => {
+        const stmts = unwrapSingleBlock(rawStmts);
+        return stmts.length > 0 && ts.isReturnStatement(stmts[stmts.length - 1]!);
+      };
+
+      for (const clause of clauses) {
+        if (ts.isDefaultClause(clause)) {
+          if (pendingExprs.length > 0) {
+            return fail(clause, "case falling through into default is not supported");
+          }
+          const { body, hasBreak } = stripTrailingBreak(clause.statements);
+          defaultStmts = body;
+          defaultBreaks = hasBreak;
+          continue;
+        }
+        if (clause.statements.length === 0) {
+          pendingExprs.push(clause.expression);
+          continue;
+        }
+        const { body, hasBreak } = stripTrailingBreak(clause.statements);
+        if (!hasBreak && !endsInReturn(body)) {
+          return fail(clause, "switch case must end with 'return' or 'break' (non-empty fallthrough is not supported)");
+        }
+        groups.push({ exprs: [...pendingExprs, clause.expression], stmts: body, terminatesWithBreak: hasBreak });
+        pendingExprs = [];
+      }
+      if (pendingExprs.length > 0) {
+        return fail(first, "trailing empty case clause in switch is not supported");
+      }
+
+      let acc: TypedExpr;
+      if (defaultStmts !== undefined) {
+        const dStmts = defaultBreaks || !endsInReturn(defaultStmts) ? [...defaultStmts, ...rest] : defaultStmts;
+        acc = transStmts(dStmts, new Map(envIn), sctx, loopStateVars);
+      } else if (rest.length > 0 || loopStateVars) {
+        acc = transStmts(rest, new Map(envIn), sctx, loopStateVars);
+      } else {
+        return fail(first, "switch without a 'default' clause requires a fallback statement after the switch");
+      }
+
+      for (let i = groups.length - 1; i >= 0; i--) {
+        const g = groups[i]!;
+        const conds = g.exprs.map((e) => {
+          const ev = transExpr(e, envIn, scrut.type, sctx);
+          if (!sameLeanType(ev.type, scrut.type)) {
+            fail(e, `switch case type ${leanTypeCode(ev.type)} does not match switch expression type ${leanTypeCode(scrut.type)}`);
+          }
+          return `(decide (${swVar} = ${ev.code}))`;
+        });
+        const condCode = conds.reduce((a, b) => `(${a} || ${b})`);
+        const branchBody = g.terminatesWithBreak ? [...g.stmts, ...rest] : g.stmts;
+        const brRaw = transStmts(branchBody, new Map(envIn), sctx, loopStateVars);
+        const [brT, accT] = unifyBranches(brRaw, acc, first, "'switch'");
+        acc = { code: `(if ${condCode} then ${brT.code} else ${accT.code})`, type: brT.type };
+      }
+      return { code: `(let ${swVar} : ${leanTypeCode(scrut.type)} := ${scrut.code}; ${acc.code})`, type: acc.type };
     }
 
     if (ts.isBlock(first)) return transStmts([...first.statements, ...rest], envIn, sctx, loopStateVars);

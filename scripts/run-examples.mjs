@@ -85,6 +85,14 @@ const cases = [
   { dir: "74-chess-stockfish", entry: "evalAfterScore", expect: 0 },
   { dir: "75-chordear-progression", entry: "partitionProgression", expect: 0 },
   { dir: "76-chordear-advancement", entry: "evalAndThird", expect: 0 },
+  { dir: "77-switch-grid-navigation", entry: "targetIndex", expect: 0 },
+  { dir: "78-floor-div-format-duration", entry: "formatDuration", expect: 0 },
+  { dir: "79-indexof-range-selection", entry: "extendSelection", expect: 0 },
+  { dir: "80-switch-to-ternary-messages", entry: "statusMessage", expect: 0 },
+  { dir: "81-optional-chaining-clamp", entry: "clampValue", expect: 0 },
+  { dir: "82-findindex-slice-find", entry: "nextPendingId", expect: 0 },
+  { dir: "83-ceil-floor-midpoint", entry: "midpoint", expect: 0 },
+  { dir: "84-for-of-early-return", entry: "firstError", expect: 0 },
 ];
 
 let failures = 0;
