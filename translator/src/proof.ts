@@ -60,6 +60,7 @@ const LOOP_LEMMAS = [
   "Int.le_max_right",
   "Int.ediv_nonneg",
   "Int.ediv_ediv_of_nonneg",
+  "String.append_eq_empty_iff",
 ];
 
 const ASYNC_DEFS = [
@@ -559,6 +560,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}grind [${defs}]`,
     `by ${intro}simp only [${richDefs}]; simp`,
     `by ${intro}simp [${richDefs}]; grind`,
+    `by ${intro}simp [${richDefs}]; repeat (split <;> try simp_all [${richDefs}])`,
   ].filter((c, i, arr) => arr.indexOf(c) === i);
 
   // Case splits on Option / TsAsync parameters (and nested cases for up to 2).

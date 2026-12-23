@@ -420,28 +420,42 @@ export function translateSource(
   };
   visit(entryName, []);
 
+  const inferLiteralParamType = (init: ts.Expression): LeanType | undefined => {
+    if (ts.isNumericLiteral(init)) return "Int";
+    if (ts.isPrefixUnaryExpression(init) && init.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(init.operand)) return "Int";
+    if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) return "String";
+    if (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) return "Bool";
+    return undefined;
+  };
+
   interface Sig {
     params: ParamMeta[];
     paramNodes: readonly ts.ParameterDeclaration[];
+    defaultInits: (ts.Expression | undefined)[];
     annotatedReturn: LeanType | undefined;
     returnType?: LeanType;
   }
   const sigs = new Map<string, Sig>();
   for (const name of order) {
     const fn = fnLikes.get(name)!;
+    const defaultInits: (ts.Expression | undefined)[] = [];
     const params: ParamMeta[] = fn.params.map((p, idx) => {
       if (p.dotDotDotToken) fail(p, `rest parameters are not supported (parameter of '${name}')`);
-      if (p.initializer) fail(p, `default parameter values are not supported (parameter of '${name}')`);
       if (p.questionToken) fail(p, `optional parameters are not supported (parameter of '${name}')`);
       if (ts.isIdentifier(p.name)) {
         const pName = p.name;
-        const t = annotationType(p.type, `parameter '${pName.text}' of '${name}'`, p);
-        if (!t) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit type annotation`);
-        return { tsName: pName.text, leanName: leanIdent(pName.text), type: t };
+        const baseT = annotationType(p.type, `parameter '${pName.text}' of '${name}'`, p)
+          ?? (p.initializer ? inferLiteralParamType(p.initializer) : undefined);
+        if (!baseT) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit type annotation`);
+        defaultInits.push(p.initializer);
+        const paramT = p.initializer && !isOptionType(baseT) ? optionType(baseT) : baseT;
+        return { tsName: pName.text, leanName: leanIdent(pName.text), type: paramT };
       }
       if (ts.isObjectBindingPattern(p.name) || ts.isArrayBindingPattern(p.name)) {
+        if (p.initializer) fail(p, `default parameter values on destructured parameters are not supported (parameter of '${name}')`);
         const t = annotationType(p.type, `destructured parameter #${idx + 1} of '${name}'`, p);
         if (!t) return fail(p, `destructured parameter #${idx + 1} of '${name}' needs an explicit type annotation`);
+        defaultInits.push(undefined);
         const synth = `param_${idx}`;
         return { tsName: synth, leanName: synth, type: t };
       }
@@ -455,6 +469,7 @@ export function translateSource(
     sigs.set(name, {
       params,
       paramNodes: fn.params,
+      defaultInits,
       annotatedReturn: annotationType(fn.returnTypeNode, `return type of '${name}'`, fn.node),
     });
   }
@@ -1132,6 +1147,14 @@ export function translateSource(
           const recv = transExpr(objNode, env, undefined, sctx);
           if (!isListType(recv.type)) return fail(objNode, `.${prop} needs a list receiver (got ${leanTypeCode(recv.type)})`);
           const elem = recv.type.elem;
+          if (prop === "filter" && ts.isIdentifier(expr.arguments[0]!) && expr.arguments[0]!.text === "Boolean" && !env.has("Boolean")) {
+            const ev = freshVar("boolEl", env);
+            if (elem === "String") return { code: `(List.filter (fun (${ev} : String) => decide (${ev} ≠ "")) ${recv.code})`, type: recv.type };
+            if (elem === "Int") return { code: `(List.filter (fun (${ev} : Int) => decide (${ev} ≠ 0)) ${recv.code})`, type: recv.type };
+            if (elem === "Bool") return { code: `(List.filter (fun (${ev} : Bool) => ${ev}) ${recv.code})`, type: recv.type };
+            if (isOptionType(elem)) return { code: `(List.filter (fun (${ev} : ${leanTypeCode(elem)}) => decide (${ev} ≠ none)) ${recv.code})`, type: recv.type };
+            return fail(expr, `.filter(Boolean) is not supported on list of ${leanTypeCode(elem)}`);
+          }
           const cb = transUnaryCb(expr.arguments[0]!, elem, env, sctx, prop, "Bool");
           if (cb.cod !== "Bool") return fail(expr.arguments[0]!, `.${prop}() predicate must return boolean (got ${leanTypeCode(cb.cod)}); JS truthiness is not modelled`);
           if (prop === "filter") return { code: `(List.filter ${cb.code} ${recv.code})`, type: recv.type };
@@ -1240,6 +1263,20 @@ export function translateSource(
           if (recv.type === "String") return { code: `(tsSlice ${recv.code} ${start.code} ${endCode})`, type: "String" };
           if (isListType(recv.type)) return { code: `(tsListSlice ${recv.code} ${start.code} ${endCode})`, type: recv.type };
           return fail(objNode, `slice needs a string or list receiver (got ${leanTypeCode(recv.type)})`);
+        }
+        if (prop === "join") {
+          if (expr.arguments.length > 1) fail(expr, `.join() takes 0 or 1 argument (separator)`);
+          const recv = transExpr(objNode, env, undefined, sctx);
+          if (!isListType(recv.type) || recv.type.elem !== "String") {
+            return fail(objNode, `.join() needs a string[] receiver (got ${leanTypeCode(recv.type)})`);
+          }
+          let sepCode = '","';
+          if (expr.arguments.length === 1) {
+            const sep = transExpr(expr.arguments[0]!, env, "String", sctx);
+            if (sep.type !== "String") fail(expr.arguments[0]!, `.join() separator must be String (got ${leanTypeCode(sep.type)})`);
+            sepCode = sep.code;
+          }
+          return { code: `(tsIntercalate ${sepCode} ${recv.code})`, type: "String" };
         }
         if (prop === "startsWith" || prop === "endsWith") {
           if (expr.arguments.length !== 1) fail(expr, `.${prop}() takes exactly 1 argument`);
@@ -2659,8 +2696,17 @@ export function translateSource(
     for (let pi = 0; pi < sig.params.length; pi++) {
       const p = sig.params[pi]!;
       const pNode = sig.paramNodes[pi]!;
+      const dfltInit = sig.defaultInits[pi];
       if (ts.isIdentifier(pNode.name)) {
-        env.set(p.tsName, p.type);
+        if (dfltInit && isOptionType(p.type)) {
+          const innerT = p.type.elem;
+          const dfltExpr = transExpr(dfltInit, env, innerT);
+          const coerced = coerceExpr(dfltExpr, innerT, dfltInit, `default value of '${p.tsName}'`);
+          env.set(p.tsName, innerT);
+          destructWrappers.push((inner) => `(let ${p.leanName} : ${leanTypeCode(innerT)} := (Option.getD ${p.leanName} ${coerced.code}); ${inner})`);
+        } else {
+          env.set(p.tsName, p.type);
+        }
       } else {
         destructWrappers.push(preparePattern(pNode.name, p.leanName, p.type, env, pNode));
       }
