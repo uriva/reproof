@@ -322,10 +322,27 @@ export function translateSource(
     }
     if (ts.isTypeReferenceNode(node)) {
       const refName = node.typeName.getText(sf);
-      if ((refName === "Array" || refName === "ReadonlyArray") && node.typeArguments?.length === 1) {
-        const el = annotationType(node.typeArguments[0], `${what} array element`, at, resolving);
-        if (el === undefined) return fail(at, `${what} array element needs a type`);
+      if ((refName === "Array" || refName === "ReadonlyArray" || refName === "Set" || refName === "ReadonlySet") && node.typeArguments?.length === 1) {
+        const el = annotationType(node.typeArguments[0], `${what} collection element`, at, resolving);
+        if (el === undefined) return fail(at, `${what} collection element needs a type`);
         return listType(el);
+      }
+      if (refName === "Readonly" && node.typeArguments?.length === 1) {
+        return annotationType(node.typeArguments[0], what, at, resolving);
+      }
+      if (refName === "Record" && node.typeArguments?.length === 2) {
+        const k = annotationType(node.typeArguments[0], `${what} Record key`, at, resolving);
+        const v = annotationType(node.typeArguments[1], `${what} Record value`, at, resolving);
+        if (k !== "String" && k !== "Int") return fail(at, `${what} Record key must be string or number`);
+        if (v === undefined) return fail(at, `${what} Record value needs a type`);
+        return funType(k, v);
+      }
+      if (refName === "Partial" && node.typeArguments?.length === 1) {
+        const inner = annotationType(node.typeArguments[0], `${what} Partial inner`, at, resolving);
+        if (inner && isFunType(inner)) {
+          return funType(inner.dom, isOptionType(inner.cod) ? inner.cod : optionType(inner.cod));
+        }
+        return fail(at, `${what} Partial<T> is only supported on Record<K, V> types`);
       }
       if (refName === "Promise" && node.typeArguments?.length === 1) {
         const el = annotationType(node.typeArguments[0], `${what} Promise element`, at, resolving);
@@ -1183,19 +1200,23 @@ export function translateSource(
           if (sameLeanType(rhs.type, recv.type.elem)) return { code: `(${recv.code} ++ [${rhs.code}])`, type: recv.type };
           return fail(expr.arguments[0]!, `.concat() argument must be ${leanTypeCode(recv.type)} or ${leanTypeCode(recv.type.elem)} (got ${leanTypeCode(rhs.type)})`);
         }
-        if (prop === "includes") {
-          if (expr.arguments.length !== 1) fail(expr, `.includes() takes exactly 1 argument`);
+        if (prop === "includes" || prop === "has") {
+          if (expr.arguments.length !== 1) fail(expr, `.${prop}() takes exactly 1 argument`);
           const recv = transExpr(objNode, env, undefined, sctx);
-          if (!isListType(recv.type)) return fail(objNode, `.includes() needs a list receiver (got ${leanTypeCode(recv.type)})`);
+          if (!isListType(recv.type)) return fail(objNode, `.${prop} needs a list/Set receiver (got ${leanTypeCode(recv.type)})`);
           const needle = transExpr(expr.arguments[0]!, env, recv.type.elem, sctx);
-          if (!sameLeanType(needle.type, recv.type.elem)) return fail(expr.arguments[0]!, `.includes() argument must be ${leanTypeCode(recv.type.elem)}`);
-          if (isFunType(recv.type.elem)) return fail(expr, `.includes() on function lists is not supported`);
+          if (!sameLeanType(needle.type, recv.type.elem)) return fail(expr.arguments[0]!, `.${prop}() argument must be ${leanTypeCode(recv.type.elem)}`);
+          if (isFunType(recv.type.elem)) return fail(expr, `.${prop}() on function lists is not supported`);
           const ev = freshVar("incEl", env);
           return { code: `(List.any ${recv.code} (fun (${ev} : ${leanTypeCode(recv.type.elem)}) => decide (${ev} = ${needle.code})))`, type: "Bool" };
         }
         if (prop === "slice") {
-          if (expr.arguments.length < 1 || expr.arguments.length > 2) fail(expr, `slice takes 1 or 2 arguments (start[, stop]), got ${expr.arguments.length}`);
+          if (expr.arguments.length > 2) fail(expr, `slice takes 0, 1, or 2 arguments ([start[, stop]]), got ${expr.arguments.length}`);
           const recv = transExpr(objNode, env, undefined, sctx);
+          if (expr.arguments.length === 0) {
+            if (recv.type === "String" || isListType(recv.type)) return recv;
+            return fail(objNode, `slice needs a string or list receiver (got ${leanTypeCode(recv.type)})`);
+          }
           const start = transExpr(expr.arguments[0]!, env, "Int", sctx);
           if (start.type !== "Int") fail(expr.arguments[0]!, `slice start must be a number (got ${leanTypeCode(start.type)})`);
           let endCode: string;
@@ -1294,16 +1315,34 @@ export function translateSource(
       if (terms.length === 0) return { code: `""`, type: "String" };
       return { code: terms.reduce((acc, t) => `(${acc} ++ ${t})`), type: "String" };
     }
+    if (ts.isNewExpression(expr)) {
+      if (ts.isIdentifier(expr.expression) && expr.expression.text === "Set" && !env.has("Set")) {
+        if (!expr.arguments || expr.arguments.length === 0) {
+          if (expected && isListType(expected)) return { code: "[]", type: expected };
+          return fail(expr, "empty 'new Set()' requires an expected element type");
+        }
+        if (expr.arguments.length !== 1) return fail(expr, "new Set() takes at most 1 argument");
+        const arg = transExpr(expr.arguments[0]!, env, expected, sctx);
+        if (!isListType(arg.type)) return fail(expr.arguments[0]!, `new Set() argument must be an array/list (got ${leanTypeCode(arg.type)})`);
+        return arg;
+      }
+      return fail(expr, `unsupported 'new' expression in reproof subset`);
+    }
     if (ts.isObjectLiteralExpression(expr)) {
       if (expr.properties.length === 0) return fail(expr, "empty object literals are not supported");
       const recExpected = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
-      // Decide between finite-map object literal ({ 1: "st", 2: "nd" }) and structural record ({ a: 1, b: "x" }).
+      // Decide between finite-map object literal ({ 1: "st", 2: "nd" } or Record<K, V>) and structural record ({ a: 1, b: "x" }).
+      const expectFunMap = expected !== undefined && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int");
       const allNumericOrStringKeys = expr.properties.every(
-        (p) => ts.isPropertyAssignment(p) && (ts.isNumericLiteral(p.name) || ts.isStringLiteral(p.name)),
+        (p) =>
+          ts.isPropertyAssignment(p) &&
+          (ts.isNumericLiteral(p.name) || ts.isStringLiteral(p.name) || (expectFunMap && ts.isIdentifier(p.name))),
       );
-      if (allNumericOrStringKeys && !(recExpected && isRecordType(recExpected))) {
+      if ((expectFunMap || allNumericOrStringKeys) && !(recExpected && isRecordType(recExpected))) {
+        if (!allNumericOrStringKeys) return fail(expr, "Record/lookup object literal only supports literal or identifier property assignments");
         const entries: { keyCode: string; value: TypedExpr }[] = [];
-        let keyType: "Int" | "String" | undefined;
+        let keyType: "Int" | "String" | undefined = expectFunMap ? (expected.dom as "Int" | "String") : undefined;
+        const valExp = expectFunMap ? (isOptionType(expected.cod) ? expected.cod.elem : expected.cod) : undefined;
         let valType: LeanType | undefined;
         for (const prop of expr.properties as ts.NodeArray<ts.PropertyAssignment>) {
           const nameNode = prop.name;
@@ -1314,26 +1353,32 @@ export function translateSource(
             if (!Number.isInteger(kv)) return fail(nameNode, "object numeric keys must be integers");
             kt = "Int";
             keyCode = `${kv}`;
+          } else if (ts.isStringLiteral(nameNode)) {
+            kt = "String";
+            keyCode = JSON.stringify(nameNode.text);
           } else {
             kt = "String";
-            keyCode = JSON.stringify((nameNode as ts.StringLiteral).text);
+            keyCode = JSON.stringify((nameNode as ts.Identifier).text);
           }
           if (keyType === undefined) keyType = kt;
-          else if (keyType !== kt) return fail(prop, "object keys must be all numeric or all strings");
-          const v = transExpr(prop.initializer, env, undefined, sctx);
+          else if (keyType !== kt) return fail(prop, "object keys must match the expected key type (all numeric or all strings)");
+          const v = transExpr(prop.initializer, env, valExp, sctx);
           if (valType === undefined) valType = v.type;
           else if (!sameLeanType(valType, v.type)) return fail(prop, "finite-map object literal values must all have the same type");
           entries.push({ keyCode, value: v });
         }
         const vt = valType!;
-        const dflt = defaultCode(vt);
+        const wrapOption = expectFunMap && isOptionType(expected.cod);
+        const dflt = wrapOption ? "none" : defaultCode(vt);
         if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(vt)} are not supported (no out-of-bounds default)`);
         const kvName = freshVar("objKey", env);
         let code = dflt;
         for (let i = entries.length - 1; i >= 0; i--) {
-          code = `(if (decide (${kvName} = ${entries[i]!.keyCode})) then ${entries[i]!.value.code} else ${code})`;
+          const vCode = wrapOption ? `(some ${entries[i]!.value.code})` : entries[i]!.value.code;
+          code = `(if (decide (${kvName} = ${entries[i]!.keyCode})) then ${vCode} else ${code})`;
         }
-        return { code: `(fun (${kvName} : ${keyType}) => ${code})`, type: funType(keyType!, vt) };
+        const codType = wrapOption ? optionType(vt) : vt;
+        return { code: `(fun (${kvName} : ${keyType}) => ${code})`, type: funType(keyType!, codType) };
       }
 
       // Structural record literal (supports shorthand `{ a }` and spread `{ ...base, a: 2 }`).
@@ -1828,17 +1873,18 @@ export function translateSource(
     return found;
   };
 
-  /** Parse `for (let i = start; i < end; i++)` header. */
+  /** Parse `for (let i = start; i < end; i++)` or `for (let i = start; i <= end; i++)` header. */
   const parseIndexedFor = (
     stmt: ts.ForStatement,
-  ): { idxName: string; startNode: ts.Expression; endNode: ts.Expression } | undefined => {
+  ): { idxName: string; startNode: ts.Expression; endNode: ts.Expression; inclusive: boolean } | undefined => {
     if (!stmt.initializer || !ts.isVariableDeclarationList(stmt.initializer)) return undefined;
     if (stmt.initializer.declarations.length !== 1) return undefined;
     const decl = stmt.initializer.declarations[0]!;
     if (!ts.isIdentifier(decl.name) || !decl.initializer) return undefined;
     const idxName = decl.name.text;
     if (!stmt.condition || !ts.isBinaryExpression(stmt.condition)) return undefined;
-    if (stmt.condition.operatorToken.kind !== ts.SyntaxKind.LessThanToken) return undefined;
+    const opKind = stmt.condition.operatorToken.kind;
+    if (opKind !== ts.SyntaxKind.LessThanToken && opKind !== ts.SyntaxKind.LessThanEqualsToken) return undefined;
     if (!ts.isIdentifier(stmt.condition.left) || stmt.condition.left.text !== idxName) return undefined;
     const endNode = stmt.condition.right;
     if (!stmt.incrementor) return undefined;
@@ -1854,7 +1900,7 @@ export function translateSource(
         inc.left.text === idxName &&
         literalIntValue(inc.right) === 1);
     if (!validInc) return undefined;
-    return { idxName, startNode: decl.initializer, endNode };
+    return { idxName, startNode: decl.initializer, endNode, inclusive: opKind === ts.SyntaxKind.LessThanEqualsToken };
   };
 
   /** Detect `new Array(countExpr)`. */
@@ -2010,6 +2056,7 @@ export function translateSource(
             const forInfo = parseIndexedFor(rest[0]!);
             if (
               forInfo &&
+              !forInfo.inclusive &&
               literalIntValue(forInfo.startNode) === 0 &&
               forInfo.endNode.getText(sf) === countExpr.getText(sf)
             ) {
@@ -2139,7 +2186,12 @@ export function translateSource(
         const init = annotated ? coerceExpr(initRaw, annotated, decl, `variable '${declName.text}'`) : initRaw;
         const env2 = new Map(env);
         env2.set(declName.text, init.type);
-        const isFreshArray = ts.isArrayLiteralExpression(declInit);
+        const isFreshArray =
+          ts.isArrayLiteralExpression(declInit) ||
+          (ts.isCallExpression(declInit) &&
+            ts.isPropertyAccessExpression(declInit.expression) &&
+            declInit.expression.name.text === "slice" &&
+            isListType(init.type));
         const nextCtx: StmtCtx = {
           ...curCtx,
           mutVars: isLet ? new Set([...curCtx.mutVars, declName.text]) : curCtx.mutVars,
@@ -2210,6 +2262,28 @@ export function translateSource(
         const val = coerceExpr(transExpr(e.arguments[0]!, envIn, curType.elem, sctx), curType.elem, e.arguments[0]!, `${vName}.push()`);
         const inner = transStmts(rest, envIn, sctx, loopStateVars);
         return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := (${leanIdent(vName)} ++ [${val.code}]); ${inner.code})`, type: inner.type };
+      }
+      // localArr.splice(idx, 0, val)
+      if (
+        ts.isCallExpression(e) &&
+        ts.isPropertyAccessExpression(e.expression) &&
+        e.expression.name.text === "splice" &&
+        ts.isIdentifier(e.expression.expression)
+      ) {
+        if (e.arguments.length !== 3 || literalIntValue(e.arguments[1]!) !== 0) {
+          return fail(e, ".splice() is only supported for single-element insertion: arr.splice(idx, 0, val)");
+        }
+        const vName = e.expression.expression.text;
+        const curType = envIn.get(vName);
+        if (!curType || !isListType(curType)) return fail(e, `'${vName}' must be a local array for .splice()`);
+        if (!sctx.mutArrays.has(vName)) return fail(e, `cannot call '${vName}.splice()' on a parameter array (would mutate caller's array)`);
+        const idx = transExpr(e.arguments[0]!, envIn, "Int", sctx);
+        if (idx.type !== "Int") return fail(e.arguments[0]!, ".splice() index must be Int");
+        const val = coerceExpr(transExpr(e.arguments[2]!, envIn, curType.elem, sctx), curType.elem, e.arguments[2]!, `${vName}.splice()`);
+        const inner = transStmts(rest, envIn, sctx, loopStateVars);
+        const vLean = leanIdent(vName);
+        const spliced = `(((tsListSlice ${vLean} 0 ${idx.code}) ++ [${val.code}]) ++ (tsListSlice ${vLean} ${idx.code} (${vLean}.length : Int)))`;
+        return { code: `(let ${vLean} : ${leanTypeCode(curType)} := ${spliced}; ${inner.code})`, type: inner.type };
       }
       return fail(first, "unsupported expression statement (only local assignments, ++/--, and local arr.push() are supported)");
     }
@@ -2302,6 +2376,7 @@ export function translateSource(
       // Smart direct-list lowering when looping 0..xs.length or 1..xs.length and i is only used as xs[i].
       const startLit = literalIntValue(info.startNode);
       if (
+        !info.inclusive &&
         (startLit === 0 || startLit === 1) &&
         ts.isPropertyAccessExpression(info.endNode) &&
         info.endNode.name.text === "length" &&
@@ -2328,7 +2403,8 @@ export function translateSource(
       const startT = transExpr(info.startNode, envIn, "Int", sctx);
       const endT = transExpr(info.endNode, envIn, "Int", sctx);
       if (startT.type !== "Int" || endT.type !== "Int") return fail(first, "for-loop bounds must be Int");
-      return emitFoldLoop(`(tsRange ${startT.code} ${endT.code})`, "Int", info.idxName, bodyStmts, mutated, rest, envIn, sctx, loopStateVars);
+      const stopCode = info.inclusive ? `(${endT.code} + 1)` : endT.code;
+      return emitFoldLoop(`(tsRange ${startT.code} ${stopCode})`, "Int", info.idxName, bodyStmts, mutated, rest, envIn, sctx, loopStateVars);
     }
 
     if (ts.isIfStatement(first)) {
@@ -2553,10 +2629,10 @@ export function translateSource(
       fail(gd.node, `top-level const '${gd.name}' must be a literal table (literal arrays/records/strings/numbers, optionally referencing earlier consts)`);
     }
     const annotated = annotationType(gd.typeNode, `const '${gd.name}'`, gd.node);
-    const initRaw = transExpr(gd.init, new Map([...globals].map(([n, v]) => [n, v.type])), annotated);
+    const initRaw = transExpr(gd.init, new Map(), annotated);
     const initT = annotated ? coerceExpr(initRaw, annotated, gd.node, `const '${gd.name}'`) : initRaw;
     const t = annotated ?? initT.type;
-    if (isFunType(t)) fail(gd.node, `top-level const '${gd.name}' cannot hold a function`);
+    if (isFunType(t) && !ts.isObjectLiteralExpression(gd.init)) fail(gd.node, `top-level const '${gd.name}' cannot hold a function`);
     globals.set(gd.name, { type: t });
     constLeanNames.push(`${prefix}${leanIdent(gd.name)}`);
     globalDefs.push(`def ${prefix}${leanIdent(gd.name)} : ${leanTypeCode(t)} := ${initT.code}`);

@@ -93,6 +93,10 @@ const cases = [
   { dir: "82-findindex-slice-find", entry: "nextPendingId", expect: 0 },
   { dir: "83-ceil-floor-midpoint", entry: "midpoint", expect: 0 },
   { dir: "84-for-of-early-return", entry: "firstError", expect: 0 },
+  { dir: "85-record-lookup-table", entry: "statusNotice", expect: 0 },
+  { dir: "86-splice-to-immutable-insert", entry: "insertOrdered", expect: 0 },
+  { dir: "87-set-partition-to-filter", entry: "partitionRemoved", expect: 0 },
+  { dir: "88-inclusive-for-to-reduce", entry: "bestColumnCount", expect: 0 },
 ];
 
 let failures = 0;
