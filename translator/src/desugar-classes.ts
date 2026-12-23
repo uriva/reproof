@@ -15,6 +15,7 @@ interface FieldInfo {
 interface MethodInfo {
   name: string;
   isGetter: boolean;
+  isStatic: boolean;
   isAsync: boolean;
   isVoid: boolean;
   mutates: boolean;
@@ -33,9 +34,16 @@ interface ClassInfo {
   ctorParams: { name: string; typeText: string; isParamProp: boolean }[];
   ctorBody?: ts.Block;
   methods: Map<string, MethodInfo>;
+  staticMethods: Map<string, MethodInfo>;
   getters: Map<string, MethodInfo>;
   isStateful: boolean;
 }
+
+const memberNameText = (name: ts.PropertyName | ts.MemberName): string | undefined => {
+  if (ts.isIdentifier(name)) return name.text;
+  if (ts.isPrivateIdentifier(name)) return `__priv_${name.text.slice(1)}`;
+  return undefined;
+};
 
 const hasModifier = (node: ts.Node, kind: ts.SyntaxKind): boolean => {
   const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
@@ -70,7 +78,7 @@ function collectThisMutations(body: ts.Block | ts.Expression, fieldNames: Set<st
         op === ts.SyntaxKind.MinusEqualsToken ||
         op === ts.SyntaxKind.AsteriskEqualsToken
       ) {
-        if (fieldNames.has(n.left.name.text)) mutatesField = true;
+        if (fieldNames.has(memberNameText(n.left.name) ?? "")) mutatesField = true;
       }
     }
     if (
@@ -78,19 +86,19 @@ function collectThisMutations(body: ts.Block | ts.Expression, fieldNames: Set<st
       (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) &&
       ts.isPropertyAccessExpression(n.operand) &&
       n.operand.expression.kind === ts.SyntaxKind.ThisKeyword &&
-      fieldNames.has(n.operand.name.text)
+      fieldNames.has(memberNameText(n.operand.name) ?? "")
     ) {
       mutatesField = true;
     }
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
       const recv = n.expression.expression;
-      const mName = n.expression.name.text;
+      const mName = memberNameText(n.expression.name) ?? "";
       if (recv.kind === ts.SyntaxKind.ThisKeyword) {
         calledThisMethods.add(mName);
       } else if (
         ts.isPropertyAccessExpression(recv) &&
         recv.expression.kind === ts.SyntaxKind.ThisKeyword &&
-        fieldNames.has(recv.name.text) &&
+        fieldNames.has(memberNameText(recv.name) ?? "") &&
         (mName === "push" || mName === "splice" || mName === "add" || mName === "delete")
       ) {
         mutatesField = true;
@@ -114,15 +122,29 @@ function rewriteMethodBody(
   let tmpCounter = 0;
 
   const rewriteExpr = (node: ts.Node): string => {
+    // ClassName.staticMethod(args) or this.staticMethod(args) inside static method
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const recv = node.expression.expression;
+      const mName = memberNameText(node.expression.name);
+      if (mName && cls.staticMethods.has(mName)) {
+        const isStaticSelf =
+          (method.isStatic && recv.kind === ts.SyntaxKind.ThisKeyword) ||
+          (ts.isIdentifier(recv) && recv.text === cls.name);
+        if (isStaticSelf) {
+          const argList = node.arguments.map((a) => rewriteExpr(a)).join(", ");
+          return `${cls.name}__${mName}(${argList})`;
+        }
+      }
+    }
     // this.method(args)
     if (
       ts.isCallExpression(node) &&
       ts.isPropertyAccessExpression(node.expression) &&
       node.expression.expression.kind === ts.SyntaxKind.ThisKeyword
     ) {
-      const mName = node.expression.name.text;
-      const target = cls.methods.get(mName);
-      if (target) {
+      const mName = memberNameText(node.expression.name);
+      const target = mName ? cls.methods.get(mName) : undefined;
+      if (target && mName) {
         const argList = node.arguments.map((a) => rewriteExpr(a)).join(", ");
         if (cls.isStateful) {
           const allArgs = argList ? `${statePackExpr}, ${argList}` : statePackExpr;
@@ -134,7 +156,7 @@ function rewriteMethodBody(
     }
     // this.field or this.getter
     if (ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ThisKeyword) {
-      const prop = node.name.text;
+      const prop = memberNameText(node.name) ?? node.name.text;
       if (inlineMap.has(prop)) return `(${inlineMap.get(prop)!})`;
       if (cls.getters.has(prop)) {
         if (cls.isStateful) return `${cls.name}__${prop}(${statePackExpr})`;
@@ -192,14 +214,17 @@ function rewriteMethodBody(
     const raw = sf.text.slice(start, end);
     const replacements: { from: number; to: number; text: string }[] = [];
     const visit = (child: ts.Node): void => {
-      if (
-        ts.isCallExpression(child) &&
-        ts.isPropertyAccessExpression(child.expression) &&
-        child.expression.expression.kind === ts.SyntaxKind.ThisKeyword &&
-        cls.methods.has(child.expression.name.text)
-      ) {
-        replacements.push({ from: child.getStart(sf) - start, to: child.getEnd() - start, text: rewriteExpr(child) });
-        return;
+      if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)) {
+        const recv = child.expression.expression;
+        const mName = memberNameText(child.expression.name);
+        if (
+          mName &&
+          ((recv.kind === ts.SyntaxKind.ThisKeyword && (cls.methods.has(mName) || (method.isStatic && cls.staticMethods.has(mName)))) ||
+            (ts.isIdentifier(recv) && recv.text === cls.name && cls.staticMethods.has(mName)))
+        ) {
+          replacements.push({ from: child.getStart(sf) - start, to: child.getEnd() - start, text: rewriteExpr(child) });
+          return;
+        }
       }
       if (ts.isPropertyAccessExpression(child) && child.expression.kind === ts.SyntaxKind.ThisKeyword) {
         replacements.push({ from: child.getStart(sf) - start, to: child.getEnd() - start, text: rewriteExpr(child) });
@@ -428,6 +453,7 @@ export function desugarClasses(
     const ctorParams: { name: string; typeText: string; isParamProp: boolean }[] = [];
     let ctorBody: ts.Block | undefined;
     const methods = new Map<string, MethodInfo>();
+    const staticMethods = new Map<string, MethodInfo>();
     const getters = new Map<string, MethodInfo>();
 
     for (const member of stmt.members) {
@@ -449,13 +475,15 @@ export function desugarClasses(
         ctorBody = member.body;
       } else if (ts.isPropertyDeclaration(member)) {
         if (hasModifier(member, ts.SyntaxKind.StaticKeyword)) continue;
-        if (!ts.isIdentifier(member.name)) fail(member, "computed class property names are not supported");
+        const propName = memberNameText(member.name);
+        if (!propName) fail(member, "computed class property names are not supported");
         if (member.initializer && ts.isArrowFunction(member.initializer)) {
           const arrow = member.initializer;
           const isVoid = arrow.type?.kind === ts.SyntaxKind.VoidKeyword;
-          methods.set(member.name.text, {
-            name: member.name.text,
+          methods.set(propName, {
+            name: propName,
             isGetter: false,
+            isStatic: false,
             isAsync: hasModifier(arrow, ts.SyntaxKind.AsyncKeyword),
             isVoid,
             mutates: false,
@@ -469,22 +497,24 @@ export function desugarClasses(
         }
         const initText = member.initializer?.getText(sf);
         const typeText = member.type?.getText(sf) ?? (member.initializer ? inferFieldTypeFromInit(member.initializer, sf) : undefined);
-        if (!typeText) fail(member, `class field '${member.name.text}' needs a type annotation`);
+        if (!typeText) fail(member, `class field '${propName}' needs a type annotation`);
         allProps.push({
-          name: member.name.text,
+          name: propName,
           typeText,
           initText,
           fromCtorParam: false,
           isReadonly: hasModifier(member, ts.SyntaxKind.ReadonlyKeyword),
         });
       } else if (ts.isMethodDeclaration(member)) {
-        if (hasModifier(member, ts.SyntaxKind.StaticKeyword)) continue;
-        if (!ts.isIdentifier(member.name)) fail(member, "computed method names are not supported");
-        if (!member.body) fail(member, `method '${member.name.text}' has no body`);
+        const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
+        const mName = memberNameText(member.name);
+        if (!mName) fail(member, "computed method names are not supported");
+        if (!member.body) fail(member, `method '${mName}' has no body`);
         const isVoid = !member.type || member.type.kind === ts.SyntaxKind.VoidKeyword;
-        methods.set(member.name.text, {
-          name: member.name.text,
+        const info: MethodInfo = {
+          name: mName,
           isGetter: false,
+          isStatic,
           isAsync: hasModifier(member, ts.SyntaxKind.AsyncKeyword),
           isVoid,
           mutates: false,
@@ -493,14 +523,18 @@ export function desugarClasses(
           returnTypeText: member.type ? member.type.getText(sf) : "void",
           body: member.body,
           node: member,
-        });
+        };
+        if (isStatic) staticMethods.set(mName, info);
+        else methods.set(mName, info);
       } else if (ts.isGetAccessorDeclaration(member)) {
         if (hasModifier(member, ts.SyntaxKind.StaticKeyword)) continue;
-        if (!ts.isIdentifier(member.name)) fail(member, "computed getter names are not supported");
-        if (!member.body) fail(member, `getter '${member.name.text}' has no body`);
-        getters.set(member.name.text, {
-          name: member.name.text,
+        const gName = memberNameText(member.name);
+        if (!gName) fail(member, "computed getter names are not supported");
+        if (!member.body) fail(member, `getter '${gName}' has no body`);
+        getters.set(gName, {
+          name: gName,
           isGetter: true,
+          isStatic: false,
           isAsync: false,
           isVoid: false,
           mutates: false,
@@ -550,6 +584,7 @@ export function desugarClasses(
       ctorParams,
       ctorBody,
       methods,
+      staticMethods,
       getters,
       isStateful,
     });
@@ -598,6 +633,14 @@ export function desugarClasses(
           const fParams = cls.fields.map((f) => `${f.name}: ${f.typeText}`).join(", ");
           lines.push(`function ${cls.name}__${g.name}(${fParams})${retAnn} {\n${body}\n}`);
         }
+      }
+
+      // Emit static methods
+      for (const m of cls.staticMethods.values()) {
+        const asyncKw = m.isAsync ? "async " : "";
+        const body = rewriteMethodBody(m.body, sf, cls, m);
+        const retAnn = m.returnTypeText && m.returnTypeText !== "void" ? `: ${m.returnTypeText}` : "";
+        lines.push(`${asyncKw}function ${cls.name}__${m.name}(${m.paramsText})${retAnn} {\n${body}\n}`);
       }
 
       // Emit methods

@@ -26,6 +26,12 @@ import ts from "typescript";
 import { InferError, inferLibraryFunction, type Term } from "./inferlib.js";
 import { desugarClasses } from "./desugar-classes.js";
 import {
+  collectModuleTypes,
+  CrossFileTypeLoader,
+  extractStringKeys,
+  type ModuleTypeEnv,
+} from "./resolve-types.js";
+import {
   asyncType,
   flattenProd,
   funType,
@@ -135,6 +141,7 @@ export function translateSource(
   fileName: string,
   prefix: "old_" | "new_",
   entryName: string,
+  resolveDirs: readonly string[] = [],
 ): TranslatedUnit {
   const preSf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const preFail = (node: ts.Node, msg: string): never => {
@@ -145,6 +152,9 @@ export function translateSource(
   };
   const effectiveSource = desugarClasses(sourceText, fileName, entryName, preFail);
   const sf = ts.createSourceFile(fileName, effectiveSource, ts.ScriptTarget.Latest, true);
+  const preTypeEnv = collectModuleTypes(preSf, dirname(resolve(fileName)));
+  const rootTypeEnv: ModuleTypeEnv = { ...collectModuleTypes(sf, dirname(resolve(fileName))), classes: preTypeEnv.classes };
+  const typeLoader = new CrossFileTypeLoader([rootTypeEnv.dir, ...resolveDirs]);
   const fail = (node: ts.Node, msg: string): never => {
     const { line, character } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
     throw new TranslateError(
@@ -166,6 +176,9 @@ export function translateSource(
   const globalDecls: { name: string; init: ts.Expression; typeNode: ts.TypeNode | undefined; node: ts.Node }[] = [];
 
   for (const stmt of sf.statements) {
+    if (ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) {
+      continue;
+    }
     if (ts.isImportDeclaration(stmt)) {
       const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
       if (!spec) fail(stmt, "import specifier must be a string literal");
@@ -197,7 +210,6 @@ export function translateSource(
       typeAliases.set(stmt.name.text, stmt.type);
     } else if (ts.isInterfaceDeclaration(stmt)) {
       if (stmt.typeParameters?.length) fail(stmt, "generic interfaces are not supported");
-      if (stmt.heritageClauses?.length) fail(stmt, "interface extends is not supported");
       interfaces.set(stmt.name.text, stmt);
     } else if (ts.isFunctionDeclaration(stmt)) {
       const fname = stmt.name;
@@ -230,16 +242,132 @@ export function translateSource(
   }
 
   // ---- type annotations ----------------------------------------------------
+  const parseMethodSigType = (
+    params: readonly ts.ParameterDeclaration[],
+    retNode: ts.TypeNode | undefined,
+    what: string,
+    at: ts.Node,
+    resolving: Set<string>,
+    typeEnv: ModuleTypeEnv,
+  ): LeanType => {
+    const ret = annotationType(retNode, `${what} return`, at, resolving, typeEnv);
+    if (!ret) return fail(at, `${what} needs an explicit return type`);
+    if (params.length === 0) return funType("Unit", ret);
+    const pTypes = params.map((p) => {
+      const pt = annotationType(p.type, `${what} parameter`, p, resolving, typeEnv);
+      if (!pt) return fail(p, `${what} parameter needs an explicit type`);
+      return p.initializer && !isOptionType(pt) ? optionType(pt) : pt;
+    });
+    return funTypeOfSig(pTypes, ret);
+  };
+
+  const parseClassPickedMembers = (
+    cls: ts.ClassDeclaration,
+    keys: Set<string>,
+    what: string,
+    at: ts.Node,
+    resolving: Set<string>,
+    typeEnv: ModuleTypeEnv,
+  ): RecordLeanType => {
+    const fields: RecordField[] = [];
+    const seen = new Set<string>();
+    const addField = (name: string, type: LeanType) => {
+      if (!keys.has(name) || seen.has(name)) return;
+      seen.add(name);
+      fields.push({ name, type });
+    };
+    for (const member of cls.members) {
+      if (ts.isConstructorDeclaration(member)) {
+        for (const p of member.parameters) {
+          if (!ts.isIdentifier(p.name) || !keys.has(p.name.text)) continue;
+          const ft = annotationType(p.type, `${what} field '${p.name.text}'`, p, resolving, typeEnv);
+          if (ft) addField(p.name.text, ft);
+        }
+      } else if (ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name) && keys.has(member.name.text)) {
+        const name = member.name.text;
+        if (member.initializer && ts.isArrowFunction(member.initializer)) {
+          addField(name, parseMethodSigType(member.initializer.parameters, member.initializer.type, `${what} method '${name}'`, member, resolving, typeEnv));
+        } else {
+          const ft = annotationType(member.type, `${what} field '${name}'`, member, resolving, typeEnv);
+          if (ft) addField(name, ft);
+        }
+      } else if (ts.isMethodDeclaration(member) && ts.isIdentifier(member.name) && keys.has(member.name.text)) {
+        addField(member.name.text, parseMethodSigType(member.parameters, member.type, `${what} method '${member.name.text}'`, member, resolving, typeEnv));
+      } else if (ts.isGetAccessorDeclaration(member) && ts.isIdentifier(member.name) && keys.has(member.name.text)) {
+        const ft = annotationType(member.type, `${what} getter '${member.name.text}'`, member, resolving, typeEnv);
+        if (ft) addField(member.name.text, ft);
+      }
+    }
+    for (const k of keys) {
+      if (!seen.has(k)) return fail(at, `${what}: picked member '${k}' not found on class '${cls.name?.text ?? "<anon>"}'`);
+    }
+    return recordType(fields);
+  };
+
+  const resolveNamedClass = (
+    name: string,
+    typeEnv: ModuleTypeEnv,
+    visited: Set<string> = new Set(),
+  ): { cls: ts.ClassDeclaration; env: ModuleTypeEnv } | undefined => {
+    const key = `${typeEnv.sf.fileName}:${name}`;
+    if (visited.has(key)) return undefined;
+    visited.add(key);
+    const localCls = typeEnv === rootTypeEnv ? preTypeEnv.classes.get(name) : typeEnv.classes.get(name);
+    if (localCls) return { cls: localCls, env: typeEnv === rootTypeEnv ? preTypeEnv : typeEnv };
+    const imp = typeEnv.importedFrom.get(name);
+    if (imp) {
+      const ext = typeLoader.loadModule(typeEnv.dir, imp.spec);
+      if (ext) return resolveNamedClass(imp.exportedName, ext, visited);
+    }
+    return undefined;
+  };
+
+  const parseInterfaceDecl = (
+    decl: ts.InterfaceDeclaration,
+    what: string,
+    at: ts.Node,
+    resolving: Set<string>,
+    typeEnv: ModuleTypeEnv,
+  ): RecordLeanType => {
+    const baseFields = new Map<string, LeanType>();
+    for (const hc of decl.heritageClauses ?? []) {
+      if (hc.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+      for (const expr of hc.types) {
+        const baseName = expr.expression.getText(typeEnv.sf);
+        const fakeRef = ts.factory.createTypeReferenceNode(baseName, expr.typeArguments);
+        const bt = annotationType(fakeRef, `${what} extends ${baseName}`, expr, resolving, typeEnv);
+        if (!bt || !isRecordType(bt)) return fail(expr, `${what}: interface extends '${baseName}' must resolve to a record type`);
+        for (const f of bt.fields) baseFields.set(f.name, f.type);
+      }
+    }
+    const own = decl.members.length > 0 ? parseRecordMembers(decl.members, what, at, resolving, typeEnv) : undefined;
+    if (own) for (const f of own.fields) baseFields.set(f.name, f.type);
+    if (baseFields.size === 0) return fail(at, `${what}: empty interface '${decl.name.text}' is not supported`);
+    return recordType([...baseFields.entries()].map(([name, type]) => ({ name, type })));
+  };
+
   const parseRecordMembers = (
     members: readonly ts.TypeElement[],
     what: string,
     at: ts.Node,
     resolving: Set<string>,
+    typeEnv: ModuleTypeEnv = rootTypeEnv,
   ): RecordLeanType => {
     const fields: RecordField[] = [];
     const seen = new Set<string>();
     for (const m of members) {
-      if (!ts.isPropertySignature(m)) return fail(m, `${what}: only plain property signatures are supported in record types`);
+      if (ts.isMethodSignature(m)) {
+        const pname = ts.isIdentifier(m.name)
+          ? m.name.text
+          : ts.isStringLiteral(m.name)
+          ? m.name.text
+          : fail(m.name, `${what}: record method name must be an identifier or string literal`);
+        if (seen.has(pname)) return fail(m, `${what}: duplicate record field '${pname}'`);
+        seen.add(pname);
+        fields.push({ name: pname, type: parseMethodSigType(m.parameters, m.type, `${what} method '${pname}'`, m, resolving, typeEnv) });
+        continue;
+      }
+      if (!ts.isPropertySignature(m)) return fail(m, `${what}: only plain property or method signatures are supported in record types`);
       const pname = ts.isIdentifier(m.name)
         ? m.name.text
         : ts.isStringLiteral(m.name)
@@ -247,7 +375,7 @@ export function translateSource(
         : fail(m.name, `${what}: record field name must be an identifier or string literal`);
       if (seen.has(pname)) return fail(m, `${what}: duplicate record field '${pname}'`);
       seen.add(pname);
-      const ft = annotationType(m.type, `${what} field '${pname}'`, m, resolving);
+      const ft = annotationType(m.type, `${what} field '${pname}'`, m, resolving, typeEnv);
       if (!ft) return fail(m, `${what} field '${pname}' needs an explicit type`);
       fields.push({ name: pname, type: m.questionToken && !isOptionType(ft) ? optionType(ft) : ft });
     }
@@ -260,25 +388,46 @@ export function translateSource(
     n.kind === ts.SyntaxKind.UndefinedKeyword ||
     (ts.isLiteralTypeNode(n) && n.literal.kind === ts.SyntaxKind.NullKeyword);
 
+  const isPhantomBrandType = (n: ts.TypeNode): boolean =>
+    ts.isTypeLiteralNode(n) &&
+    n.members.every((m) => ts.isPropertySignature(m) && ts.isComputedPropertyName(m.name));
+
   const annotationType = (
     node: ts.TypeNode | undefined,
     what: string,
     at: ts.Node,
     resolving: Set<string> = new Set(),
+    typeEnv: ModuleTypeEnv = rootTypeEnv,
   ): LeanType | undefined => {
     if (!node) return undefined;
-    if (ts.isParenthesizedTypeNode(node)) return annotationType(node.type, what, at, resolving);
+    if (ts.isParenthesizedTypeNode(node)) return annotationType(node.type, what, at, resolving, typeEnv);
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.ReadonlyKeyword) {
-      return annotationType(node.type, what, at, resolving);
+      return annotationType(node.type, what, at, resolving, typeEnv);
     }
-    if (node.kind === ts.SyntaxKind.NumberKeyword) return "Int";
+    if (node.kind === ts.SyntaxKind.NumberKeyword || node.kind === ts.SyntaxKind.BigIntKeyword) return "Int";
     if (node.kind === ts.SyntaxKind.BooleanKeyword) return "Bool";
     if (node.kind === ts.SyntaxKind.StringKeyword) return "String";
+    if (ts.isIndexedAccessTypeNode(node) && node.indexType.kind === ts.SyntaxKind.NumberKeyword) {
+      const obj = ts.isParenthesizedTypeNode(node.objectType) ? node.objectType.type : node.objectType;
+      if (ts.isTypeQueryNode(obj) && ts.isIdentifier(obj.exprName)) {
+        const qName = obj.exprName.text;
+        const gd = globalDecls.find((g) => g.name === qName);
+        const init = gd ? (ts.isAsExpression(gd.init) ? gd.init.expression : gd.init) : undefined;
+        if (init && ts.isArrayLiteralExpression(init) && init.elements.length > 0) {
+          if (init.elements.every((el) => ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el))) return "String";
+          if (init.elements.every((el) => ts.isNumericLiteral(el))) return "Int";
+        }
+      }
+    }
+    if (ts.isIntersectionTypeNode(node)) {
+      const nonBrands = node.types.filter((m) => !isPhantomBrandType(m));
+      if (nonBrands.length === 1) return annotationType(nonBrands[0], what, at, resolving, typeEnv);
+    }
     if (ts.isTupleTypeNode(node)) {
-      if (node.elements.length < 2) return fail(at, `${what} tuple type needs at least 2 elements (got ${node.getText(sf)})`);
+      if (node.elements.length < 2) return fail(at, `${what} tuple type needs at least 2 elements (got ${node.getText(typeEnv.sf)})`);
       const elTypes = node.elements.map((el, i) => {
         const inner = ts.isNamedTupleMember(el) ? el.type : el;
-        const t = annotationType(inner, `${what} tuple element ${i + 1}`, at, resolving);
+        const t = annotationType(inner, `${what} tuple element ${i + 1}`, at, resolving, typeEnv);
         if (t === undefined) return fail(at, `${what} tuple element ${i + 1} needs a type`);
         return t;
       });
@@ -288,40 +437,36 @@ export function translateSource(
     }
     if (ts.isFunctionTypeNode(node)) {
       const paramTypes = node.parameters.map((p) => {
-        const t = annotationType(p.type, `${what} function-type parameter`, at, resolving);
+        const t = annotationType(p.type, `${what} function-type parameter`, at, resolving, typeEnv);
         if (t === undefined) return fail(at, `${what} function-type parameters need types like '(timestamp: number) => number'`);
         return t;
       });
-      const ret = annotationType(node.type, `${what} function-type return`, at, resolving);
+      const ret = annotationType(node.type, `${what} function-type return`, at, resolving, typeEnv);
       if (ret === undefined) return fail(at, `${what} function type needs a return type`);
-      return funTypeOfSig(paramTypes, ret);
+      return paramTypes.length === 0 ? funType("Unit", ret) : funTypeOfSig(paramTypes, ret);
     }
     if (ts.isArrayTypeNode(node)) {
-      const el = annotationType(node.elementType, `${what} array element`, at, resolving);
+      const el = annotationType(node.elementType, `${what} array element`, at, resolving, typeEnv);
       if (el === undefined) return fail(at, `${what} array element needs a type`);
       return listType(el);
     }
     if (ts.isTypeLiteralNode(node)) {
-      return parseRecordMembers(node.members, what, at, resolving);
+      return parseRecordMembers(node.members, what, at, resolving, typeEnv);
     }
     if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) {
       return "String";
     }
     if (ts.isUnionTypeNode(node)) {
-      // Support:
-      //  1. T | null / T | undefined / T | null | undefined -> Option T
-      //  2. String literal unions ('a' | 'b' [| null]) -> String (or Option String)
-      //  3. T | Promise<T> / Promise<T> | T -> TsAsync T
       const nonNullish = node.types.filter((m) => !isNullishTypeNode(m));
       if (nonNullish.length < node.types.length && nonNullish.length === 1) {
-        const inner = annotationType(nonNullish[0], `${what} nullable base`, at, resolving);
+        const inner = annotationType(nonNullish[0], `${what} nullable base`, at, resolving, typeEnv);
         if (!inner) return fail(at, `${what} nullable type needs a valid base type`);
         return isOptionType(inner) ? inner : optionType(inner);
       }
       if (nonNullish.length >= 2) {
         const allStrings = nonNullish.every((m) => {
           try {
-            return annotationType(m, `${what} union member`, at, resolving) === "String";
+            return annotationType(m, `${what} union member`, at, resolving, typeEnv) === "String";
           } catch {
             return false;
           }
@@ -331,61 +476,107 @@ export function translateSource(
         }
       }
       if (node.types.length === 2) {
-        const t0 = annotationType(node.types[0], `${what} union member 1`, at, resolving);
-        const t1 = annotationType(node.types[1], `${what} union member 2`, at, resolving);
+        const t0 = annotationType(node.types[0], `${what} union member 1`, at, resolving, typeEnv);
+        const t1 = annotationType(node.types[1], `${what} union member 2`, at, resolving, typeEnv);
         if (t0 && t1) {
           if (isAsyncType(t0) && sameLeanType(t0.elem, t1)) return t0;
           if (isAsyncType(t1) && sameLeanType(t1.elem, t0)) return t1;
         }
       }
-      return fail(at, `${what}: only nullable unions (T | null | undefined), string literal unions, and sync-or-async unions (T | Promise<T>) are supported (got ${node.getText(sf)})`);
+      return fail(at, `${what}: only nullable unions (T | null | undefined), string literal unions, and sync-or-async unions (T | Promise<T>) are supported (got ${node.getText(typeEnv.sf)})`);
     }
     if (ts.isTypeReferenceNode(node)) {
-      const refName = node.typeName.getText(sf);
+      const refName = node.typeName.getText(typeEnv.sf);
       if ((refName === "Array" || refName === "ReadonlyArray" || refName === "Set" || refName === "ReadonlySet") && node.typeArguments?.length === 1) {
-        const el = annotationType(node.typeArguments[0], `${what} collection element`, at, resolving);
+        const el = annotationType(node.typeArguments[0], `${what} collection element`, at, resolving, typeEnv);
         if (el === undefined) return fail(at, `${what} collection element needs a type`);
         return listType(el);
       }
       if (refName === "Readonly" && node.typeArguments?.length === 1) {
-        return annotationType(node.typeArguments[0], what, at, resolving);
+        return annotationType(node.typeArguments[0], what, at, resolving, typeEnv);
+      }
+      if ((refName === "Pick" || refName === "Omit") && node.typeArguments?.length === 2) {
+        const keys = extractStringKeys(node.typeArguments[1]!);
+        if (keys && keys.length > 0) {
+          const keySet = new Set(keys);
+          const targetNode = node.typeArguments[0]!;
+          if (refName === "Pick" && ts.isTypeReferenceNode(targetNode) && ts.isIdentifier(targetNode.typeName)) {
+            const foundCls = resolveNamedClass(targetNode.typeName.text, typeEnv);
+            if (foundCls) return parseClassPickedMembers(foundCls.cls, keySet, what, at, resolving, foundCls.env);
+          }
+          const base = annotationType(targetNode, `${what} ${refName} base`, at, resolving, typeEnv);
+          if (base && isRecordType(base)) {
+            const kept = base.fields.filter((f) => (refName === "Pick" ? keySet.has(f.name) : !keySet.has(f.name)));
+            if (kept.length > 0) return recordType(kept);
+          }
+        }
       }
       if (refName === "Record" && node.typeArguments?.length === 2) {
-        const k = annotationType(node.typeArguments[0], `${what} Record key`, at, resolving);
-        const v = annotationType(node.typeArguments[1], `${what} Record value`, at, resolving);
+        const k = annotationType(node.typeArguments[0], `${what} Record key`, at, resolving, typeEnv);
+        const v = annotationType(node.typeArguments[1], `${what} Record value`, at, resolving, typeEnv);
         if (k !== "String" && k !== "Int") return fail(at, `${what} Record key must be string or number`);
         if (v === undefined) return fail(at, `${what} Record value needs a type`);
         return funType(k, v);
       }
       if (refName === "Partial" && node.typeArguments?.length === 1) {
-        const inner = annotationType(node.typeArguments[0], `${what} Partial inner`, at, resolving);
+        const inner = annotationType(node.typeArguments[0], `${what} Partial inner`, at, resolving, typeEnv);
         if (inner && isFunType(inner)) {
           return funType(inner.dom, isOptionType(inner.cod) ? inner.cod : optionType(inner.cod));
         }
-        return fail(at, `${what} Partial<T> is only supported on Record<K, V> types`);
+        if (inner && isRecordType(inner)) {
+          return recordType(inner.fields.map((f) => ({ name: f.name, type: isOptionType(f.type) ? f.type : optionType(f.type) })));
+        }
+        return fail(at, `${what} Partial<T> is only supported on Record<K, V> or object/interface types`);
       }
       if (refName === "Promise" && node.typeArguments?.length === 1) {
-        const el = annotationType(node.typeArguments[0], `${what} Promise element`, at, resolving);
+        const el = annotationType(node.typeArguments[0], `${what} Promise element`, at, resolving, typeEnv);
         if (el === undefined) return fail(at, `${what} Promise element needs a type`);
         return asyncType(el);
       }
-      if (typeAliases.has(refName)) {
-        if (resolving.has(refName)) return fail(at, `recursive type alias '${refName}' is not supported`);
+      const localAliases = typeEnv === rootTypeEnv ? typeAliases : typeEnv.typeAliases;
+      const localIfaces = typeEnv === rootTypeEnv ? interfaces : typeEnv.interfaces;
+      const resKey = `${typeEnv.sf.fileName}:${refName}`;
+      if (localAliases.has(refName)) {
+        if (resolving.has(resKey)) return fail(at, `recursive type alias '${refName}' is not supported`);
         const next = new Set(resolving);
-        next.add(refName);
-        return annotationType(typeAliases.get(refName)!, what, at, next);
+        next.add(resKey);
+        return annotationType(localAliases.get(refName)!, what, at, next, typeEnv);
       }
-      if (interfaces.has(refName)) {
-        if (resolving.has(refName)) return fail(at, `recursive interface '${refName}' is not supported`);
+      if (localIfaces.has(refName)) {
+        if (resolving.has(resKey)) return fail(at, `recursive interface '${refName}' is not supported`);
         const next = new Set(resolving);
-        next.add(refName);
-        return parseRecordMembers(interfaces.get(refName)!.members, what, at, next);
+        next.add(resKey);
+        return parseInterfaceDecl(localIfaces.get(refName)!, what, at, next, typeEnv);
       }
-      if (typeImports.has(refName) && !node.typeArguments?.length) {
+      const imp = typeEnv.importedFrom.get(refName);
+      if (imp && !node.typeArguments?.length) {
+        const ext = typeLoader.loadModule(typeEnv.dir, imp.spec);
+        if (ext) {
+          const extKey = `${ext.sf.fileName}:${imp.exportedName}`;
+          if (!resolving.has(extKey)) {
+            const next = new Set(resolving);
+            next.add(extKey);
+            if (ext.typeAliases.has(imp.exportedName)) {
+              try {
+                return annotationType(ext.typeAliases.get(imp.exportedName)!, what, at, next, ext);
+              } catch {
+                // Fall back to opaque type if external alias uses unsupported types
+              }
+            } else if (ext.interfaces.has(imp.exportedName)) {
+              try {
+                return parseInterfaceDecl(ext.interfaces.get(imp.exportedName)!, what, at, next, ext);
+              } catch {
+                // Fall back to opaque type if external interface uses unsupported types
+              }
+            }
+          }
+        }
+      }
+      if ((typeImports.has(refName) || typeEnv.importedFrom.has(refName)) && !node.typeArguments?.length) {
         return opaqueType(refName);
       }
     }
-    return fail(at, `${what} must be annotated ': number', ': boolean', ': string', a tuple, record, array, nullable (T | null), or Promise<T> type (got ${node.getText(sf)})`);
+    return fail(at, `${what} must be annotated ': number', ': boolean', ': string', a tuple, record, array, nullable (T | null), or Promise<T> type (got ${node.getText(typeEnv.sf)})`);
   };
 
   // ---- call graph: reject recursion, get callee-first order ----------------
@@ -884,6 +1075,10 @@ export function translateSource(
       if (expected && isOptionType(expected)) return { code: "none", type: expected };
       return fail(expr, "'null'/'undefined' requires an expected nullable type (e.g. ': number | null')");
     }
+    if (ts.isBigIntLiteral(expr)) {
+      const cleaned = expr.text.replace(/_/g, "").replace(/n$/, "");
+      return { code: cleaned, type: "Int" };
+    }
     if (ts.isNumericLiteral(expr)) {
       const value = Number(expr.text);
       if (!Number.isInteger(value)) fail(expr, `non-integer literal '${expr.text}': TS float semantics are outside the Int model (use reproof fuzz for float checks)`);
@@ -1316,6 +1511,40 @@ export function translateSource(
           if (cb.cod !== "Bool") return fail(expr.arguments[0]!, `.findLast() predicate must return boolean (got ${leanTypeCode(cb.cod)})`);
           return { code: `(List.find? ${cb.code} (List.reverse ${recv.code}))`, type: optionType(recv.type.elem) };
         }
+        // Check if receiver is a record with a function-typed field/method (e.g. deps.format(n) or surface.isOpen())
+        const maybeRecv = (() => {
+          try {
+            return transExpr(objNode, env, undefined, sctx);
+          } catch {
+            return undefined;
+          }
+        })();
+        if (maybeRecv && isRecordType(maybeRecv.type)) {
+          const idx = maybeRecv.type.fields.findIndex((f) => f.name === prop);
+          if (idx >= 0) {
+            const fieldType = maybeRecv.type.fields[idx]!.type;
+            if (isFunType(fieldType)) {
+              const fnCode = tupleProj(maybeRecv.code, idx, maybeRecv.type.fields.length);
+              if (expr.arguments.length === 0 && fieldType.dom === "Unit") {
+                return { code: `(${fnCode} ())`, type: fieldType.cod };
+              }
+              let curType: LeanType = fieldType;
+              const argCodes: string[] = [];
+              for (const [i, a] of expr.arguments.entries()) {
+                if (!isFunType(curType)) return fail(expr, `call to '.${prop}()' has too many arguments (argument ${i + 1})`);
+                const atRaw = transExpr(a, env, curType.dom, sctx);
+                const at = coerceExpr(atRaw, curType.dom, a, `argument ${i + 1} to '.${prop}()'`);
+                argCodes.push(at.code);
+                curType = curType.cod;
+              }
+              while (isFunType(curType) && isOptionType(curType.dom)) {
+                argCodes.push("none");
+                curType = curType.cod;
+              }
+              return { code: `(${fnCode} ${argCodes.join(" ")})`, type: curType };
+            }
+          }
+        }
         return fail(expr, `method '.${prop}()' is not supported in the subset`);
       }
 
@@ -1326,6 +1555,12 @@ export function translateSource(
         const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
         if (!isAsyncType(arg.type)) fail(expr.arguments[0]!, `isPromise() expects a Promise / T | Promise<T> argument (got ${leanTypeCode(arg.type)})`);
         return { code: `(tsIsPromise ${arg.code})`, type: "Bool" };
+      }
+      if (calleeName === "BigInt" && !env.has("BigInt") && !fnLikes.has("BigInt") && !imports.has("BigInt")) {
+        if (expr.arguments.length !== 1) fail(expr, "BigInt() takes exactly 1 argument");
+        const arg = transExpr(expr.arguments[0]!, env, "Int", sctx);
+        if (arg.type !== "Int") fail(expr.arguments[0]!, `BigInt() expects a number/bigint argument (got ${leanTypeCode(arg.type)})`);
+        return arg;
       }
       if (calleeName === "String" && !env.has("String") && !fnLikes.has("String") && !imports.has("String")) {
         if (expr.arguments.length !== 1) fail(expr, "String() takes exactly 1 argument");
@@ -1390,7 +1625,13 @@ export function translateSource(
       return fail(expr, `unsupported 'new' expression in reproof subset`);
     }
     if (ts.isObjectLiteralExpression(expr)) {
-      if (expr.properties.length === 0) return fail(expr, "empty object literals are not supported");
+      if (expr.properties.length === 0) {
+        const recExp = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
+        if (recExp && isRecordType(recExp) && recExp.fields.every((f) => isOptionType(f.type))) {
+          return { code: tupleExpr(recExp.fields.map(() => "none")), type: recExp };
+        }
+        return fail(expr, "empty object literals are not supported");
+      }
       const recExpected = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
       // Decide between finite-map object literal ({ 1: "st", 2: "nd" } or Record<K, V>) and structural record ({ a: 1, b: "x" }).
       const expectFunMap = expected !== undefined && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int");

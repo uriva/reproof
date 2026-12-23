@@ -102,6 +102,7 @@ const cases = [
   { dir: "91-stateful-class-to-functions", entry: "runSelection", expect: 0 },
   { dir: "92-join-filter-boolean-defaults", entry: "formatSummary", expect: 0 },
   { dir: "93-opaque-imported-types", entry: "PanelLeaveGuard__canLeave", expect: 0 },
+  { dir: "94-cross-file-pick-method-sig", entry: "StatusBanner__summary", expect: 0 },
 ];
 
 let failures = 0;

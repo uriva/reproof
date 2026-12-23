@@ -52,6 +52,7 @@ function domainFor(t: LeanType): unknown[] {
   if (t === "Int") return INT_DOMAIN;
   if (t === "Bool") return [false, true];
   if (t === "String") return STRING_DOMAIN;
+  if (t === "Unit") return [undefined];
   if (typeof t !== "string" && t.kind === "fun") {
     // Sample functions for refutation search (only reached when a proof
     // fails): identity when types allow, plus constants from codomain samples.

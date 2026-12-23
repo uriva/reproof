@@ -10,6 +10,7 @@ export type LeanType =
   | "Int"
   | "Bool"
   | "String"
+  | "Unit"
   | { kind: "prod"; fst: LeanType; snd: LeanType }
   | { kind: "fun"; dom: LeanType; cod: LeanType }
   | { kind: "list"; elem: LeanType }

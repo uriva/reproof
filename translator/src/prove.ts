@@ -56,8 +56,10 @@ export function provePair(
   let oldUnit: TranslatedUnit;
   let newUnit: TranslatedUnit;
   try {
-    oldUnit = translateSource(beforeText, beforeName, "old_", entry);
-    newUnit = translateSource(afterText, afterName, "new_", entry);
+    const beforeDir = dirname(resolve(beforeName));
+    const afterDir = dirname(resolve(afterName));
+    oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir]);
+    newUnit = translateSource(afterText, afterName, "new_", entry, [afterDir, beforeDir]);
   } catch (e) {
     if (e instanceof TranslateError) return { verdict: "unsupported", detail: e.message };
     throw e;
