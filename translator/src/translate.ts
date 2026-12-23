@@ -24,6 +24,7 @@
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { InferError, inferLibraryFunction, type Term } from "./inferlib.js";
+import { desugarClasses } from "./desugar-classes.js";
 import {
   asyncType,
   flattenProd,
@@ -134,7 +135,15 @@ export function translateSource(
   prefix: "old_" | "new_",
   entryName: string,
 ): TranslatedUnit {
-  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const preSf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const preFail = (node: ts.Node, msg: string): never => {
+    const { line, character } = preSf.getLineAndCharacterOfPosition(node.getStart(preSf));
+    throw new TranslateError(
+      `${fileName}:${line + 1}:${character + 1}: ${msg} [${ts.SyntaxKind[node.kind]}]`,
+    );
+  };
+  const effectiveSource = desugarClasses(sourceText, fileName, entryName, preFail);
+  const sf = ts.createSourceFile(fileName, effectiveSource, ts.ScriptTarget.Latest, true);
   const fail = (node: ts.Node, msg: string): never => {
     const { line, character } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
     throw new TranslateError(

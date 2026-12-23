@@ -97,6 +97,9 @@ const cases = [
   { dir: "86-splice-to-immutable-insert", entry: "insertOrdered", expect: 0 },
   { dir: "87-set-partition-to-filter", entry: "partitionRemoved", expect: 0 },
   { dir: "88-inclusive-for-to-reduce", entry: "bestColumnCount", expect: 0 },
+  { dir: "89-class-to-functions-stateless", entry: "targetIndex", expect: 0 },
+  { dir: "90-class-readonly-getters-to-fn", entry: "nearest", expect: 0 },
+  { dir: "91-stateful-class-to-functions", entry: "runSelection", expect: 0 },
 ];
 
 let failures = 0;
