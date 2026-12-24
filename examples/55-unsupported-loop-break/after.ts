@@ -1,10 +1,10 @@
 export function firstPos(xs: number[]): number {
-  let ans = 0;
+  let found = 0;
   for (const x of xs) {
     if (x > 0) {
-      ans = x;
+      found = x;
       break;
     }
   }
-  return ans;
+  return found;
 }

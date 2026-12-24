@@ -1749,6 +1749,9 @@ export function translateSource(
         argCodes.push(at.code);
         curType = curType.cod;
       }
+      if (expr.arguments.length === 0 && isFunType(curType) && curType.dom === "Unit") {
+        return { code: `(${calleeT.code} ())`, type: curType.cod };
+      }
       return { code: argCodes.length ? `(${calleeT.code} ${argCodes.join(" ")})` : calleeT.code, type: curType };
     }
     if (ts.isStringLiteral(expr)) return { code: JSON.stringify(expr.text), type: "String" };
