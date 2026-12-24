@@ -1,3 +1,4 @@
 export function remainder(x: number, y: number): number {
-  return x % y;
+  const rem = x % y;
+  return rem;
 }
