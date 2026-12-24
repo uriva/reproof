@@ -423,36 +423,196 @@ function containsNewClass(node: ts.Node, classes: Map<string, ClassInfo>): boole
   return found;
 }
 
+function collectBoundNames(b: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(b)) out.add(b.text);
+  else if (ts.isObjectBindingPattern(b)) {
+    for (const el of b.elements) collectBoundNames(el.name, out);
+  } else if (ts.isArrayBindingPattern(b)) {
+    for (const el of b.elements) if (ts.isBindingElement(el)) collectBoundNames(el.name, out);
+  }
+}
+
+export function collectReferencedIds(
+  root: ts.Node,
+  out: Set<string> = new Set(),
+  outerBound: ReadonlySet<string> = new Set(),
+): Set<string> {
+  const isScopeNode = (n: ts.Node): n is ts.FunctionLikeDeclarationBase =>
+    ts.isFunctionDeclaration(n) ||
+    ts.isFunctionExpression(n) ||
+    ts.isArrowFunction(n) ||
+    ts.isMethodDeclaration(n) ||
+    ts.isConstructorDeclaration(n) ||
+    ts.isGetAccessorDeclaration(n) ||
+    ts.isSetAccessorDeclaration(n);
+
+  const isNonReferenceIdent = (n: ts.Identifier): boolean => {
+    const p = n.parent;
+    if (!p) return false;
+    if (ts.isPropertyAccessExpression(p) && p.name === n) return true;
+    if (ts.isPropertyAssignment(p) && p.name === n) return true;
+    if (ts.isPropertySignature(p) && p.name === n) return true;
+    if (ts.isMethodSignature(p) && p.name === n) return true;
+    if (ts.isMethodDeclaration(p) && p.name === n) return true;
+    if (ts.isGetAccessorDeclaration(p) && p.name === n) return true;
+    if (ts.isSetAccessorDeclaration(p) && p.name === n) return true;
+    if (ts.isPropertyDeclaration(p) && p.name === n) return true;
+    if (ts.isVariableDeclaration(p) && p.name === n) return true;
+    if (ts.isParameter(p) && p.name === n) return true;
+    if ((ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p)) && p.name === n) return true;
+    if ((ts.isClassDeclaration(p) || ts.isClassExpression(p)) && p.name === n) return true;
+    if ((ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p)) && p.name === n) return true;
+    if ((ts.isEnumDeclaration(p) || ts.isEnumMember(p)) && p.name === n) return true;
+    if ((ts.isTypeParameterDeclaration(p) || ts.isModuleDeclaration(p)) && p.name === n) return true;
+    if (ts.isBindingElement(p) && (p.propertyName === n || p.name === n)) return true;
+    if (ts.isImportClause(p) || ts.isImportSpecifier(p) || ts.isNamespaceImport(p)) return true;
+    if (ts.isExportSpecifier(p) && p.name === n && p.propertyName) return true;
+    if (ts.isLabeledStatement(p) && p.label === n) return true;
+    if ((ts.isBreakStatement(p) || ts.isContinueStatement(p)) && p.label === n) return true;
+    return false;
+  };
+
+  const walk = (n: ts.Node, bound: ReadonlySet<string>): void => {
+    if (ts.isIdentifier(n)) {
+      if (!bound.has(n.text) && !isNonReferenceIdent(n)) out.add(n.text);
+      return;
+    }
+    if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n)) return;
+    if (isScopeNode(n)) {
+      const next = new Set(bound);
+      for (const p of n.parameters) collectBoundNames(p.name, next);
+      if (n.name && ts.isIdentifier(n.name) && (ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n))) {
+        next.add(n.name.text);
+      }
+      if (n.body) {
+        const collectLocals = (inner: ts.Node): void => {
+          if (inner !== n && isScopeNode(inner)) return;
+          if (ts.isVariableDeclaration(inner)) collectBoundNames(inner.name, next);
+          ts.forEachChild(inner, collectLocals);
+        };
+        collectLocals(n.body);
+      }
+      ts.forEachChild(n, (c) => walk(c, next));
+      return;
+    }
+    ts.forEachChild(n, (c) => walk(c, bound));
+  };
+
+  walk(root, outerBound);
+  return out;
+}
+
+function classSkipReason(stmt: ts.ClassDeclaration): string {
+  if (stmt.typeParameters?.length) return "generic classes are not supported in the reproof subset";
+  if (stmt.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) {
+    return "class 'extends' inheritance is not supported in the reproof subset";
+  }
+  for (const member of stmt.members) {
+    if (ts.isPropertyDeclaration(member) && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
+      if (!memberNameText(member.name)) return "computed class property names are not supported";
+    } else if (ts.isMethodDeclaration(member)) {
+      const mName = memberNameText(member.name);
+      if (!mName) return "computed method names are not supported";
+      if (!member.body) return `method '${mName}' has no body`;
+    } else if (ts.isGetAccessorDeclaration(member) && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
+      const gName = memberNameText(member.name);
+      if (!gName) return "computed getter names are not supported";
+      if (!member.body) return `getter '${gName}' has no body`;
+    }
+  }
+  return `class '${stmt.name?.text ?? "<anonymous>"}' is not reachable from entry`;
+}
+
+export interface DesugarClassesResult {
+  source: string;
+  skippedClasses: Map<string, string>;
+}
+
 export function desugarClasses(
   sourceText: string,
   fileName: string,
   entryName: string,
   fail: (node: ts.Node, msg: string) => never,
-): string {
+): DesugarClassesResult {
+  const skippedClasses = new Map<string, string>();
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const hasClass = sf.statements.some((s) => ts.isClassDeclaration(s));
-  if (!hasClass) return sourceText;
+  if (!hasClass) return { source: sourceText, skippedClasses };
 
   const classes = new Map<string, ClassInfo>();
   const topLevelFnNames = new Set<string>();
+  const declsByName = new Map<string, ts.Node[]>();
+  const addDecl = (name: string, node: ts.Node): void => {
+    const arr = declsByName.get(name);
+    if (arr) arr.push(node);
+    else declsByName.set(name, [node]);
+  };
 
   for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.name) topLevelFnNames.add(stmt.name.text);
-    else if (ts.isVariableStatement(stmt)) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      topLevelFnNames.add(stmt.name.text);
+      addDecl(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt)) {
       for (const d of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(d.name)) topLevelFnNames.add(d.name.text);
+        if (ts.isIdentifier(d.name)) {
+          topLevelFnNames.add(d.name.text);
+          addDecl(d.name.text, d);
+        }
+      }
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      addDecl(stmt.name.text, stmt);
+    } else if (ts.isTypeAliasDeclaration(stmt)) {
+      addDecl(stmt.name.text, stmt);
+    } else if (ts.isInterfaceDeclaration(stmt)) {
+      addDecl(stmt.name.text, stmt);
+    }
+  }
+
+  // Compute transitive reachability from `entryName` so unreachable classes
+  // (e.g. generic or `extends` classes elsewhere in the file) are skipped
+  // instead of failing eagerly.
+  const reachableNames = new Set<string>();
+  const queue: string[] = [entryName];
+  const dunderIdx = entryName.indexOf("__");
+  if (dunderIdx > 0) {
+    const clsPrefix = entryName.slice(0, dunderIdx);
+    if (declsByName.has(clsPrefix)) queue.push(clsPrefix);
+  }
+  if (!topLevelFnNames.has(entryName)) {
+    for (const stmt of sf.statements) {
+      if (!ts.isClassDeclaration(stmt) || !stmt.name) continue;
+      const hasEntryMember = stmt.members.some(
+        (m) =>
+          (ts.isMethodDeclaration(m) || ts.isGetAccessorDeclaration(m)) &&
+          !hasModifier(m, ts.SyntaxKind.StaticKeyword) &&
+          memberNameText(m.name) === entryName,
+      );
+      if (hasEntryMember) queue.push(stmt.name.text);
+    }
+  }
+  while (queue.length > 0) {
+    const name = queue.pop()!;
+    if (reachableNames.has(name)) continue;
+    reachableNames.add(name);
+    for (const node of declsByName.get(name) ?? []) {
+      for (const ref of collectReferencedIds(node)) {
+        if (declsByName.has(ref) && !reachableNames.has(ref)) queue.push(ref);
       }
     }
   }
 
   for (const stmt of sf.statements) {
     if (!ts.isClassDeclaration(stmt)) continue;
-    if (!stmt.name) fail(stmt, "anonymous classes are not supported");
+    if (!stmt.name) continue;
+    const clsName = stmt.name.text;
+    if (!reachableNames.has(clsName)) {
+      skippedClasses.set(clsName, classSkipReason(stmt));
+      continue;
+    }
     if (stmt.typeParameters?.length) fail(stmt, "generic classes are not supported in the reproof subset");
     if (stmt.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) {
       fail(stmt, "class 'extends' inheritance is not supported in the reproof subset");
     }
-    const clsName = stmt.name.text;
     const allProps: FieldInfo[] = [];
     const ctorParams: { name: string; typeText: string; isParamProp: boolean }[] = [];
     let ctorBody: ts.Block | undefined;
@@ -603,7 +763,8 @@ export function desugarClasses(
 
   const outParts: string[] = [];
   for (const stmt of sf.statements) {
-    if (ts.isClassDeclaration(stmt) && stmt.name && classes.has(stmt.name.text)) {
+    if (ts.isClassDeclaration(stmt)) {
+      if (!stmt.name || !classes.has(stmt.name.text)) continue;
       const cls = classes.get(stmt.name.text)!;
       const lines: string[] = [];
 
@@ -695,5 +856,5 @@ export function desugarClasses(
     }
   }
 
-  return outParts.join("\n\n");
+  return { source: outParts.join("\n\n"), skippedClasses };
 }

@@ -106,6 +106,9 @@ const cases = [
   { dir: "95-void-effect-world-monad", entry: "DialogActions__finish", expect: 0 },
   { dir: "96-type-erasure-inline-interfaces", entry: "SaveController__save", expect: 0 },
   { dir: "97-untyped-caller-guard", entry: "isAllowed", expect: 2 },
+  { dir: "98-skip-unreachable-decls", entry: "normalizeLabel", expect: 0 },
+  { dir: "99-string-order-and-split", entry: "compareAndFormat", expect: 0 },
+  { dir: "100-option-logical-or-fallback", entry: "resolveFallback", expect: 0 },
 ];
 
 let failures = 0;

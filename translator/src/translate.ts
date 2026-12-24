@@ -24,7 +24,7 @@
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { InferError, inferLibraryFunction, type Term } from "./inferlib.js";
-import { desugarClasses } from "./desugar-classes.js";
+import { collectReferencedIds, desugarClasses } from "./desugar-classes.js";
 import {
   collectModuleTypes,
   CrossFileTypeLoader,
@@ -152,7 +152,7 @@ export function translateSource(
       `${fileName}:${line + 1}:${character + 1}: ${msg} [${ts.SyntaxKind[node.kind]}]`,
     );
   };
-  const effectiveSource = desugarClasses(sourceText, fileName, entryName, preFail);
+  const { source: effectiveSource, skippedClasses } = desugarClasses(sourceText, fileName, entryName, preFail);
   const sf = ts.createSourceFile(fileName, effectiveSource, ts.ScriptTarget.Latest, true);
   const preTypeEnv = collectModuleTypes(preSf, dirname(resolve(fileName)));
   const rootTypeEnv: ModuleTypeEnv = { ...collectModuleTypes(sf, dirname(resolve(fileName))), classes: preTypeEnv.classes };
@@ -176,6 +176,17 @@ export function translateSource(
   const interfaces = new Map<string, ts.InterfaceDeclaration>();
   const globals = new Map<string, { type: LeanType }>();
   const globalDecls: { name: string; init: ts.Expression; typeNode: ts.TypeNode | undefined; node: ts.Node }[] = [];
+  const skippedDecls = new Map<string, string>(skippedClasses);
+  const bodylessFns = new Map<string, string>();
+  const ignoredTopLevelStmts: ts.Statement[] = [];
+  const recordPatternSkips = (b: ts.BindingName, reason: string): void => {
+    if (ts.isIdentifier(b)) skippedDecls.set(b.text, reason);
+    else if (ts.isObjectBindingPattern(b)) {
+      for (const el of b.elements) recordPatternSkips(el.name, reason);
+    } else if (ts.isArrayBindingPattern(b)) {
+      for (const el of b.elements) if (ts.isBindingElement(el)) recordPatternSkips(el.name, reason);
+    }
+  };
 
   for (const stmt of sf.statements) {
     if (ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword)) {
@@ -210,22 +221,43 @@ export function translateSource(
         imports.set(localName, spec);
       }
     } else if (ts.isTypeAliasDeclaration(stmt)) {
-      if (stmt.typeParameters?.length) fail(stmt, "generic type aliases are not supported");
+      if (stmt.typeParameters?.length) {
+        skippedDecls.set(stmt.name.text, "generic type aliases are not supported");
+        continue;
+      }
       typeAliases.set(stmt.name.text, stmt.type);
     } else if (ts.isInterfaceDeclaration(stmt)) {
-      if (stmt.typeParameters?.length) fail(stmt, "generic interfaces are not supported");
+      if (stmt.typeParameters?.length) {
+        skippedDecls.set(stmt.name.text, "generic interfaces are not supported");
+        continue;
+      }
       interfaces.set(stmt.name.text, stmt);
     } else if (ts.isFunctionDeclaration(stmt)) {
       const fname = stmt.name;
-      if (!fname) return fail(stmt, "anonymous functions are not supported");
+      if (!fname) {
+        ignoredTopLevelStmts.push(stmt);
+        continue;
+      }
       const fbody = stmt.body;
-      if (!fbody) return fail(stmt, "function without a body");
+      if (!fbody) {
+        // Allow TypeScript overload signatures when an implementation with the same name exists.
+        bodylessFns.set(fname.text, "function without a body");
+        continue;
+      }
       register(fnLikes, fname.text, stmt.parameters, fbody, stmt.type, hasAsyncModifier(stmt), stmt, fail);
     } else if (ts.isVariableStatement(stmt)) {
       for (const decl of stmt.declarationList.declarations) {
-        const dname = asIdent(decl.name, decl, "destructuring declarations are not supported at top level");
+        if (!ts.isIdentifier(decl.name)) {
+          recordPatternSkips(decl.name, "destructuring declarations are not supported at top level");
+          ignoredTopLevelStmts.push(stmt);
+          continue;
+        }
+        const dname = decl.name;
         const init = decl.initializer;
-        if (!init) return fail(decl, "top-level variables need an initializer (a function or a literal table)");
+        if (!init) {
+          skippedDecls.set(dname.text, "top-level variables need an initializer (a function or a literal table)");
+          continue;
+        }
         if (!ts.isArrowFunction(init) && !ts.isFunctionExpression(init)) {
           globalDecls.push({ name: dname.text, init, typeNode: decl.type, node: decl });
           continue;
@@ -233,13 +265,25 @@ export function translateSource(
         register(fnLikes, dname.text, init.parameters, init.body, init.type, hasAsyncModifier(init), decl, fail);
       }
     } else if (stmt.kind !== ts.SyntaxKind.EmptyStatement) {
-      fail(stmt, "unsupported top-level statement; reproof files contain only function declarations, type/interface declarations, literal const tables, and imports");
+      if (ts.isEnumDeclaration(stmt)) {
+        skippedDecls.set(stmt.name.text, "enums are not supported in the reproof subset");
+      } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+        skippedDecls.set(stmt.name.text, "namespaces are not supported in the reproof subset");
+      }
+      ignoredTopLevelStmts.push(stmt);
     }
+  }
+  for (const [name, reason] of bodylessFns) {
+    if (!fnLikes.has(name)) skippedDecls.set(name, reason);
   }
   for (const b of imports.keys()) {
     if (fnLikes.has(b)) fail(fnLikes.get(b)!.node, `'${b}' is both an imported library function and a locally defined function`);
   }
   if (!fnLikes.has(entryName)) {
+    const skipReason = skippedDecls.get(entryName);
+    if (skipReason) {
+      throw new TranslateError(`${fileName}: entry '${entryName}' is not supported: ${skipReason}`);
+    }
     throw new TranslateError(
       `${fileName}: entry function '${entryName}' not found (defined: ${[...fnLikes.keys()].join(", ") || "none"})`,
     );
@@ -527,6 +571,9 @@ export function translateSource(
           }
         }
       }
+    }
+    if (typeEnv === rootTypeEnv && skippedDecls.has(refName)) {
+      return fail(at, `cannot use unsupported declaration '${refName}': ${skippedDecls.get(refName)}`);
     }
     if (typeImports.has(refName) || typeEnv.importedFrom.has(refName) || isOpaqueHostType(refName)) {
       return opaqueType(refName.replace(/[^A-Za-z0-9_]/g, "_"));
@@ -1193,6 +1240,9 @@ export function translateSource(
           type: funTypeOfSig(sig.params.map((p) => p.type), sig.returnType),
         };
       }
+      if (skippedDecls.has(expr.text)) {
+        return fail(expr, `cannot use unsupported declaration '${expr.text}': ${skippedDecls.get(expr.text)}`);
+      }
       return fail(expr, `unknown identifier '${expr.text}'`);
     }
     if (ts.isParenthesizedExpression(expr)) return transExpr(expr.expression, env, expected, sctx);
@@ -1647,6 +1697,19 @@ export function translateSource(
           if (arg.type !== "String") return fail(expr.arguments[0]!, `.${prop}() argument must be a string (got ${leanTypeCode(arg.type)})`);
           return { code: `(String.${prop} ${recv.code} ${arg.code})`, type: "Bool" };
         }
+        if (prop === "split") {
+          if (expr.arguments.length !== 1) {
+            fail(expr, `.split() takes exactly 1 string separator argument (0-arg and 2-arg limit forms are not supported)`);
+          }
+          if (ts.isRegularExpressionLiteral(expr.arguments[0]!)) {
+            fail(expr.arguments[0]!, `.split() RegExp separator is not supported; pass a string separator`);
+          }
+          const recv = transExpr(objNode, env, "String", sctx);
+          if (recv.type !== "String") return fail(objNode, `.split() needs a string receiver (got ${leanTypeCode(recv.type)})`);
+          const sep = transExpr(expr.arguments[0]!, env, "String", sctx);
+          if (sep.type !== "String") return fail(expr.arguments[0]!, `.split() separator must be a string (got ${leanTypeCode(sep.type)})`);
+          return { code: `(tsStringSplit ${recv.code} ${sep.code})`, type: listType("String") };
+        }
         if (prop === "at") {
           if (expr.arguments.length !== 1) fail(expr, `.at() takes exactly 1 argument`);
           const recv = transExpr(objNode, env, undefined, sctx);
@@ -2092,7 +2155,14 @@ export function translateSource(
     }
 
     const l = transExpr(expr.left, env, undefined, sctx);
-    const r = transExpr(expr.right, env, undefined, sctx);
+    const r = transExpr(
+      expr.right,
+      env,
+      op === ts.SyntaxKind.BarBarToken && isOptionType(l.type)
+        ? (isNullOrUndefinedExpr(expr.right) ? l.type : (expected ?? l.type.elem))
+        : undefined,
+      sctx,
+    );
     const needInt = (what: string): void => {
       if (l.type !== "Int" || r.type !== "Int") fail(expr, `${what} needs Int operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
     };
@@ -2112,10 +2182,18 @@ export function translateSource(
         if (dv === 0) return fail(expr.right, "'% 0' is NaN in JS and outside the Int model");
         return { code: `(tsRem ${l.code} ${r.code})`, type: "Int" };
       }
-      case ts.SyntaxKind.LessThanToken: needInt("'<'"); return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
-      case ts.SyntaxKind.LessThanEqualsToken: needInt("'<='"); return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
-      case ts.SyntaxKind.GreaterThanToken: needInt("'>'"); return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
-      case ts.SyntaxKind.GreaterThanEqualsToken: needInt("'>='"); return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
+      case ts.SyntaxKind.LessThanToken:
+        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
+        needInt("'<'"); return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
+      case ts.SyntaxKind.LessThanEqualsToken:
+        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
+        needInt("'<='"); return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
+      case ts.SyntaxKind.GreaterThanToken:
+        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
+        needInt("'>'"); return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
+      case ts.SyntaxKind.GreaterThanEqualsToken:
+        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
+        needInt("'>='"); return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
       case ts.SyntaxKind.EqualsEqualsToken:
       case ts.SyntaxKind.EqualsEqualsEqualsToken:
         if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
@@ -2129,9 +2207,33 @@ export function translateSource(
       case ts.SyntaxKind.AmpersandAmpersandToken:
         if (l.type === "String" && r.type === "String") return { code: `(if (decide (${l.code} = "")) then ${l.code} else ${r.code})`, type: "String" };
         needBool("'&&'"); return { code: `(${l.code} && ${r.code})`, type: "Bool" };
-      case ts.SyntaxKind.BarBarToken:
+      case ts.SyntaxKind.BarBarToken: {
         if (l.type === "String" && r.type === "String") return { code: `(if (decide (${l.code} = "")) then ${r.code} else ${l.code})`, type: "String" };
+        if (isOptionType(l.type)) {
+          const elem = l.type.elem;
+          const rhsOpt = sameLeanType(r.type, l.type);
+          const rhsElem = sameLeanType(r.type, elem);
+          if (!rhsOpt && !rhsElem) {
+            return fail(expr.right, `'||' right operand must be ${leanTypeCode(elem)} or ${leanTypeCode(l.type)}, got ${leanTypeCode(r.type)}`);
+          }
+          const v = freshVar("orVal", env);
+          const someArm = (exprCode: string): string => (rhsOpt ? `(some ${exprCode})` : exprCode);
+          if (isFunType(elem) || isRecordType(elem) || isProdType(elem) || isListType(elem)) {
+            return { code: `(match ${l.code} with | some ${v} => ${someArm(v)} | none => ${r.code})`, type: r.type };
+          }
+          if (elem === "String") {
+            return { code: `(match ${l.code} with | some ${v} => if (decide (${v} = "")) then ${r.code} else ${someArm(v)} | none => ${r.code})`, type: r.type };
+          }
+          if (elem === "Int") {
+            return { code: `(match ${l.code} with | some ${v} => if (decide (${v} = 0)) then ${r.code} else ${someArm(v)} | none => ${r.code})`, type: r.type };
+          }
+          if (elem === "Bool") {
+            return { code: `(match ${l.code} with | some ${v} => if ${v} then ${someArm("true")} else ${r.code} | none => ${r.code})`, type: r.type };
+          }
+          return fail(expr.left, `'||' on Option (${leanTypeCode(elem)}) is unsupported because JS truthiness of ${leanTypeCode(elem)} is not fully modeled`);
+        }
         needBool("'||'"); return { code: `(${l.code} || ${r.code})`, type: "Bool" };
+      }
       default:
         return fail(expr, `unsupported binary operator '${expr.operatorToken.getText(sf)}'`);
     }
@@ -3120,6 +3222,21 @@ export function translateSource(
       const beforeSize = usedGlobals.size;
       collectUsedIds(gd.init);
       if (usedGlobals.size > beforeSize) grewGlobals = true;
+    }
+  }
+  // Soundness guard: if any ignored top-level statement references a reachable
+  // global const (e.g. `table.push(...)` or `table.x = ...`), fail loudly so
+  // we never assume a mutated global equals its initial literal value.
+  if (usedGlobals.size > 0 && ignoredTopLevelStmts.length > 0) {
+    for (const igStmt of ignoredTopLevelStmts) {
+      for (const ref of collectReferencedIds(igStmt)) {
+        if (usedGlobals.has(ref)) {
+          fail(
+            igStmt,
+            `ignored top-level statement references reachable const '${ref}'; cannot prove it is unmodified`,
+          );
+        }
+      }
     }
   }
   const globalDefs: string[] = [];
