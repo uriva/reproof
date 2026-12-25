@@ -33,10 +33,12 @@ import {
 } from "./resolve-types.js";
 import {
   asyncType,
+  charCodeType,
   flattenProd,
   funType,
   funTypeOfSig,
   isAsyncType,
+  isCharCodeType,
   isFunType,
   isListType,
   isOptionType,
@@ -1424,6 +1426,14 @@ export function translateSource(
           return fail(expr, `Math.${prop}() is not supported in the Int subset`);
         }
 
+        if (ts.isIdentifier(objNode) && objNode.text === "Number" && !env.has("Number") && prop === "isNaN") {
+          if (expr.arguments.length !== 1) fail(expr, "Number.isNaN requires exactly 1 argument");
+          const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
+          if (isCharCodeType(arg.type)) return { code: `(${arg.code}.isNone)`, type: "Bool" };
+          if (arg.type === "Int") return { code: "false", type: "Bool" };
+          return fail(expr.arguments[0]!, `Number.isNaN argument must be a number (got ${leanTypeCode(arg.type)})`);
+        }
+
         if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "freeze") {
           if (expr.arguments.length !== 1) fail(expr, "Object.freeze requires exactly 1 argument");
           return transExpr(expr.arguments[0]!, env, expected, sctx);
@@ -1571,9 +1581,21 @@ export function translateSource(
           return { code: `(tsListFindIndex ${cb.code} ${recv.code})`, type: "Int" };
         }
         if (prop === "indexOf") {
-          if (expr.arguments.length !== 1) fail(expr, `.indexOf() takes exactly 1 argument`);
+          if (expr.arguments.length < 1 || expr.arguments.length > 2) fail(expr, `.indexOf() takes 1 or 2 arguments`);
           const recv = transExpr(objNode, env, undefined, sctx);
-          if (!isListType(recv.type)) return fail(objNode, `.indexOf needs a list receiver (got ${leanTypeCode(recv.type)})`);
+          if (recv.type === "String") {
+            const needle = transExpr(expr.arguments[0]!, env, "String", sctx);
+            if (needle.type !== "String") return fail(expr.arguments[0]!, `.indexOf() argument must be String (got ${leanTypeCode(needle.type)})`);
+            let fromCode = "0";
+            if (expr.arguments.length === 2) {
+              const fromArg = transExpr(expr.arguments[1]!, env, "Int", sctx);
+              if (fromArg.type !== "Int") return fail(expr.arguments[1]!, `.indexOf() start index must be Int (got ${leanTypeCode(fromArg.type)})`);
+              fromCode = fromArg.code;
+            }
+            return { code: `(tsStringIndexOf ${recv.code} ${needle.code} ${fromCode})`, type: "Int" };
+          }
+          if (expr.arguments.length !== 1) fail(expr, `array .indexOf() takes exactly 1 argument`);
+          if (!isListType(recv.type)) return fail(objNode, `.indexOf needs a list or string receiver (got ${leanTypeCode(recv.type)})`);
           const needle = transExpr(expr.arguments[0]!, env, recv.type.elem, sctx);
           if (!sameLeanType(needle.type, recv.type.elem)) return fail(expr.arguments[0]!, `.indexOf() argument must be ${leanTypeCode(recv.type.elem)}`);
           if (isFunType(recv.type.elem)) return fail(expr, `.indexOf() on function lists is not supported`);
@@ -1627,12 +1649,25 @@ export function translateSource(
         if (prop === "includes" || prop === "has") {
           if (expr.arguments.length !== 1) fail(expr, `.${prop}() takes exactly 1 argument`);
           const recv = transExpr(objNode, env, undefined, sctx);
+          if (prop === "includes" && recv.type === "String") {
+            const needle = transExpr(expr.arguments[0]!, env, "String", sctx);
+            if (needle.type !== "String") return fail(expr.arguments[0]!, `.includes() argument must be String (got ${leanTypeCode(needle.type)})`);
+            return { code: `(tsStringIncludes ${recv.code} ${needle.code})`, type: "Bool" };
+          }
           if (!isListType(recv.type)) return fail(objNode, `.${prop} needs a list/Set receiver (got ${leanTypeCode(recv.type)})`);
           const needle = transExpr(expr.arguments[0]!, env, recv.type.elem, sctx);
           if (!sameLeanType(needle.type, recv.type.elem)) return fail(expr.arguments[0]!, `.${prop}() argument must be ${leanTypeCode(recv.type.elem)}`);
           if (isFunType(recv.type.elem)) return fail(expr, `.${prop}() on function lists is not supported`);
           const ev = freshVar("incEl", env);
           return { code: `(List.any ${recv.code} (fun (${ev} : ${leanTypeCode(recv.type.elem)}) => decide (${ev} = ${needle.code})))`, type: "Bool" };
+        }
+        if (prop === "charCodeAt") {
+          if (expr.arguments.length !== 1) fail(expr, `.charCodeAt() takes exactly 1 argument`);
+          const recv = transExpr(objNode, env, "String", sctx);
+          if (recv.type !== "String") return fail(objNode, `.charCodeAt() needs a string receiver (got ${leanTypeCode(recv.type)})`);
+          const idx = transExpr(expr.arguments[0]!, env, "Int", sctx);
+          if (idx.type !== "Int") return fail(expr.arguments[0]!, `.charCodeAt() index must be Int (got ${leanTypeCode(idx.type)})`);
+          return { code: `(tsStringCharCodeAt ${recv.code} ${idx.code})`, type: charCodeType };
         }
         if (prop === "slice") {
           if (expr.arguments.length > 2) fail(expr, `slice takes 0, 1, or 2 arguments ([start[, stop]]), got ${expr.arguments.length}`);
@@ -2032,6 +2067,11 @@ export function translateSource(
         if (dflt === undefined) return fail(expr, `indexing a list of ${leanTypeCode(elem)} is not supported (no out-of-bounds default; JS gives undefined)`);
         return { code: `(tsListGetD ${obj.code} ${idxT.code} ${dflt})`, type: elem };
       }
+      if (obj.type === "String") {
+        const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
+        if (idxT.type !== "Int") return fail(expr.argumentExpression, `string index must be a number (got ${leanTypeCode(idxT.type)})`);
+        return { code: `(tsStringGet ${obj.code} ${idxT.code})`, type: optionType("String") };
+      }
       if (isFunType(obj.type)) {
         const idxT = transExpr(expr.argumentExpression, env, obj.type.dom, sctx);
         if (!sameLeanType(idxT.type, obj.type.dom)) return fail(expr.argumentExpression, `index must be ${leanTypeCode(obj.type.dom)} for this object type (got ${leanTypeCode(idxT.type)})`);
@@ -2164,7 +2204,32 @@ export function translateSource(
       sctx,
     );
     const needInt = (what: string): void => {
+      if (isCharCodeType(l.type) || isCharCodeType(r.type)) {
+        fail(expr, `${what} on possibly-NaN charCodeAt() value is not supported in the Int subset`);
+      }
       if (l.type !== "Int" || r.type !== "Int") fail(expr, `${what} needs Int operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
+    };
+    const cmpCharCode = (leanOp: string): TypedExpr | undefined => {
+      const lCc = isCharCodeType(l.type);
+      const rCc = isCharCodeType(r.type);
+      if (!lCc && !rCc) return undefined;
+      if (lCc && rCc) {
+        const a = freshVar("ca", env);
+        const b = freshVar("cb", env);
+        const fallback = leanOp === "≠" ? "true" : "false";
+        return { code: `(match ${l.code}, ${r.code} with | some ${a}, some ${b} => decide (${a} ${leanOp} ${b}) | _, _ => ${fallback})`, type: "Bool" };
+      }
+      if (lCc && r.type === "Int") {
+        const a = freshVar("ca", env);
+        const fallback = leanOp === "≠" ? "true" : "false";
+        return { code: `(match ${l.code} with | some ${a} => decide (${a} ${leanOp} ${r.code}) | none => ${fallback})`, type: "Bool" };
+      }
+      if (rCc && l.type === "Int") {
+        const b = freshVar("cb", env);
+        const fallback = leanOp === "≠" ? "true" : "false";
+        return { code: `(match ${r.code} with | some ${b} => decide (${l.code} ${leanOp} ${b}) | none => ${fallback})`, type: "Bool" };
+      }
+      return undefined;
     };
     const needBool = (what: string): void => {
       if (l.type !== "Bool" || r.type !== "Bool") fail(expr, `${what} needs Bool operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
@@ -2182,28 +2247,52 @@ export function translateSource(
         if (dv === 0) return fail(expr.right, "'% 0' is NaN in JS and outside the Int model");
         return { code: `(tsRem ${l.code} ${r.code})`, type: "Int" };
       }
-      case ts.SyntaxKind.LessThanToken:
+      case ts.SyntaxKind.LessThanToken: {
         if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
+        const cc = cmpCharCode("<"); if (cc) return cc;
         needInt("'<'"); return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
-      case ts.SyntaxKind.LessThanEqualsToken:
+      }
+      case ts.SyntaxKind.LessThanEqualsToken: {
         if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
+        const cc = cmpCharCode("≤"); if (cc) return cc;
         needInt("'<='"); return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
-      case ts.SyntaxKind.GreaterThanToken:
+      }
+      case ts.SyntaxKind.GreaterThanToken: {
         if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
+        const cc = cmpCharCode(">"); if (cc) return cc;
         needInt("'>'"); return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
-      case ts.SyntaxKind.GreaterThanEqualsToken:
+      }
+      case ts.SyntaxKind.GreaterThanEqualsToken: {
         if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
+        const cc = cmpCharCode("≥"); if (cc) return cc;
         needInt("'>='"); return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
+      }
       case ts.SyntaxKind.EqualsEqualsToken:
-      case ts.SyntaxKind.EqualsEqualsEqualsToken:
+      case ts.SyntaxKind.EqualsEqualsEqualsToken: {
+        const cc = cmpCharCode("="); if (cc) return cc;
+        if (isOptionType(l.type) && !isOptionType(r.type) && sameLeanType(l.type.elem, r.type) && !isFunType(r.type)) {
+          return { code: `(decide (${l.code} = some ${r.code}))`, type: "Bool" };
+        }
+        if (isOptionType(r.type) && !isOptionType(l.type) && sameLeanType(r.type.elem, l.type) && !isFunType(l.type)) {
+          return { code: `(decide (some ${l.code} = ${r.code}))`, type: "Bool" };
+        }
         if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
         if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
         return { code: `(decide (${l.code} = ${r.code}))`, type: "Bool" };
+      }
       case ts.SyntaxKind.ExclamationEqualsToken:
-      case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+      case ts.SyntaxKind.ExclamationEqualsEqualsToken: {
+        const cc = cmpCharCode("≠"); if (cc) return cc;
+        if (isOptionType(l.type) && !isOptionType(r.type) && sameLeanType(l.type.elem, r.type) && !isFunType(r.type)) {
+          return { code: `(decide (${l.code} ≠ some ${r.code}))`, type: "Bool" };
+        }
+        if (isOptionType(r.type) && !isOptionType(l.type) && sameLeanType(r.type.elem, l.type) && !isFunType(l.type)) {
+          return { code: `(decide (some ${l.code} ≠ ${r.code}))`, type: "Bool" };
+        }
         if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
         if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
         return { code: `(decide (${l.code} ≠ ${r.code}))`, type: "Bool" };
+      }
       case ts.SyntaxKind.AmpersandAmpersandToken:
         if (l.type === "String" && r.type === "String") return { code: `(if (decide (${l.code} = "")) then ${l.code} else ${r.code})`, type: "String" };
         needBool("'&&'"); return { code: `(${l.code} && ${r.code})`, type: "Bool" };
@@ -2880,59 +2969,7 @@ export function translateSource(
       const bodyStmts = branchStmts(first.statement);
       if (!loopStateVars && !sctx.inAsync && sctx.expectedReturn && hasReturnStmt(bodyStmts)) {
         const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([elemIdent.text]), true);
-        const retType = sctx.expectedReturn;
-        const restIsNullReturn =
-          rest.length === 1 &&
-          ts.isReturnStatement(rest[0]!) &&
-          rest[0]!.expression !== undefined &&
-          (rest[0]!.expression.kind === ts.SyntaxKind.NullKeyword ||
-            (ts.isIdentifier(rest[0]!.expression) && rest[0]!.expression.text === "undefined"));
-        const directOption = isOptionType(retType) && restIsNullReturn && !hasNullishReturn(bodyStmts);
-        const retSlotType = directOption ? retType : optionType(retType);
-        const retVar = freshVar("retOpt", envIn);
-        const stateVars = [retVar, ...mutated];
-        const stateTypes = [retSlotType, ...mutated.map((v) => envIn.get(v)!)];
-        let stateType = stateTypes[stateTypes.length - 1]!;
-        for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
-        const initState = tupleExpr(["none", ...mutated.map((v) => leanIdent(v))]);
-
-        const bodyEnv = new Map(envIn);
-        bodyEnv.set(retVar, retSlotType);
-        bodyEnv.set(elemIdent.text, iterExpr.type.elem);
-        const accVar = freshVar("acc", bodyEnv);
-        const bodyRes = transStmts(
-          bodyStmts,
-          bodyEnv,
-          { ...sctx, earlyReturn: { retVar, retType, directOption } },
-          stateVars,
-        );
-        let stepBody = bodyRes.code;
-        for (let i = stateVars.length - 1; i >= 0; i--) {
-          const v = stateVars[i]!;
-          const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
-          stepBody = `(let ${leanIdent(v)} : ${leanTypeCode(stateTypes[i]!)} := ${proj}; ${stepBody})`;
-        }
-        const retProj = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
-        const guardedStep = `(match ${retProj} with | some _ => ${accVar} | none => ${stepBody})`;
-        const foldCode = `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${leanIdent(elemIdent.text)} : ${leanTypeCode(iterExpr.type.elem)}) => ${guardedStep}) ${initState} ${iterExpr.code})`;
-
-        if (directOption && mutated.length === 0) {
-          return { code: foldCode, type: retType };
-        }
-        const resVar = freshVar("loopRes", envIn);
-        const afterEnv = new Map(envIn);
-        afterEnv.set(retVar, retSlotType);
-        const fallback = transStmts(rest, afterEnv, sctx, undefined);
-        const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
-        let afterCode = directOption
-          ? `(match ${retValProj} with | some r => some r | none => ${fallback.code})`
-          : `(match ${retValProj} with | some r => r | none => ${fallback.code})`;
-        for (let i = mutated.length - 1; i >= 0; i--) {
-          const v = mutated[i]!;
-          const proj = tupleProj(resVar, i + 1, stateVars.length);
-          afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
-        }
-        return { code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`, type: retType };
+        return emitEarlyReturnFoldLoop(iterExpr.code, iterExpr.type.elem, elemIdent.text, bodyStmts, mutated, rest, envIn, sctx);
       }
       const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([elemIdent.text]));
       if (mutated.length === 0) {
@@ -2949,8 +2986,9 @@ export function translateSource(
         return fail(first, "only structured loops 'for (let i = start; i < end; i++)' are supported");
       }
       const bodyStmts = branchStmts(first.statement);
-      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([info.idxName]));
-      if (mutated.length === 0) {
+      const hasEarlyRet = !loopStateVars && !sctx.inAsync && sctx.expectedReturn && hasReturnStmt(bodyStmts);
+      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([info.idxName]), Boolean(hasEarlyRet));
+      if (!hasEarlyRet && mutated.length === 0) {
         return transStmts(rest, envIn, sctx, loopStateVars);
       }
       // Smart direct-list lowering when looping 0..xs.length or 1..xs.length and i is only used as xs[i].
@@ -2967,24 +3005,22 @@ export function translateSource(
         if (arrType && isListType(arrType) && !mutated.includes(arrName) && onlyIndexedAccess(bodyStmts, arrName, info.idxName)) {
           const elemVar = freshVar("el", envIn);
           const listCode = startLit === 0 ? leanIdent(arrName) : `(List.drop 1 ${leanIdent(arrName)})`;
-          return emitFoldLoop(
-            listCode,
-            arrType.elem,
-            elemVar,
-            bodyStmts,
-            mutated,
-            rest,
-            envIn,
-            { ...sctx, indexSub: { arrName, idxName: info.idxName, elemVar, elemType: arrType.elem } },
-            loopStateVars,
-          );
+          const subSctx = { ...sctx, indexSub: { arrName, idxName: info.idxName, elemVar, elemType: arrType.elem } };
+          if (hasEarlyRet) {
+            return emitEarlyReturnFoldLoop(listCode, arrType.elem, elemVar, bodyStmts, mutated, rest, envIn, subSctx);
+          }
+          return emitFoldLoop(listCode, arrType.elem, elemVar, bodyStmts, mutated, rest, envIn, subSctx, loopStateVars);
         }
       }
       const startT = transExpr(info.startNode, envIn, "Int", sctx);
       const endT = transExpr(info.endNode, envIn, "Int", sctx);
       if (startT.type !== "Int" || endT.type !== "Int") return fail(first, "for-loop bounds must be Int");
       const stopCode = info.inclusive ? `(${endT.code} + 1)` : endT.code;
-      return emitFoldLoop(`(tsRange ${startT.code} ${stopCode})`, "Int", info.idxName, bodyStmts, mutated, rest, envIn, sctx, loopStateVars);
+      const rangeCode = `(tsRange ${startT.code} ${stopCode})`;
+      if (hasEarlyRet) {
+        return emitEarlyReturnFoldLoop(rangeCode, "Int", info.idxName, bodyStmts, mutated, rest, envIn, sctx);
+      }
+      return emitFoldLoop(rangeCode, "Int", info.idxName, bodyStmts, mutated, rest, envIn, sctx, loopStateVars);
     }
 
     if (ts.isIfStatement(first)) {
@@ -3134,6 +3170,72 @@ export function translateSource(
 
     if (ts.isBlock(first)) return transStmts([...first.statements, ...rest], envIn, sctx, loopStateVars);
     return fail(first, "unsupported statement in reproof subset");
+  };
+
+  /** Emit a `List.foldl` threading an early-return `Option` slot alongside `mutated` vars. */
+  const emitEarlyReturnFoldLoop = (
+    listCode: string,
+    elemType: LeanType,
+    elemVarName: string,
+    bodyStmts: readonly ts.Statement[],
+    mutated: string[],
+    rest: readonly ts.Statement[],
+    envIn: Map<string, LeanType>,
+    sctx: StmtCtx,
+  ): TypedExpr => {
+    const retType = sctx.expectedReturn!;
+    const restIsNullReturn =
+      rest.length === 1 &&
+      ts.isReturnStatement(rest[0]!) &&
+      rest[0]!.expression !== undefined &&
+      (rest[0]!.expression.kind === ts.SyntaxKind.NullKeyword ||
+        (ts.isIdentifier(rest[0]!.expression) && rest[0]!.expression.text === "undefined"));
+    const directOption = isOptionType(retType) && restIsNullReturn && !hasNullishReturn(bodyStmts);
+    const retSlotType = directOption ? retType : optionType(retType);
+    const retVar = freshVar("retOpt", envIn);
+    const stateVars = [retVar, ...mutated];
+    const stateTypes = [retSlotType, ...mutated.map((v) => envIn.get(v)!)];
+    let stateType = stateTypes[stateTypes.length - 1]!;
+    for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
+    const initState = tupleExpr(["none", ...mutated.map((v) => leanIdent(v))]);
+
+    const bodyEnv = new Map(envIn);
+    bodyEnv.set(retVar, retSlotType);
+    bodyEnv.set(elemVarName, elemType);
+    const accVar = freshVar("acc", bodyEnv);
+    const bodyRes = transStmts(
+      bodyStmts,
+      bodyEnv,
+      { ...sctx, earlyReturn: { retVar, retType, directOption } },
+      stateVars,
+    );
+    let stepBody = bodyRes.code;
+    for (let i = stateVars.length - 1; i >= 0; i--) {
+      const v = stateVars[i]!;
+      const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
+      stepBody = `(let ${leanIdent(v)} : ${leanTypeCode(stateTypes[i]!)} := ${proj}; ${stepBody})`;
+    }
+    const retProj = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
+    const guardedStep = `(match ${retProj} with | some _ => ${accVar} | none => ${stepBody})`;
+    const foldCode = `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${leanIdent(elemVarName)} : ${leanTypeCode(elemType)}) => ${guardedStep}) ${initState} ${listCode})`;
+
+    if (directOption && mutated.length === 0) {
+      return { code: foldCode, type: retType };
+    }
+    const resVar = freshVar("loopRes", envIn);
+    const afterEnv = new Map(envIn);
+    afterEnv.set(retVar, retSlotType);
+    const fallback = transStmts(rest, afterEnv, sctx, undefined);
+    const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
+    let afterCode = directOption
+      ? `(match ${retValProj} with | some r => some r | none => ${fallback.code})`
+      : `(match ${retValProj} with | some r => r | none => ${fallback.code})`;
+    for (let i = mutated.length - 1; i >= 0; i--) {
+      const v = mutated[i]!;
+      const proj = tupleProj(resVar, i + 1, stateVars.length);
+      afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
+    }
+    return { code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`, type: retType };
   };
 
   /** Emit a `List.foldl` threading `mutated` state variables over `listCode`. */
