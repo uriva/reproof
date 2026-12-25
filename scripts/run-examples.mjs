@@ -109,6 +109,9 @@ const cases = [
   { dir: "98-skip-unreachable-decls", entry: "normalizeLabel", expect: 0 },
   { dir: "99-string-order-and-split", entry: "compareAndFormat", expect: 0 },
   { dir: "100-option-logical-or-fallback", entry: "resolveFallback", expect: 0 },
+  { dir: "101-string-includes-indexof-index", entry: "classifyInput", expect: 0 },
+  { dir: "102-charcodeat-for-early-return", entry: "isSimpleToken", expect: 0 },
+  { dir: "103-option-equality-comparison", entry: "pickMode", expect: 0 },
 ];
 
 let failures = 0;

@@ -61,6 +61,10 @@ const LOOP_LEMMAS = [
   "Int.ediv_nonneg",
   "Int.ediv_ediv_of_nonneg",
   "String.append_eq_empty_iff",
+  "tsStringIncludes_iff_indexOf",
+  "tsStringIndexOf_ge_neg_one",
+  "tsStringIndexOf_eq_neg_one_iff",
+  "tsStringIndexOf_neq_neg_one_iff",
 ];
 
 const ASYNC_DEFS = [
@@ -118,6 +122,72 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "",
     "def tsStringSplit (s sep : String) : List String :=",
     "  if sep = \"\" then s.toList.map String.singleton else s.splitOn sep",
+    "",
+    "-- Note: string indexing, .indexOf, .includes, and .charCodeAt operate on",
+    "-- Lean Unicode scalar values (Char). This matches JS UTF-16 code units for",
+    "-- BMP strings (code points <= U+FFFF, including ASCII); non-BMP surrogate",
+    "-- pairs are outside the exact UTF-16 model.",
+    "def tsListIsPrefix {α : Type} [DecidableEq α] : List α → List α → Bool",
+    "  | [], _ => true",
+    "  | _ :: _, [] => false",
+    "  | p :: ps, x :: xs => decide (p = x) && tsListIsPrefix ps xs",
+    "",
+    "def tsListIndexOfFrom {α : Type} [DecidableEq α] (needle : List α) : List α → Int → Int",
+    "  | [], _ => -1",
+    "  | c :: rest, idx =>",
+    "    if tsListIsPrefix needle (c :: rest) then idx",
+    "    else tsListIndexOfFrom needle rest (idx + 1)",
+    "",
+    "def tsStringIndexOf (s needle : String) (fromIdx : Int) : Int :=",
+    "  let chars := s.toList",
+    "  let n : Int := (chars.length : Int)",
+    "  let start : Int := max 0 (min fromIdx n)",
+    "  let nChars := needle.toList",
+    "  if nChars.isEmpty then start",
+    "  else tsListIndexOfFrom nChars (chars.drop start.toNat) start",
+    "",
+    "def tsStringIncludes (s needle : String) : Bool :=",
+    "  decide (tsStringIndexOf s needle 0 ≥ 0)",
+    "",
+    "def tsStringGet (s : String) (i : Int) : Option String :=",
+    "  if i < 0 then none",
+    "  else match s.toList[i.toNat]? with",
+    "    | some c => some (String.singleton c)",
+    "    | none => none",
+    "",
+    "def tsStringCharCodeAt (s : String) (i : Int) : Option Int :=",
+    "  if i < 0 then none",
+    "  else match s.toList[i.toNat]? with",
+    "    | some c => some (c.toNat : Int)",
+    "    | none => none",
+    "",
+    "theorem tsStringIncludes_iff_indexOf (s needle : String) :",
+    "    tsStringIncludes s needle = decide (tsStringIndexOf s needle 0 ≥ 0) := rfl",
+    "",
+    "theorem tsListIndexOfFrom_ge_neg_one {α : Type} [DecidableEq α] (needle : List α) :",
+    "    ∀ (haystack : List α) (idx : Int), -1 ≤ idx → -1 ≤ tsListIndexOfFrom needle haystack idx",
+    "  | [], _, _ => Int.le_refl (-1)",
+    "  | c :: rest, idx, h => by",
+    "    unfold tsListIndexOfFrom",
+    "    split",
+    "    · exact h",
+    "    · exact tsListIndexOfFrom_ge_neg_one needle rest (idx + 1) (by omega)",
+    "",
+    "theorem tsStringIndexOf_ge_neg_one (s needle : String) (fromIdx : Int) :",
+    "    -1 ≤ tsStringIndexOf s needle fromIdx := by",
+    "  unfold tsStringIndexOf",
+    "  dsimp",
+    "  split",
+    "  · omega",
+    "  · exact tsListIndexOfFrom_ge_neg_one _ _ _ (by omega)",
+    "",
+    "theorem tsStringIndexOf_eq_neg_one_iff (s needle : String) (fromIdx : Int) :",
+    "    (tsStringIndexOf s needle fromIdx = -1) ↔ (tsStringIndexOf s needle fromIdx < 0) := by",
+    "  have h := tsStringIndexOf_ge_neg_one s needle fromIdx; omega",
+    "",
+    "theorem tsStringIndexOf_neq_neg_one_iff (s needle : String) (fromIdx : Int) :",
+    "    (tsStringIndexOf s needle fromIdx ≠ -1) ↔ (tsStringIndexOf s needle fromIdx ≥ 0) := by",
+    "  have h := tsStringIndexOf_ge_neg_one s needle fromIdx; omega",
     "",
     "def tsSlice (s : String) (start : Int) (stop : Int) : String :=",
     "  let n := (s.length : Int)",
@@ -556,6 +626,47 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     }
   }
 
+  const charCodeAtCandidates: string[] = [];
+  if (oldUnit.defsCode.includes("tsStringCharCodeAt") || newUnit.defsCode.includes("tsStringCharCodeAt")) {
+    const calls = new Set<string>();
+    const loopVars = new Set<string>();
+    const src = `${oldUnit.defsCode}\n${newUnit.defsCode}`;
+    for (const lm of src.matchAll(/List\.foldl \(fun \((?:[^()]|\([^()]*\))*\) \(([A-Za-z0-9_]+) : (?:[^()]|\([^()]*\))*\) =>/g)) {
+      loopVars.add(lm[1]!);
+    }
+    const re = /\(tsStringCharCodeAt /g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src)) !== null) {
+      let depth = 0;
+      let end = m.index;
+      for (; end < src.length; end++) {
+        if (src[end] === "(") depth++;
+        else if (src[end] === ")") { depth--; if (depth === 0) break; }
+      }
+      if (depth === 0) calls.add(src.slice(m.index + 1, end));
+    }
+    const outerCalls = [...calls].filter((c) => ![...loopVars].some((v) => new RegExp(`\\b${v}\\b`).test(c)));
+    const innerCalls = [...calls].filter((c) => !outerCalls.includes(c));
+    const boolSimp =
+      "simp only [Option.isNone_none, Option.isNone_some, Bool.true_or, Bool.false_or, Bool.not_true, Bool.not_false, Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false, Bool.or_true, Bool.or_false, ↓reduceIte]";
+    const outerCases = outerCalls.map((c) => `cases ${c} <;> ${boolSimp}`).join("; ");
+    const innerCases = innerCalls.map((c) => `cases ${c} <;> ${boolSimp}`).join("; ");
+    const lv = [...loopVars][0] ?? "_x";
+    const peelIfs = "repeat (first | rfl | (apply ite_congr (by grind) (fun _ => rfl); intro _))";
+    const foldStep = `congr 2; funext _a ${lv}; cases _a <;> (try rfl); ${innerCases}; grind`;
+    if (outerCalls.length > 0 && innerCalls.length === 0) {
+      charCodeAtCandidates.push(`by ${intro}simp only [${defs}]; ${outerCases}; all_goals (try grind)`);
+    } else if (outerCalls.length > 0 && innerCalls.length > 0) {
+      charCodeAtCandidates.push(
+        `by ${intro}simp only [${defs}]; ${outerCases}; all_goals (${peelIfs}); all_goals (${foldStep})`,
+      );
+    } else if (innerCalls.length > 0) {
+      charCodeAtCandidates.push(
+        `by ${intro}simp only [${defs}]; all_goals (${peelIfs}); all_goals (${foldStep})`,
+      );
+    }
+  }
+
   const candidates = [
     ...bounded,
     // Definitional equality: rename / extract-variable / extract-function /
@@ -563,6 +674,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}rfl`,
     `by ${intro}cases ${boolParams[0] ?? ""} <;> simp [${defs}]`,
     `by ${intro}simp [${defs}]`,
+    ...charCodeAtCandidates,
     `by ${intro}simp [${richDefs}]`,
     `by ${intro}simp only [${defs}]; grind`,
     `by ${intro}simp only [${defs}]; omega`,
@@ -572,6 +684,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}simp only [${richDefs}]; simp`,
     `by ${intro}simp [${richDefs}]; grind`,
     `by ${intro}simp [${richDefs}]; repeat (split <;> try simp_all [${richDefs}])`,
+    `by ${intro}simp only [${richDefs}]; repeat (split <;> simp_all [${richDefs}])`,
   ].filter((c, i, arr) => arr.indexOf(c) === i);
 
   // Case splits on Option / TsAsync parameters (and nested cases for up to 2).
@@ -614,6 +727,11 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
       `by ${intro}simp [${richDefs}]; congr 1; funext _a _x; repeat (split <;> simp_all [${richDefs}]) <;> grind`,
     );
   }
+  if (oldUnit.defsCode.includes("List.foldl") || newUnit.defsCode.includes("List.foldl")) {
+    candidates.push(
+      `by ${intro}simp [${richDefs}]; repeat (first | grind | (split <;> try simp_all [${richDefs}]) | (congr 1; try funext _a _x))`,
+    );
+  }
   // `cases <empty>` candidate is invalid when there are no Bool params.
   return candidates.filter((c) => !c.includes("cases  <;>"));
 }
@@ -642,8 +760,11 @@ export function runLean(filePath: string, cwd: string, timeoutMs: number): LeanR
           `or set REPROOF_LEAN=/path/to/lean.`,
       );
     }
+    if (err.code === "ETIMEDOUT") {
+      return { ok: false, output: `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}` };
+    }
     throw err;
   }
-  const timedOut = (res.status === null && res.error !== undefined) || res.signal !== null;
-  return { ok: res.status === 0, output: timedOut ? `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}` : `${res.stdout ?? ""}${res.stderr ?? ""}` };
+  const timedOut = res.signal !== null;
+  return { ok: res.status === 0, output: timedOut ? `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}` : `${res.stdout ?? ""}${res.stderr ?? ""}` };
 }

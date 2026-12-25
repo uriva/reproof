@@ -17,7 +17,8 @@ export type LeanType =
   | { kind: "option"; elem: LeanType }
   | { kind: "async"; elem: LeanType }
   | { kind: "record"; fields: RecordField[] }
-  | { kind: "opaque"; name: string };
+  | { kind: "opaque"; name: string }
+  | { kind: "charcode" };
 
 export type ProdLeanType = Extract<LeanType, { kind: "prod" }>;
 export type FunLeanType = Extract<LeanType, { kind: "fun" }>;
@@ -50,6 +51,8 @@ export function leanTypeCode(t: LeanType): string {
     }
     case "opaque":
       return `TsOpaque_${t.name}`;
+    case "charcode":
+      return "(Option Int)";
   }
 }
 
@@ -72,6 +75,8 @@ export function typeKey(t: LeanType): string {
       return `record(${t.fields.map((f) => `${f.name}:${typeKey(f.type)}`).join(",")})`;
     case "opaque":
       return `opaque(${t.name})`;
+    case "charcode":
+      return "charcode";
   }
 }
 
@@ -89,6 +94,7 @@ export const recordType = (fields: RecordField[]): RecordLeanType => ({
   fields: [...fields].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
 });
 export const opaqueType = (name: string): OpaqueLeanType => ({ kind: "opaque", name });
+export const charCodeType: LeanType = { kind: "charcode" };
 
 export const isProdType = (t: LeanType): t is ProdLeanType => typeof t !== "string" && t.kind === "prod";
 export const isFunType = (t: LeanType): t is FunLeanType => typeof t !== "string" && t.kind === "fun";
@@ -97,6 +103,7 @@ export const isOptionType = (t: LeanType): t is OptionLeanType => typeof t !== "
 export const isAsyncType = (t: LeanType): t is AsyncLeanType => typeof t !== "string" && t.kind === "async";
 export const isRecordType = (t: LeanType): t is RecordLeanType => typeof t !== "string" && t.kind === "record";
 export const isOpaqueType = (t: LeanType): t is OpaqueLeanType => typeof t !== "string" && t.kind === "opaque";
+export const isCharCodeType = (t: LeanType): boolean => typeof t !== "string" && t.kind === "charcode";
 
 export function collectOpaqueTypes(t: LeanType, out: Set<string>): void {
   if (typeof t === "string") return;
@@ -119,6 +126,8 @@ export function collectOpaqueTypes(t: LeanType, out: Set<string>): void {
       return;
     case "record":
       for (const f of t.fields) collectOpaqueTypes(f.type, out);
+      return;
+    case "charcode":
       return;
   }
 }

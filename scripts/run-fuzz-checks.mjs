@@ -117,6 +117,24 @@ try {
     "apply",
     2,
   );
+
+  // 6. Catches charCodeAt out-of-bounds NaN vs -1 sentinel bug
+  check(
+    "charcodeat-oob-nan-vs-neg-one",
+    `export function isAtEnd(s: string, i: number): boolean { return Number.isNaN(s.charCodeAt(i)); }`,
+    `export function isAtEnd(s: string, i: number): boolean { return s.charCodeAt(i) === -1; }`,
+    "isAtEnd",
+    2,
+  );
+
+  // 7. Catches string indexing out-of-bounds undefined vs empty string bug
+  check(
+    "string-index-oob-undefined-vs-empty",
+    `export function isMissingChar(s: string, i: number): boolean { return s[i] === undefined; }`,
+    `export function isMissingChar(s: string, i: number): boolean { return s[i] === ""; }`,
+    "isMissingChar",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
