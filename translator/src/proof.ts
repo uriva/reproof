@@ -626,6 +626,47 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     }
   }
 
+  const charCodeAtCandidates: string[] = [];
+  if (oldUnit.defsCode.includes("tsStringCharCodeAt") || newUnit.defsCode.includes("tsStringCharCodeAt")) {
+    const calls = new Set<string>();
+    const loopVars = new Set<string>();
+    const src = `${oldUnit.defsCode}\n${newUnit.defsCode}`;
+    for (const lm of src.matchAll(/List\.foldl \(fun \((?:[^()]|\([^()]*\))*\) \(([A-Za-z0-9_]+) : (?:[^()]|\([^()]*\))*\) =>/g)) {
+      loopVars.add(lm[1]!);
+    }
+    const re = /\(tsStringCharCodeAt /g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src)) !== null) {
+      let depth = 0;
+      let end = m.index;
+      for (; end < src.length; end++) {
+        if (src[end] === "(") depth++;
+        else if (src[end] === ")") { depth--; if (depth === 0) break; }
+      }
+      if (depth === 0) calls.add(src.slice(m.index + 1, end));
+    }
+    const outerCalls = [...calls].filter((c) => ![...loopVars].some((v) => new RegExp(`\\b${v}\\b`).test(c)));
+    const innerCalls = [...calls].filter((c) => !outerCalls.includes(c));
+    const boolSimp =
+      "simp only [Option.isNone_none, Option.isNone_some, Bool.true_or, Bool.false_or, Bool.not_true, Bool.not_false, Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false, Bool.or_true, Bool.or_false, ↓reduceIte]";
+    const outerCases = outerCalls.map((c) => `cases ${c} <;> ${boolSimp}`).join("; ");
+    const innerCases = innerCalls.map((c) => `cases ${c} <;> ${boolSimp}`).join("; ");
+    const lv = [...loopVars][0] ?? "_x";
+    const peelIfs = "repeat (first | rfl | (apply ite_congr (by grind) (fun _ => rfl); intro _))";
+    const foldStep = `congr 2; funext _a ${lv}; cases _a <;> (try rfl); ${innerCases}; grind`;
+    if (outerCalls.length > 0 && innerCalls.length === 0) {
+      charCodeAtCandidates.push(`by ${intro}simp only [${defs}]; ${outerCases}; all_goals (try grind)`);
+    } else if (outerCalls.length > 0 && innerCalls.length > 0) {
+      charCodeAtCandidates.push(
+        `by ${intro}simp only [${defs}]; ${outerCases}; all_goals (${peelIfs}); all_goals (${foldStep})`,
+      );
+    } else if (innerCalls.length > 0) {
+      charCodeAtCandidates.push(
+        `by ${intro}simp only [${defs}]; all_goals (${peelIfs}); all_goals (${foldStep})`,
+      );
+    }
+  }
+
   const candidates = [
     ...bounded,
     // Definitional equality: rename / extract-variable / extract-function /
@@ -633,6 +674,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}rfl`,
     `by ${intro}cases ${boolParams[0] ?? ""} <;> simp [${defs}]`,
     `by ${intro}simp [${defs}]`,
+    ...charCodeAtCandidates,
     `by ${intro}simp [${richDefs}]`,
     `by ${intro}simp only [${defs}]; grind`,
     `by ${intro}simp only [${defs}]; omega`,
@@ -690,45 +732,6 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
       `by ${intro}simp [${richDefs}]; repeat (first | grind | (split <;> try simp_all [${richDefs}]) | (congr 1; try funext _a _x))`,
     );
   }
-  if (oldUnit.defsCode.includes("tsStringCharCodeAt") || newUnit.defsCode.includes("tsStringCharCodeAt")) {
-    const calls = new Set<string>();
-    const loopVars = new Set<string>();
-    const src = `${oldUnit.defsCode}\n${newUnit.defsCode}`;
-    for (const lm of src.matchAll(/List\.foldl \(fun \((?:[^()]|\([^()]*\))*\) \(([A-Za-z0-9_]+) : (?:[^()]|\([^()]*\))*\) =>/g)) {
-      loopVars.add(lm[1]!);
-    }
-    const re = /\(tsStringCharCodeAt /g;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(src)) !== null) {
-      let depth = 0;
-      let end = m.index;
-      for (; end < src.length; end++) {
-        if (src[end] === "(") depth++;
-        else if (src[end] === ")") { depth--; if (depth === 0) break; }
-      }
-      if (depth === 0) calls.add(src.slice(m.index + 1, end));
-    }
-    const outerCalls = [...calls].filter((c) => ![...loopVars].some((v) => new RegExp(`\\b${v}\\b`).test(c)));
-    const innerCalls = [...calls].filter((c) => !outerCalls.includes(c));
-    const boolSimp =
-      "simp only [Option.isNone_none, Option.isNone_some, Bool.true_or, Bool.false_or, Bool.not_true, Bool.not_false, Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false, Bool.or_true, Bool.or_false, ↓reduceIte]";
-    const outerCases = outerCalls.map((c) => `cases ${c} <;> ${boolSimp}`).join("; ");
-    const innerCases = innerCalls.map((c) => `cases ${c} <;> ${boolSimp}`).join("; ");
-    const lv = [...loopVars][0] ?? "_x";
-    const peelIfs = "repeat (first | rfl | (apply ite_congr (by grind) (fun _ => rfl); intro _))";
-    const foldStep = `congr 2; funext _a ${lv}; cases _a <;> (try rfl); ${innerCases}; grind`;
-    if (outerCalls.length > 0 && innerCalls.length === 0) {
-      candidates.push(`by ${intro}simp only [${defs}]; ${outerCases}; all_goals (try grind)`);
-    } else if (outerCalls.length > 0 && innerCalls.length > 0) {
-      candidates.push(
-        `by ${intro}simp only [${defs}]; ${outerCases}; all_goals (${peelIfs}); all_goals (${foldStep})`,
-      );
-    } else if (innerCalls.length > 0) {
-      candidates.push(
-        `by ${intro}simp only [${defs}]; all_goals (${peelIfs}); all_goals (${foldStep})`,
-      );
-    }
-  }
   // `cases <empty>` candidate is invalid when there are no Bool params.
   return candidates.filter((c) => !c.includes("cases  <;>"));
 }
@@ -757,8 +760,11 @@ export function runLean(filePath: string, cwd: string, timeoutMs: number): LeanR
           `or set REPROOF_LEAN=/path/to/lean.`,
       );
     }
+    if (err.code === "ETIMEDOUT") {
+      return { ok: false, output: `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}` };
+    }
     throw err;
   }
-  const timedOut = (res.status === null && res.error !== undefined) || res.signal !== null;
-  return { ok: res.status === 0, output: timedOut ? `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}` : `${res.stdout ?? ""}${res.stderr ?? ""}` };
+  const timedOut = res.signal !== null;
+  return { ok: res.status === 0, output: timedOut ? `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}` : `${res.stdout ?? ""}${res.stderr ?? ""}` };
 }
