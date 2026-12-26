@@ -891,6 +891,7 @@ export function translateSource(
     argTypes: LeanType[];
     inputVar?: string;
     inputType?: LeanType;
+    ccVar?: string;
   }
 
   const typeAtPath = (base: LeanType, path: number[], at: ts.Node, what: string): LeanType => {
@@ -1007,15 +1008,90 @@ export function translateSource(
         }
         return { code: `(List.filter ${predCode} ${ctx.inputVar})`, type: ctx.inputType };
       }
+      case "boolComb": {
+        if (!ctx.inputVar || !ctx.inputType) return fail(at, "inferred boolean combinator received no input");
+        const calls: string[] = [];
+        for (const i of term.fns) {
+          const ft = ctx.argTypes[i];
+          const fc = ctx.argCodes[i];
+          if (!ft || !fc || !isFunType(ft) || !sameLeanType(ft.dom, ctx.inputType) || ft.cod !== "Bool") {
+            return fail(at, `inferred boolean combinator argument ${i + 1} does not match (${leanTypeCode(ctx.inputType)} → Bool)`);
+          }
+          calls.push(`(${fc} ${ctx.inputVar})`);
+        }
+        if (calls.length === 0) return { code: term.op === "and" ? "true" : "false", type: "Bool" };
+        const sep = term.op === "and" ? " && " : " || ";
+        return { code: `(${calls.join(sep)})`, type: "Bool" };
+      }
+      case "intRange": {
+        if (!ctx.inputVar || !ctx.inputType) return fail(at, "inferred range predicate received no input");
+        if (ctx.argTypes[term.loArg] !== "Int" || ctx.argTypes[term.hiArg] !== "Int") {
+          return fail(at, "inferred range predicate bounds must be Int");
+        }
+        const lo = ctx.argCodes[term.loArg]!;
+        const hi = ctx.argCodes[term.hiArg]!;
+        const loOp = term.loInc ? "≤" : "<";
+        const hiOp = term.hiInc ? "≤" : "<";
+        if (isCharCodeType(ctx.inputType)) {
+          const cv = ctx.ccVar ?? `${ctx.inputVar}_val`;
+          return { code: `(match ${ctx.inputVar} with | some ${cv} => (decide (${lo} ${loOp} ${cv}) && decide (${cv} ${hiOp} ${hi})) | none => false)`, type: "Bool" };
+        }
+        if (ctx.inputType !== "Int") return fail(at, `inferred range predicate expects Int input (got ${leanTypeCode(ctx.inputType)})`);
+        return { code: `(decide (${lo} ${loOp} ${ctx.inputVar}) && decide (${ctx.inputVar} ${hiOp} ${hi}))`, type: "Bool" };
+      }
+      case "eqPred": {
+        if (!ctx.inputVar || !ctx.inputType) return fail(at, "inferred equality predicate received no input");
+        const valT = ctx.argTypes[term.valArg];
+        const valCode = ctx.argCodes[term.valArg];
+        if (!valT || !valCode) return fail(at, "inferred equality predicate is missing its comparison value");
+        if (isCharCodeType(ctx.inputType) && valT === "Int") {
+          const cv = ctx.ccVar ?? `${ctx.inputVar}_val`;
+          return { code: `(match ${ctx.inputVar} with | some ${cv} => decide (${cv} = ${valCode}) | none => false)`, type: "Bool" };
+        }
+        if (!sameLeanType(ctx.inputType, valT)) {
+          return fail(at, `inferred equality predicate expects ${leanTypeCode(valT)} input (got ${leanTypeCode(ctx.inputType)})`);
+        }
+        return { code: `(decide (${ctx.inputVar} = ${valCode}))`, type: "Bool" };
+      }
     }
   };
 
   const emptyCtx: StmtCtx = { mutVars: new Set(), mutArrays: new Set(), inAsync: false };
+  interface PointFreeFn {
+    name: string;
+    leanName: string;
+    init: ts.Expression;
+    type: LeanType;
+    node: ts.Node;
+  }
+  const pointFreeFns = new Map<string, PointFreeFn>();
   let specializeCharCodeHelper!: (
     name: string,
     ccMask: boolean[],
     at: ts.Node,
   ) => { leanName: string; params: ParamMeta[]; returnType: LeanType };
+  let specializePointFreeCharCode!: (
+    name: string,
+    at: ts.Node,
+  ) => { leanName: string; type: FunLeanType };
+
+  const isLocalPureHelper = (name: string, env: Map<string, LeanType>): boolean =>
+    name !== entryName &&
+    fnLikes.has(name) &&
+    sigs.has(name) &&
+    !env.has(name) &&
+    !globals.has(name) &&
+    !sigs.get(name)!.isVoidEffect &&
+    !fnLikes.get(name)!.isAsync;
+
+  const isCharCodeParamCandidate = (sig: Sig, i: number, argType: LeanType): boolean =>
+    isCharCodeType(argType) &&
+    sig.params[i]!.type === "Int" &&
+    ts.isIdentifier(sig.paramNodes[i]!.name) &&
+    !sig.defaultInits[i];
+
+  const isCharCodePredType = (t: LeanType | undefined): t is FunLeanType =>
+    t !== undefined && isFunType(t) && isCharCodeType(t.dom) && t.cod === "Bool";
 
   const transLibraryCall = (
     name: string,
@@ -1026,21 +1102,44 @@ export function translateSource(
     expected?: LeanType,
     expectedCod?: LeanType,
   ): TypedExpr => {
-    const argTs = expr.arguments.map((a) => transExpr(a, env, undefined, sctx));
-    let def: ReturnType<typeof inferLibraryFunction>;
-    try {
-      def = inferLibraryFunction(spec, name, argTs.map((t) => t.type), dirname(resolve(fileName)));
-    } catch (e) {
-      if (e instanceof InferError) return fail(expr, e.message);
-      throw e;
+    let argTs = expr.arguments.map((a) => transExpr(a, env, undefined, sctx));
+    const dir = dirname(resolve(fileName));
+    const infer = (types: LeanType[]): ReturnType<typeof inferLibraryFunction> => {
+      try {
+        return inferLibraryFunction(spec, name, types, dir);
+      } catch (e) {
+        if (e instanceof InferError) return fail(expr, e.message);
+        throw e;
+      }
+    };
+    let def = infer(argTs.map((t) => t.type));
+    let inputType = def.kind === "curried" ? def.inputType! : undefined;
+    // Propagate charCodeType (Option Int) domain expectations into inferred predicates
+    // and predicate combinators, re-verifying combinators against NaN pass-through.
+    if (def.kind === "curried" && isCharCodePredType(expected)) {
+      if (def.term.k === "intRange" || (def.term.k === "eqPred" && def.inputType === "Int")) {
+        inputType = charCodeType;
+      } else if (
+        (def.term.k === "boolComb" || def.term.k === "not") &&
+        def.inputType === "Int"
+      ) {
+        const specArgs = expr.arguments.map((a) => transExpr(a, env, expected, sctx));
+        if (specArgs.every((t) => isCharCodePredType(t.type))) {
+          const specDef = infer(specArgs.map((t) => t.type));
+          if (specDef.kind === "curried" && specDef.term.k === def.term.k) {
+            argTs = specArgs;
+            def = specDef;
+            inputType = charCodeType;
+          }
+        }
+      }
     }
     const ctx: TermCtx = { argCodes: argTs.map((t) => t.code), argTypes: argTs.map((t) => t.type) };
     if (def.kind === "direct") return convertTerm(def.term, ctx, expected, expr);
-    const inputType = def.inputType!;
     const v = freshVar("libArg", env);
     const bodyExpected = expectedCod ?? (expected && isFunType(expected) ? expected.cod : undefined);
-    const body = convertTerm(def.term, { ...ctx, inputVar: v, inputType }, bodyExpected, expr);
-    return { code: `(fun (${v} : ${leanTypeCode(inputType)}) => ${body.code})`, type: funType(inputType, body.type) };
+    const body = convertTerm(def.term, { ...ctx, inputVar: v, inputType: inputType!, ccVar: `${v}_val` }, bodyExpected, expr);
+    return { code: `(fun (${v} : ${leanTypeCode(inputType!)}) => ${body.code})`, type: funType(inputType!, body.type) };
   };
 
   const transLambda = (
@@ -1217,6 +1316,25 @@ export function translateSource(
       const cb = transLambda(cbNode, env, overrides, expectedCod);
       return { code: cb.code, cod: (cb.type as FunLeanType).cod };
     }
+    let unwrapped = cbNode;
+    while (ts.isParenthesizedExpression(unwrapped)) unwrapped = unwrapped.expression;
+    if (ts.isIdentifier(unwrapped) && isCharCodeType(elem) && !env.has(unwrapped.text)) {
+      if (pointFreeFns.has(unwrapped.text)) {
+        const pf = pointFreeFns.get(unwrapped.text)!;
+        if (isFunType(pf.type) && pf.type.dom === "Int" && pf.type.cod === "Bool") {
+          const spec = specializePointFreeCharCode(unwrapped.text, unwrapped);
+          return { code: spec.leanName, cod: spec.type.cod };
+        }
+      }
+      if (
+        isLocalPureHelper(unwrapped.text, env) &&
+        sigs.get(unwrapped.text)!.params.length === 1 &&
+        isCharCodeParamCandidate(sigs.get(unwrapped.text)!, 0, elem)
+      ) {
+        const spec = specializeCharCodeHelper(unwrapped.text, [true], unwrapped);
+        return { code: spec.leanName, cod: spec.returnType };
+      }
+    }
     const cb = transExpr(cbNode, env, undefined, sctx);
     if (!isFunType(cb.type)) return fail(cbNode, `.${methodName}() callback must be a function (got ${leanTypeCode(cb.type)})`);
     if (!sameLeanType(cb.type.dom, elem)) return fail(cbNode, `.${methodName}() callback must accept ${leanTypeCode(elem)} (got ${leanTypeCode(cb.type.dom)})`);
@@ -1256,10 +1374,27 @@ export function translateSource(
     if (ts.isIdentifier(expr)) {
       const t = env.get(expr.text);
       if (t) return { code: leanIdent(expr.text), type: t };
+      const pf = pointFreeFns.get(expr.text);
+      if (pf) {
+        if (isCharCodePredType(expected) && isFunType(pf.type) && pf.type.dom === "Int" && pf.type.cod === "Bool") {
+          const spec = specializePointFreeCharCode(expr.text, expr);
+          return { code: spec.leanName, type: spec.type };
+        }
+        return { code: pf.leanName, type: pf.type };
+      }
       const g = globals.get(expr.text);
       if (g) return { code: `${prefix}${leanIdent(expr.text)}`, type: g.type };
       const sig = sigs.get(expr.text);
       if (sig && fnLikes.has(expr.text)) {
+        if (
+          isCharCodePredType(expected) &&
+          isLocalPureHelper(expr.text, env) &&
+          sig.params.length === 1 &&
+          isCharCodeParamCandidate(sig, 0, charCodeType)
+        ) {
+          const spec = specializeCharCodeHelper(expr.text, [true], expr);
+          return { code: spec.leanName, type: funType(charCodeType, spec.returnType) };
+        }
         if (sig.returnType === undefined) return fail(expr, `function '${expr.text}' used as a value before it is translated`);
         return {
           code: `${prefix}${leanIdent(expr.text)}`,
@@ -1851,28 +1986,25 @@ export function translateSource(
       if (calleeName && imports.has(calleeName) && !env.has(calleeName) && !fnLikes.has(calleeName)) {
         return transLibraryCall(calleeName, imports.get(calleeName)!, expr, env, sctx, expected);
       }
+      // Top-level point-free pure function binding: specialize for charcode (Option Int) when needed.
+      if (calleeName && pointFreeFns.has(calleeName) && !env.has(calleeName)) {
+        const pf = pointFreeFns.get(calleeName)!;
+        if (expr.arguments.length === 1 && isFunType(pf.type)) {
+          const arg0 = transExpr(expr.arguments[0]!, env, pf.type.dom, sctx);
+          if (isCharCodeType(arg0.type) && pf.type.dom === "Int" && pf.type.cod === "Bool") {
+            const spec = specializePointFreeCharCode(calleeName, expr);
+            return { code: `(${spec.leanName} ${arg0.code})`, type: spec.type.cod };
+          }
+          const coerced = coerceExpr(arg0, pf.type.dom, expr.arguments[0]!, `argument 1 of '${calleeName}'`);
+          return { code: `(${pf.leanName} ${coerced.code})`, type: pf.type.cod };
+        }
+      }
       // Local pure helper call: monomorphize Int parameters that receive charcode (Option Int).
-      if (
-        calleeName &&
-        calleeName !== entryName &&
-        fnLikes.has(calleeName) &&
-        sigs.has(calleeName) &&
-        !env.has(calleeName) &&
-        !globals.has(calleeName)
-      ) {
+      if (calleeName && isLocalPureHelper(calleeName, env)) {
         const sig = sigs.get(calleeName)!;
-        const fn = fnLikes.get(calleeName)!;
-        if (!sig.isVoidEffect && !fn.isAsync && expr.arguments.length === sig.params.length) {
+        if (expr.arguments.length === sig.params.length) {
           const argTs = expr.arguments.map((a, i) => transExpr(a, env, sig.params[i]!.type, sctx));
-          const ccMask = argTs.map((at, i) => {
-            const pNode = sig.paramNodes[i]!;
-            return (
-              isCharCodeType(at.type) &&
-              sig.params[i]!.type === "Int" &&
-              ts.isIdentifier(pNode.name) &&
-              !sig.defaultInits[i]
-            );
-          });
+          const ccMask = argTs.map((at, i) => isCharCodeParamCandidate(sig, i, at.type));
           if (ccMask.some(Boolean)) {
             const spec = specializeCharCodeHelper(calleeName, ccMask, expr);
             const argCodes = argTs.map((at, i) =>
@@ -3422,15 +3554,62 @@ export function translateSource(
   }
   const globalDefs: string[] = [];
   const constLeanNames: string[] = [];
+  const pointFreeCharCodeSpecs = new Map<string, { leanName: string; type: FunLeanType }>();
+  const pointFreeCharCodeActive = new Set<string>();
+  specializePointFreeCharCode = (name, at) => {
+    const hit = pointFreeCharCodeSpecs.get(name);
+    if (hit) return hit;
+    if (pointFreeCharCodeActive.has(name)) {
+      fail(at, `recursive charCodeAt specialization of '${name}' is not supported`);
+    }
+    const pf = pointFreeFns.get(name)!;
+    pointFreeCharCodeActive.add(name);
+    try {
+      const target = funType(charCodeType, "Bool") as FunLeanType;
+      const specT = transExpr(pf.init, new Map(), target);
+      if (!sameLeanType(specT.type, target)) {
+        fail(at, `could not specialize point-free helper '${name}' for charCodeAt (got ${leanTypeCode(specT.type)})`);
+      }
+      const leanName = `${pf.leanName}__cc_c`;
+      constLeanNames.push(leanName);
+      defs.push(`def ${leanName} : ${leanTypeCode(target)} := ${specT.code}`);
+      const res = { leanName, type: target };
+      pointFreeCharCodeSpecs.set(name, res);
+      return res;
+    } finally {
+      pointFreeCharCodeActive.delete(name);
+    }
+  };
   for (const gd of globalDecls) {
     if (!usedGlobals.has(gd.name)) continue;
-    if (globals.has(gd.name)) fail(gd.node, `duplicate top-level const '${gd.name}'`);
+    if (globals.has(gd.name) || pointFreeFns.has(gd.name)) fail(gd.node, `duplicate top-level const '${gd.name}'`);
     if (fnLikes.has(gd.name)) fail(gd.node, `'${gd.name}' is both a function and a top-level const`);
     if (imports.has(gd.name)) fail(gd.node, `'${gd.name}' is both imported and a top-level const`);
-    if (!isLiteralish(gd.init, new Set(globals.keys()))) {
-      fail(gd.node, `top-level const '${gd.name}' must be a literal table (literal arrays/records/strings/numbers, optionally referencing earlier consts)`);
-    }
     const annotated = annotationType(gd.typeNode, `const '${gd.name}'`, gd.node);
+    if (!isLiteralish(gd.init, new Set(globals.keys()))) {
+      let unwrappedInit: ts.Expression = gd.init;
+      while (
+        ts.isParenthesizedExpression(unwrappedInit) ||
+        ts.isAsExpression(unwrappedInit) ||
+        ts.isTypeAssertionExpression(unwrappedInit) ||
+        ts.isNonNullExpression(unwrappedInit)
+      ) {
+        unwrappedInit = unwrappedInit.expression;
+      }
+      if (ts.isCallExpression(unwrappedInit) || (ts.isIdentifier(unwrappedInit) && pointFreeFns.has(unwrappedInit.text))) {
+        const initRaw = transExpr(gd.init, new Map(), annotated);
+        const initT = annotated ? coerceExpr(initRaw, annotated, gd.node, `const '${gd.name}'`) : initRaw;
+        const t = annotated ?? initT.type;
+        if (isFunType(t)) {
+          const leanName = `${prefix}${leanIdent(gd.name)}`;
+          pointFreeFns.set(gd.name, { name: gd.name, leanName, init: gd.init, type: t, node: gd.node });
+          constLeanNames.push(leanName);
+          globalDefs.push(`def ${leanName} : ${leanTypeCode(t)} := ${initT.code}`);
+          continue;
+        }
+      }
+      fail(gd.node, `top-level const '${gd.name}' must be a literal table (literal arrays/records/strings/numbers, optionally referencing earlier consts) or a pure point-free function expression`);
+    }
     const initRaw = transExpr(gd.init, new Map(), annotated);
     const initT = annotated ? coerceExpr(initRaw, annotated, gd.node, `const '${gd.name}'`) : initRaw;
     const t = annotated ?? initT.type;

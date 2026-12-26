@@ -114,6 +114,7 @@ const cases = [
   { dir: "103-option-equality-comparison", entry: "pickMode", expect: 0 },
   { dir: "104-charcode-predicates", entry: "isValidIdentifier", expect: 0 },
   { dir: "105-partition-juxt-complement", entry: "partitionItems", expect: 0 },
+  { dir: "106-charcode-map-every", entry: "isValidIdentifier", expect: 0 },
 ];
 
 let failures = 0;

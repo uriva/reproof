@@ -39,12 +39,18 @@ export type Term =
   | { k: "array"; elems: Term[] }
   | { k: "intercalate"; sepIndex: number; prefix: string; suffix: string }
   | { k: "not"; inner: Term }
-  | { k: "filter"; predArg: number };
+  | { k: "filter"; predArg: number }
+  | { k: "boolComb"; op: "and" | "or"; fns: number[] }
+  | { k: "intRange"; loArg: number; hiArg: number; loInc: boolean; hiInc: boolean }
+  | { k: "eqPred"; valArg: number };
 
 export type InputShapeTag =
   | "firstFunDom"
   | "firstFunBoolNot"
   | "firstFunDomList"
+  | "boolComb"
+  | "intRange"
+  | "eqPred"
   | "stringList"
   | "string"
   | "int";
@@ -218,6 +224,176 @@ function firstFunDom(argTypes: LeanType[]): LeanType | undefined {
 
 function hasSingleBoolPred(argTypes: LeanType[]): boolean {
   return argTypes.length === 1 && isFunType(argTypes[0]!) && argTypes[0]!.cod === "Bool";
+}
+
+function allBoolPredSameDom(argTypes: LeanType[]): boolean {
+  if (argTypes.length === 0) return false;
+  const first = argTypes[0]!;
+  if (!isFunType(first) || first.cod !== "Bool") return false;
+  return argTypes.every((t) => isFunType(t) && t.cod === "Bool" && sameLeanType(t.dom, first.dom));
+}
+
+// Probe a variadic predicate disjunction/conjunction combinator
+// ((p0, ..., pk) => x => p0(x) || ... || pk(x), or &&) using truth-table stubs.
+function probeBoolComb(F: (...args: any[]) => any, argTypes: LeanType[], dom: LeanType): Term {
+  const k = argTypes.length;
+  const samples = sampleValues(dom);
+  if (samples.length === 0) throw new InferError("boolComb probe: no sample values for domain");
+  const testInputs: unknown[] = [samples[0]!];
+  if (dom === "Int" || (typeof dom !== "string" && dom.kind === "charcode")) {
+    testInputs.push(NaN);
+  }
+
+  const vectors: boolean[][] = [];
+  if (k <= 6) {
+    const total = 1 << k;
+    for (let mask = 0; mask < total; mask++) {
+      vectors.push(Array.from({ length: k }, (_, i) => (mask & (1 << i)) !== 0));
+    }
+  } else {
+    vectors.push(Array(k).fill(false), Array(k).fill(true));
+    for (let i = 0; i < k; i++) {
+      const only = Array(k).fill(false);
+      only[i] = true;
+      vectors.push(only);
+      const except = Array(k).fill(true);
+      except[i] = false;
+      vectors.push(except);
+    }
+    vectors.push(Array.from({ length: k }, (_, i) => i % 2 === 0));
+  }
+
+  for (const op of ["or", "and"] as const) {
+    let ok = true;
+    for (const bits of vectors) {
+      const expected = op === "or" ? bits.some(Boolean) : bits.every(Boolean);
+      for (const raw of testInputs) {
+        const inp = cloneData(raw);
+        const stubs = bits.map((b) => (x: unknown) => {
+          if (typeof inp === "number" ? !Object.is(x, inp) : !deepEqual(x, inp)) {
+            throw new Error("argument mismatch");
+          }
+          return b;
+        });
+        let mid: unknown;
+        let out: unknown;
+        try {
+          mid = F(...stubs);
+          if (typeof mid !== "function") { ok = false; break; }
+          out = (mid as (x: unknown) => unknown)(inp);
+        } catch {
+          ok = false;
+          break;
+        }
+        if (out !== expected) { ok = false; break; }
+      }
+      if (!ok) break;
+    }
+    if (ok) return { k: "boolComb", op, fns: argTypes.map((_, i) => i) };
+  }
+  throw new InferError("boolComb probe: output did not match logical disjunction or conjunction");
+}
+
+// Probe a curried integer range predicate ((lo, hi) => x => lo <(=) x && x <(=) hi)
+// across all 4 endpoint inclusivity modes, reversed/empty bounds, negatives, and NaN/Infinity.
+function probeIntRange(F: (...args: any[]) => any): Term {
+  const modes: [boolean, boolean][] = [
+    [true, false],
+    [true, true],
+    [false, false],
+    [false, true],
+  ];
+  const boundPairs: [number, number][] = [
+    [0, 5],
+    [-5, 3],
+    [10, 11],
+    [5, 5],
+    [10, 2],
+  ];
+  for (const [loInc, hiInc] of modes) {
+    let ok = true;
+    for (const [lo, hi] of boundPairs) {
+      let mid: unknown;
+      try {
+        mid = F(lo, hi);
+      } catch {
+        ok = false;
+        break;
+      }
+      if (typeof mid !== "function") { ok = false; break; }
+      const testXs = [
+        lo - 1,
+        lo,
+        lo + 1,
+        Math.floor((lo + hi) / 2),
+        hi - 1,
+        hi,
+        hi + 1,
+        -100,
+        100,
+        NaN,
+        -Infinity,
+        Infinity,
+      ];
+      for (const x of testXs) {
+        const expected = (loInc ? lo <= x : lo < x) && (hiInc ? x <= hi : x < hi);
+        let out: unknown;
+        try {
+          out = (mid as (v: unknown) => unknown)(x);
+        } catch {
+          ok = false;
+          break;
+        }
+        if (out !== expected) { ok = false; break; }
+      }
+      if (!ok) break;
+    }
+    if (ok) return { k: "intRange", loArg: 0, hiArg: 1, loInc, hiInc };
+  }
+  throw new InferError("intRange probe: output did not match any integer range predicate");
+}
+
+// Probe a curried strict-equality predicate (v => x => x === v).
+// For Int, also verifies NaN -> false (distinguishing === from Object.is).
+function probeEqPred(F: (...args: any[]) => any, valType: LeanType): Term {
+  let cases: { vs: unknown[]; xs: unknown[] };
+  if (valType === "Int") {
+    cases = {
+      vs: [0, 1, -1, 42, NaN],
+      xs: [0, -0, 1, -1, 42, 43, NaN, Infinity, -Infinity],
+    };
+  } else if (valType === "String") {
+    cases = {
+      vs: ["", "a", "abc"],
+      xs: ["", "a", "A", "abc", "ab", "0"],
+    };
+  } else if (valType === "Bool") {
+    cases = {
+      vs: [true, false],
+      xs: [true, false, 1, 0, "true"],
+    };
+  } else {
+    throw new InferError(`eqPred probe: unsupported value type ${leanTypeCode(valType)}`);
+  }
+  for (const v of cases.vs) {
+    let mid: unknown;
+    try {
+      mid = F(v);
+    } catch {
+      throw new InferError("eqPred probe: calling function threw");
+    }
+    if (typeof mid !== "function") throw new InferError("eqPred probe: function did not return a function");
+    for (const x of cases.xs) {
+      let out: unknown;
+      try {
+        out = (mid as (a: unknown) => unknown)(x);
+      } catch {
+        throw new InferError("eqPred probe: returned function threw");
+      }
+      if (out !== (x === v)) throw new InferError("eqPred probe: output did not match strict equality");
+    }
+  }
+  return { k: "eqPred", valArg: 0 };
 }
 
 // Probe a unary predicate combinator (pred => x => !pred(x)) by executing it
@@ -412,6 +588,13 @@ function probeStringList(
 
 function probeCurriedWith(F: (...args: any[]) => any, argTypes: LeanType[], shape: InputShapeTag): Term {
   if (shape === "stringList") return probeStringList(F, argTypes);
+  if (shape === "boolComb") {
+    const dom = firstFunDom(argTypes);
+    if (!dom) throw new InferError("no function-typed argument to take the input type from");
+    return probeBoolComb(F, argTypes, dom);
+  }
+  if (shape === "intRange") return probeIntRange(F);
+  if (shape === "eqPred") return probeEqPred(F, argTypes[0]!);
   if (shape === "firstFunBoolNot") {
     const dom = firstFunDom(argTypes);
     if (!dom) throw new InferError("no function-typed argument to take the input type from");
@@ -493,6 +676,23 @@ export function evalTerm(term: Term, env: { args: unknown[]; input: unknown }): 
       const pred = env.args[term.predArg] as (x: unknown) => boolean;
       return xs.filter((x) => pred(x));
     }
+    case "boolComb": {
+      for (const i of term.fns) {
+        const fn = env.args[i] as (x: unknown) => unknown;
+        const r = Boolean(fn(env.input));
+        if (term.op === "or" && r) return true;
+        if (term.op === "and" && !r) return false;
+      }
+      return term.op === "and";
+    }
+    case "intRange": {
+      const lo = env.args[term.loArg] as number;
+      const hi = env.args[term.hiArg] as number;
+      const x = env.input as number;
+      return (term.loInc ? lo <= x : lo < x) && (term.hiInc ? x <= hi : x < hi);
+    }
+    case "eqPred":
+      return env.input === env.args[term.valArg];
   }
 }
 
@@ -502,6 +702,7 @@ export function evalTerm(term: Term, env: { args: unknown[]; input: unknown }): 
 
 function sampleValues(t: LeanType): unknown[] {
   if (t === "Int") return [0, 2, -1, 7];
+  if (typeof t !== "string" && t.kind === "charcode") return [0, 2, -1, 7, NaN];
   if (t === "String") return ["", "a", "hi", "0"];
   if (t === "Bool") return [true, false];
   if (typeof t !== "string" && t.kind === "prod") {
@@ -525,7 +726,7 @@ function fnVariants(ft: FunLeanType): ((...args: any[]) => any)[] {
   if (cod === "Bool") {
     out.push(() => true, () => false);
     if (dom === "String") out.push((x: string) => x.length > 0);
-    else if (dom === "Int") out.push((x: number) => x > 0);
+    else if (dom === "Int" || (typeof dom !== "string" && dom.kind === "charcode")) out.push((x: number) => x > 0);
     else if (dom === "Bool") out.push((x: boolean) => !x);
     else {
       const domSamples = sampleValues(dom);
@@ -551,7 +752,8 @@ function deepEqual(a: unknown, b: unknown): boolean {
   return false;
 }
 
-const cloneData = (v: unknown): unknown => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+const cloneData = (v: unknown): unknown =>
+  v === undefined || v === null || typeof v !== "object" ? v : JSON.parse(JSON.stringify(v));
 
 function verifyAgainstReal(
   F: (...args: any[]) => any,
@@ -655,9 +857,18 @@ export function inferLibraryFunction(
   if (!def) {
     const shapes: InputShapeTag[] = [];
     const fd = firstFunDom(argTypes);
+    if (allBoolPredSameDom(argTypes) && argTypes.length >= 2) {
+      shapes.push("boolComb");
+    }
     if (fd) {
       shapes.push("firstFunDom");
-      if (hasSingleBoolPred(argTypes)) shapes.push("firstFunBoolNot", "firstFunDomList");
+      if (hasSingleBoolPred(argTypes)) shapes.push("firstFunBoolNot", "firstFunDomList", "boolComb");
+    }
+    if (argTypes.length === 2 && argTypes[0] === "Int" && argTypes[1] === "Int") {
+      shapes.push("intRange");
+    }
+    if (argTypes.length === 1 && (argTypes[0] === "Int" || argTypes[0] === "String" || argTypes[0] === "Bool")) {
+      shapes.push("eqPred");
     }
     shapes.push("stringList", "string", "int");
     const errors: string[] = [];
@@ -665,7 +876,7 @@ export function inferLibraryFunction(
       try {
         const term = probeCurriedWith(Fn, argTypes, shape);
         const inputType =
-          shape === "firstFunDom" || shape === "firstFunBoolNot"
+          shape === "firstFunDom" || shape === "firstFunBoolNot" || shape === "boolComb"
             ? fd
             : shape === "firstFunDomList"
               ? listType(fd!)
@@ -673,7 +884,9 @@ export function inferLibraryFunction(
                 ? listType("String")
                 : shape === "string"
                   ? ("String" as LeanType)
-                  : ("Int" as LeanType);
+                  : shape === "eqPred"
+                    ? argTypes[0]!
+                    : ("Int" as LeanType);
         const candidate: InferredFunctionDef = { kind: "curried", term, inputShape: shape, inputType };
         if (!verifyAgainstReal(Fn, candidate, argTypes)) {
           errors.push(`${shape}: failed differential verification`);
