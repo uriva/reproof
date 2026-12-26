@@ -991,10 +991,31 @@ export function translateSource(
         if (term.suffix) code = `(${code} ++ ${JSON.stringify(term.suffix)})`;
         return { code, type: "String" };
       }
+      case "not": {
+        const inner = convertTerm(term.inner, ctx, "Bool", at);
+        if (inner.type !== "Bool") return fail(at, `inferred negation operand has type ${leanTypeCode(inner.type)}, expected Bool`);
+        return { code: `(!${inner.code})`, type: "Bool" };
+      }
+      case "filter": {
+        if (!ctx.inputVar || !ctx.inputType || !isListType(ctx.inputType)) {
+          return fail(at, "inferred filter definition received a non-list input");
+        }
+        const predType = ctx.argTypes[term.predArg];
+        const predCode = ctx.argCodes[term.predArg];
+        if (!predType || !predCode || !isFunType(predType) || !sameLeanType(predType.dom, ctx.inputType.elem) || predType.cod !== "Bool") {
+          return fail(at, "inferred filter predicate does not match input list element type");
+        }
+        return { code: `(List.filter ${predCode} ${ctx.inputVar})`, type: ctx.inputType };
+      }
     }
   };
 
   const emptyCtx: StmtCtx = { mutVars: new Set(), mutArrays: new Set(), inAsync: false };
+  let specializeCharCodeHelper!: (
+    name: string,
+    ccMask: boolean[],
+    at: ts.Node,
+  ) => { leanName: string; params: ParamMeta[]; returnType: LeanType };
 
   const transLibraryCall = (
     name: string,
@@ -1002,6 +1023,8 @@ export function translateSource(
     expr: ts.CallExpression,
     env: Map<string, LeanType>,
     sctx: StmtCtx,
+    expected?: LeanType,
+    expectedCod?: LeanType,
   ): TypedExpr => {
     const argTs = expr.arguments.map((a) => transExpr(a, env, undefined, sctx));
     let def: ReturnType<typeof inferLibraryFunction>;
@@ -1012,10 +1035,11 @@ export function translateSource(
       throw e;
     }
     const ctx: TermCtx = { argCodes: argTs.map((t) => t.code), argTypes: argTs.map((t) => t.type) };
-    if (def.kind === "direct") return convertTerm(def.term, ctx, undefined, expr);
+    if (def.kind === "direct") return convertTerm(def.term, ctx, expected, expr);
     const inputType = def.inputType!;
     const v = freshVar("libArg", env);
-    const body = convertTerm(def.term, { ...ctx, inputVar: v, inputType }, undefined, expr);
+    const bodyExpected = expectedCod ?? (expected && isFunType(expected) ? expected.cod : undefined);
+    const body = convertTerm(def.term, { ...ctx, inputVar: v, inputType }, bodyExpected, expr);
     return { code: `(fun (${v} : ${leanTypeCode(inputType)}) => ${body.code})`, type: funType(inputType, body.type) };
   };
 
@@ -1825,10 +1849,65 @@ export function translateSource(
       }
       // Imported library functions (not shadowed locally)
       if (calleeName && imports.has(calleeName) && !env.has(calleeName) && !fnLikes.has(calleeName)) {
-        return transLibraryCall(calleeName, imports.get(calleeName)!, expr, env, sctx);
+        return transLibraryCall(calleeName, imports.get(calleeName)!, expr, env, sctx, expected);
       }
-      // General application
-      const calleeT = transExpr(expr.expression, env, undefined, sctx);
+      // Local pure helper call: monomorphize Int parameters that receive charcode (Option Int).
+      if (
+        calleeName &&
+        calleeName !== entryName &&
+        fnLikes.has(calleeName) &&
+        sigs.has(calleeName) &&
+        !env.has(calleeName) &&
+        !globals.has(calleeName)
+      ) {
+        const sig = sigs.get(calleeName)!;
+        const fn = fnLikes.get(calleeName)!;
+        if (!sig.isVoidEffect && !fn.isAsync && expr.arguments.length === sig.params.length) {
+          const argTs = expr.arguments.map((a, i) => transExpr(a, env, sig.params[i]!.type, sctx));
+          const ccMask = argTs.map((at, i) => {
+            const pNode = sig.paramNodes[i]!;
+            return (
+              isCharCodeType(at.type) &&
+              sig.params[i]!.type === "Int" &&
+              ts.isIdentifier(pNode.name) &&
+              !sig.defaultInits[i]
+            );
+          });
+          if (ccMask.some(Boolean)) {
+            const spec = specializeCharCodeHelper(calleeName, ccMask, expr);
+            const argCodes = argTs.map((at, i) =>
+              ccMask[i]
+                ? at.code
+                : coerceExpr(at, spec.params[i]!.type, expr.arguments[i]!, `argument ${i + 1} of '${calleeName}'`).code,
+            );
+            return { code: `(${spec.leanName} ${argCodes.join(" ")})`, type: spec.returnType };
+          }
+          if (sig.returnType === undefined) return fail(expr, `function '${calleeName}' used as a value before it is translated`);
+          const argCodes = argTs.map((at, i) =>
+            coerceExpr(at, sig.params[i]!.type, expr.arguments[i]!, `argument ${i + 1} of '${calleeName}'`).code,
+          );
+          return { code: argCodes.length ? `(${prefix}${leanIdent(calleeName)} ${argCodes.join(" ")})` : `${prefix}${leanIdent(calleeName)}`, type: sig.returnType };
+        }
+      }
+      // General application (propagate expected return type into curried library calls).
+      const calleeT =
+        expected &&
+        expr.arguments.length === 1 &&
+        ts.isCallExpression(expr.expression) &&
+        ts.isIdentifier(expr.expression.expression) &&
+        imports.has(expr.expression.expression.text) &&
+        !env.has(expr.expression.expression.text) &&
+        !fnLikes.has(expr.expression.expression.text)
+          ? transLibraryCall(
+            expr.expression.expression.text,
+            imports.get(expr.expression.expression.text)!,
+            expr.expression,
+            env,
+            sctx,
+            undefined,
+            expected,
+          )
+          : transExpr(expr.expression, env, undefined, sctx);
       let curType: LeanType = calleeT.type;
       const argCodes: string[] = [];
       for (const [i, a] of expr.arguments.entries()) {
@@ -3364,13 +3443,24 @@ export function translateSource(
   // ---- translate functions in callee-first order ---------------------------
   const functions: FnMeta[] = [];
   const defs: string[] = [];
-  for (const name of order) {
+  const charCodeSpecs = new Map<string, { leanName: string; params: ParamMeta[]; returnType: LeanType }>();
+  const charCodeSpecActive = new Set<string>();
+
+  const emitFnDef = (
+    name: string,
+    ccMask?: boolean[],
+    leanNameOverride?: string,
+    at?: ts.Node,
+  ): { leanName: string; params: ParamMeta[]; returnType: LeanType } => {
     const fn = fnLikes.get(name)!;
     const sig = sigs.get(name)!;
+    const params: ParamMeta[] = ccMask
+      ? sig.params.map((p, i) => (ccMask[i] ? { ...p, type: charCodeType } : p))
+      : sig.params;
     const env = new Map<string, LeanType>();
     const destructWrappers: ((inner: string) => string)[] = [];
     for (let pi = 0; pi < sig.paramNodes.length; pi++) {
-      const p = sig.params[pi]!;
+      const p = params[pi]!;
       const pNode = sig.paramNodes[pi]!;
       const dfltInit = sig.defaultInits[pi];
       if (ts.isIdentifier(pNode.name)) {
@@ -3413,25 +3503,50 @@ export function translateSource(
         if (sig.isVoidEffect && isWorldTransformer(e.type)) {
           return { code: `(${e.code} ${WORLD_VAR})`, type: WORLD_TYPE };
         }
-        if (!fn.isAsync) return sig.annotatedReturn ? coerceExpr(e, sig.annotatedReturn, fn.node, `return of '${name}'`) : e;
+        if (!fn.isAsync) return sig.annotatedReturn ? coerceExpr(e, sig.annotatedReturn, at ?? fn.node, `return of '${name}'`) : e;
         if (isAsyncType(e.type)) return { code: `(tsWrapPromise ${e.code})`, type: e.type };
         return { code: `(TsAsync.ok ${e.code})`, type: asyncType(e.type) };
       })();
     if (sig.annotatedReturn && !sameLeanType(sig.annotatedReturn, body.type)) {
-      fail(fn.node, `'${name}' is annotated to return ${leanTypeCode(sig.annotatedReturn)} but its body returns ${leanTypeCode(body.type)}`);
+      fail(at ?? fn.node, `'${name}' is annotated to return ${leanTypeCode(sig.annotatedReturn)} but its body returns ${leanTypeCode(body.type)}`);
     }
-    if (name === entryName && isFunType(body.type)) {
+    if (!ccMask && name === entryName && isFunType(body.type)) {
       fail(fn.node, `'${name}' returns a function (partial application); entry functions returning functions are not supported`);
     }
     let bodyCode = body.code;
     for (let i = destructWrappers.length - 1; i >= 0; i--) {
       bodyCode = destructWrappers[i]!(bodyCode);
     }
-    sig.returnType = sig.annotatedReturn ?? body.type;
-    const leanName = `${prefix}${leanIdent(name)}`;
-    const paramsCode = sig.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
-    defs.push(paramsCode ? `def ${leanName} ${paramsCode} : ${leanTypeCode(sig.returnType)} := ${bodyCode}` : `def ${leanName} : ${leanTypeCode(sig.returnType)} := ${bodyCode}`);
-    functions.push({ tsName: name, leanName, params: sig.params, returnType: sig.returnType });
+    const returnType = sig.annotatedReturn ?? body.type;
+    if (!ccMask) sig.returnType = returnType;
+    const leanName = leanNameOverride ?? `${prefix}${leanIdent(name)}`;
+    const paramsCode = params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
+    defs.push(paramsCode ? `def ${leanName} ${paramsCode} : ${leanTypeCode(returnType)} := ${bodyCode}` : `def ${leanName} : ${leanTypeCode(returnType)} := ${bodyCode}`);
+    functions.push({ tsName: name, leanName, params, returnType });
+    return { leanName, params, returnType };
+  };
+
+  specializeCharCodeHelper = (name, ccMask, at) => {
+    const maskStr = ccMask.map((f) => (f ? "c" : "i")).join("");
+    const key = `${name}#${maskStr}`;
+    const hit = charCodeSpecs.get(key);
+    if (hit) return hit;
+    if (charCodeSpecActive.has(key)) {
+      fail(at, `recursive charCodeAt specialization of '${name}' is not supported`);
+    }
+    charCodeSpecActive.add(key);
+    try {
+      const leanName = `${prefix}${leanIdent(name)}__cc_${maskStr}`;
+      const spec = emitFnDef(name, ccMask, leanName, at);
+      charCodeSpecs.set(key, spec);
+      return spec;
+    } finally {
+      charCodeSpecActive.delete(key);
+    }
+  };
+
+  for (const name of order) {
+    emitFnDef(name);
   }
 
   return {

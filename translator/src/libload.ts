@@ -188,7 +188,7 @@ export function loadModuleFile(absPath: string): Record<string, unknown> {
   if (cached) return cached;
   const source = readFileSync(absPath, "utf8");
   const { outputText } = ts.transpileModule(source, {
-    fileName: absPath,
+    fileName: absPath.replace(/\.mjs$/, ".js"),
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
   const mod: { exports: Record<string, unknown> } = { exports: {} };
