@@ -112,6 +112,8 @@ const cases = [
   { dir: "101-string-includes-indexof-index", entry: "classifyInput", expect: 0 },
   { dir: "102-charcodeat-for-early-return", entry: "isSimpleToken", expect: 0 },
   { dir: "103-option-equality-comparison", entry: "pickMode", expect: 0 },
+  { dir: "104-charcode-predicates", entry: "isValidIdentifier", expect: 0 },
+  { dir: "105-partition-juxt-complement", entry: "partitionItems", expect: 0 },
 ];
 
 let failures = 0;

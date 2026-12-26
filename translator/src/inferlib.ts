@@ -37,9 +37,17 @@ export type Term =
   | { k: "lit"; v: string | number | boolean }
   | { k: "concat"; parts: Term[] }
   | { k: "array"; elems: Term[] }
-  | { k: "intercalate"; sepIndex: number; prefix: string; suffix: string };
+  | { k: "intercalate"; sepIndex: number; prefix: string; suffix: string }
+  | { k: "not"; inner: Term }
+  | { k: "filter"; predArg: number };
 
-export type InputShapeTag = "firstFunDom" | "stringList" | "string" | "int";
+export type InputShapeTag =
+  | "firstFunDom"
+  | "firstFunBoolNot"
+  | "firstFunDomList"
+  | "stringList"
+  | "string"
+  | "int";
 
 export interface InferredFunctionDef {
   kind: "direct" | "curried";
@@ -208,6 +216,109 @@ function firstFunDom(argTypes: LeanType[]): LeanType | undefined {
   return undefined;
 }
 
+function hasSingleBoolPred(argTypes: LeanType[]): boolean {
+  return argTypes.length === 1 && isFunType(argTypes[0]!) && argTypes[0]!.cod === "Bool";
+}
+
+// Probe a unary predicate combinator (pred => x => !pred(x)) by executing it
+// with constant-true, constant-false, and a discriminating predicate across
+// sample inputs of the predicate's domain.
+function probeBoolNot(F: (...args: any[]) => any, dom: LeanType): Term {
+  const samples = sampleValues(dom);
+  if (samples.length === 0) throw new InferError("boolNot probe: no sample values for domain");
+  const check = (pred: (x: unknown) => boolean, label: string): void => {
+    let mid: unknown;
+    try {
+      mid = F(pred);
+    } catch (e) {
+      throw new InferError(`boolNot probe (${label}): calling function threw (${e instanceof Error ? e.message : String(e)})`);
+    }
+    if (typeof mid !== "function") throw new InferError("boolNot probe: function did not return a function");
+    for (const raw of samples) {
+      const inp = cloneData(raw);
+      let out: unknown;
+      try {
+        out = (mid as (x: unknown) => unknown)(inp);
+      } catch (e) {
+        throw new InferError(`boolNot probe (${label}): returned function threw (${e instanceof Error ? e.message : String(e)})`);
+      }
+      if (out !== !pred(cloneData(raw))) {
+        throw new InferError(`boolNot probe (${label}): output did not match boolean negation`);
+      }
+    }
+  };
+  check(() => true, "const-true");
+  check(() => false, "const-false");
+  const target = samples[0];
+  check((x) => deepEqual(x, target), "eq-first");
+  return { k: "not", inner: { k: "call", fn: { k: "argFn", i: 0 }, arg: { k: "input", path: [] } } };
+}
+
+// Probe a unary list-filter combinator (pred => xs => xs.filter(pred)) by
+// executing it with constant, membership, and duplicate-preserving predicates
+// across lists of lengths 0..4 and checking exact element/order preservation.
+function probeFilterList(F: (...args: any[]) => any, elemType: LeanType): Term {
+  const checkRun = (arr: unknown[], pred: (x: unknown) => boolean, label: string): void => {
+    const snap = cloneData(arr) as unknown[];
+    const expected = arr.filter((x) => pred(x));
+    let mid: unknown;
+    try {
+      mid = F(pred);
+    } catch (e) {
+      throw new InferError(`filterList probe (${label}): calling function threw (${e instanceof Error ? e.message : String(e)})`);
+    }
+    if (typeof mid !== "function") throw new InferError("filterList probe: function did not return a function");
+    let out: unknown;
+    try {
+      out = (mid as (x: unknown) => unknown)(arr);
+    } catch (e) {
+      throw new InferError(`filterList probe (${label}): returned function threw (${e instanceof Error ? e.message : String(e)})`);
+    }
+    if (!Array.isArray(out)) throw new InferError(`filterList probe (${label}): result is not an array`);
+    if (!deepEqual(arr, snap)) throw new InferError(`filterList probe (${label}): input array was mutated`);
+    if (out.length !== expected.length || out.some((el, i) => el !== expected[i])) {
+      throw new InferError(`filterList probe (${label}): output did not preserve filtered elements and order`);
+    }
+  };
+
+  if (elemType === "Bool") {
+    const cases: unknown[][] = [[], [true], [false], [true, false], [false, true], [true, false, true], [false, true, false, true]];
+    const preds: [string, (x: unknown) => boolean][] = [
+      ["true", () => true],
+      ["false", () => false],
+      ["isTrue", (x) => x === true],
+      ["isFalse", (x) => x === false],
+    ];
+    for (const arr of cases) {
+      for (const [name, pred] of preds) checkRun(arr, pred, `bool-${name}-len${arr.length}`);
+    }
+    return { k: "filter", predArg: 0 };
+  }
+
+  const probe = new Probe();
+  const toks = [0, 1, 2, 3].map((k) => probe.valueFor(elemType, (p) => ({ k: "input", path: [k, ...p] })));
+  checkRun([], () => true, "empty-true");
+  checkRun([], () => false, "empty-false");
+  for (const len of [1, 2, 3]) {
+    const arr = toks.slice(0, len);
+    const totalMasks = 1 << len;
+    for (let mask = 0; mask < totalMasks; mask++) {
+      const keep = new Set<unknown>();
+      for (let i = 0; i < len; i++) if ((mask & (1 << i)) !== 0) keep.add(arr[i]);
+      checkRun(arr, (x) => keep.has(x), `len${len}-mask${mask}`);
+    }
+  }
+  const arr4 = toks.slice(0, 4);
+  for (const mask of [0b0000, 0b1111, 0b1010, 0b0101, 0b1001, 0b0001, 0b1000]) {
+    const keep = new Set<unknown>();
+    for (let i = 0; i < 4; i++) if ((mask & (1 << i)) !== 0) keep.add(arr4[i]);
+    checkRun(arr4, (x) => keep.has(x), `len4-mask${mask}`);
+  }
+  // Distinguish filter from deduplication using duplicate elements.
+  checkRun([toks[0], toks[1], toks[0]], (x) => x === toks[0], "duplicates");
+  return { k: "filter", predArg: 0 };
+}
+
 // Multi-length probing for functions whose returned fn joins a string list
 // by a separator data argument (the `join` shape). Verifies the pattern
 // prefix ++ intercalate(sep, elems) ++ suffix at lengths 0..3; anything
@@ -301,6 +412,16 @@ function probeStringList(
 
 function probeCurriedWith(F: (...args: any[]) => any, argTypes: LeanType[], shape: InputShapeTag): Term {
   if (shape === "stringList") return probeStringList(F, argTypes);
+  if (shape === "firstFunBoolNot") {
+    const dom = firstFunDom(argTypes);
+    if (!dom) throw new InferError("no function-typed argument to take the input type from");
+    return probeBoolNot(F, dom);
+  }
+  if (shape === "firstFunDomList") {
+    const dom = firstFunDom(argTypes);
+    if (!dom) throw new InferError("no function-typed argument to take the element type from");
+    return probeFilterList(F, dom);
+  }
   const probe = new Probe();
   const args = probeArgs(probe, argTypes);
   let mid: unknown;
@@ -365,6 +486,13 @@ export function evalTerm(term: Term, env: { args: unknown[]; input: unknown }): 
       const sep = env.args[term.sepIndex];
       return term.prefix + xs.map(jsToString).join(jsToString(sep)) + term.suffix;
     }
+    case "not":
+      return !evalTerm(term.inner, env);
+    case "filter": {
+      const xs = env.input as unknown[];
+      const pred = env.args[term.predArg] as (x: unknown) => boolean;
+      return xs.filter((x) => pred(x));
+    }
   }
 }
 
@@ -394,11 +522,21 @@ function fnVariants(ft: FunLeanType): ((...args: any[]) => any)[] {
   const { dom, cod } = ft;
   const out: ((...args: any[]) => any)[] = [];
   const codSamples = sampleValues(cod);
+  if (cod === "Bool") {
+    out.push(() => true, () => false);
+    if (dom === "String") out.push((x: string) => x.length > 0);
+    else if (dom === "Int") out.push((x: number) => x > 0);
+    else if (dom === "Bool") out.push((x: boolean) => !x);
+    else {
+      const domSamples = sampleValues(dom);
+      if (domSamples.length) out.push((x: unknown) => deepEqual(x, domSamples[0]));
+    }
+    return out;
+  }
   if (codSamples.length) out.push(() => codSamples[0]);
   if (sameLeanType(dom, cod)) out.push((x: any) => x);
   if (dom === "String" && cod === "String") out.push((x: string) => x + "!", (x: string) => x + x);
   else if (dom === "Int" && cod === "Int") out.push((x: number) => x + 1, (x: number) => x * 2);
-  else if (dom === "Bool" && cod === "Bool") out.push((x: boolean) => !x);
   else if (dom === "String" && cod === "Int") out.push((x: string) => x.length);
   else if (dom === "Int" && cod === "String") out.push((x: number) => String(x));
   return out.slice(0, 3);
@@ -516,27 +654,40 @@ export function inferLibraryFunction(
   }
   if (!def) {
     const shapes: InputShapeTag[] = [];
-    if (firstFunDom(argTypes)) shapes.push("firstFunDom");
+    const fd = firstFunDom(argTypes);
+    if (fd) {
+      shapes.push("firstFunDom");
+      if (hasSingleBoolPred(argTypes)) shapes.push("firstFunBoolNot", "firstFunDomList");
+    }
     shapes.push("stringList", "string", "int");
     const errors: string[] = [];
     for (const shape of shapes) {
       try {
         const term = probeCurriedWith(Fn, argTypes, shape);
         const inputType =
-          shape === "firstFunDom"
-            ? firstFunDom(argTypes)
-            : shape === "stringList"
-              ? listType("String")
-              : shape === "string"
-                ? ("String" as LeanType)
-                : ("Int" as LeanType);
-        def = { kind: "curried", term, inputShape: shape, inputType };
+          shape === "firstFunDom" || shape === "firstFunBoolNot"
+            ? fd
+            : shape === "firstFunDomList"
+              ? listType(fd!)
+              : shape === "stringList"
+                ? listType("String")
+                : shape === "string"
+                  ? ("String" as LeanType)
+                  : ("Int" as LeanType);
+        const candidate: InferredFunctionDef = { kind: "curried", term, inputShape: shape, inputType };
+        if (!verifyAgainstReal(Fn, candidate, argTypes)) {
+          errors.push(`${shape}: failed differential verification`);
+          continue;
+        }
+        def = candidate;
         break;
       } catch (e) {
         errors.push(`${shape}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
     if (!def) fail(`no probe shape produced a traceable definition (${errors.join("; ")})`);
+    definitionCache.set(key, def!);
+    return def!;
   }
 
   const finalDef: InferredFunctionDef = def!;
