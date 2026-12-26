@@ -51,6 +51,12 @@ const LOOP_LEMMAS = [
   "tsListFindIndex_lt_zero_iff",
   "tsListFindIndex_lt_zero_prop",
   "tsFoldl_early_orElse",
+  "tsFoldl_early_false_all_map",
+  "tsFoldl_early_true_any_map",
+  "tsStringCharCodeAt_singleton",
+  "tsBool_ite_false",
+  "tsBool_ite_true",
+  "tsBool_ite_not_false",
   "tsOption_orElse_none",
   "tsOption_map_eq_match",
   "tsFloorDiv",
@@ -574,6 +580,151 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "    | none => simp [Option.orElse, ih]",
     "    | some r => simp [Option.orElse, ih]",
     "",
+    "theorem tsBool_ite_false (c b : Bool) : (if c = true then false else b) = (!c && b) := by cases c <;> rfl",
+    "",
+    "theorem tsBool_ite_not_false (c b : Bool) : (if (!c) = true then false else b) = (c && b) := by cases c <;> rfl",
+    "",
+    "theorem tsBool_ite_true (c b : Bool) : (if c = true then true else b) = (c || b) := by cases c <;> rfl",
+    "",
+    "theorem tsBool_and_congr {a b c d : Bool} (h1 : a = c) (h2 : b = d) : (a && b) = (c && d) := by rw [h1, h2]",
+    "",
+    "theorem tsBool_or_congr {a b c d : Bool} (h1 : a = c) (h2 : b = d) : (a || b) = (c || d) := by rw [h1, h2]",
+    "",
+    "theorem tsFoldl_early_false_aux {α : Type} (p : α → Bool) (xs : List α) :",
+    "    (match List.foldl (fun (acc : Option Bool) (x : α) =>",
+    "      match acc with",
+    "      | some _ => acc",
+    "      | none => if !p x then some false else acc) (some false) xs with",
+    "     | some r => r",
+    "     | none => true) = false := by",
+    "  induction xs with",
+    "  | nil => rfl",
+    "  | cons x xs ih => exact ih",
+    "",
+    "theorem tsFoldl_early_false_all {α : Type} (p : α → Bool) (xs : List α) :",
+    "    (match List.foldl (fun (acc : Option Bool) (x : α) =>",
+    "      match acc with",
+    "      | some _ => acc",
+    "      | none => if !p x then some false else acc) none xs with",
+    "     | some r => r",
+    "     | none => true) = xs.all p := by",
+    "  induction xs with",
+    "  | nil => rfl",
+    "  | cons x xs ih =>",
+    "    simp only [List.foldl_cons, List.all_cons]",
+    "    cases hp : p x",
+    "    · simp only [Bool.not_false, ↓reduceIte, Bool.false_and]",
+    "      exact tsFoldl_early_false_aux p xs",
+    "    · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Bool.true_and]",
+    "      exact ih",
+    "",
+    "theorem tsFoldl_early_false_all_map {α β : Type} (f : α → β) (p : β → Bool) (xs : List α) :",
+    "    (match List.foldl (fun (acc : Option Bool) (x : α) =>",
+    "      match acc with",
+    "      | some _ => acc",
+    "      | none => if !p (f x) then some false else acc) none xs with",
+    "     | some r => r",
+    "     | none => true) = (xs.map f).all p := by",
+    "  rw [← tsFoldl_early_false_all p (xs.map f)]",
+    "  simp only [List.foldl_map]",
+    "",
+    "theorem tsFoldl_early_true_aux {α : Type} (p : α → Bool) (xs : List α) :",
+    "    (match List.foldl (fun (acc : Option Bool) (x : α) =>",
+    "      match acc with",
+    "      | some _ => acc",
+    "      | none => if p x then some true else acc) (some true) xs with",
+    "     | some r => r",
+    "     | none => false) = true := by",
+    "  induction xs with",
+    "  | nil => rfl",
+    "  | cons x xs ih => exact ih",
+    "",
+    "theorem tsFoldl_early_true_any {α : Type} (p : α → Bool) (xs : List α) :",
+    "    (match List.foldl (fun (acc : Option Bool) (x : α) =>",
+    "      match acc with",
+    "      | some _ => acc",
+    "      | none => if p x then some true else acc) none xs with",
+    "     | some r => r",
+    "     | none => false) = xs.any p := by",
+    "  induction xs with",
+    "  | nil => rfl",
+    "  | cons x xs ih =>",
+    "    simp only [List.foldl_cons, List.any_cons]",
+    "    cases hp : p x",
+    "    · simp only [Bool.false_eq_true, ↓reduceIte, Bool.false_or]",
+    "      exact ih",
+    "    · simp only [↓reduceIte, Bool.true_or]",
+    "      exact tsFoldl_early_true_aux p xs",
+    "",
+    "theorem tsFoldl_early_true_any_map {α β : Type} (f : α → β) (p : β → Bool) (xs : List α) :",
+    "    (match List.foldl (fun (acc : Option Bool) (x : α) =>",
+    "      match acc with",
+    "      | some _ => acc",
+    "      | none => if p (f x) then some true else acc) none xs with",
+    "     | some r => r",
+    "     | none => false) = (xs.map f).any p := by",
+    "  rw [← tsFoldl_early_true_any p (xs.map f)]",
+    "  simp only [List.foldl_map]",
+    "",
+    "theorem tsStringCharCodeAt_singleton (c : Char) :",
+    "    tsStringCharCodeAt (String.singleton c) 0 = some (c.toNat : Int) := by",
+    "  simp [tsStringCharCodeAt]",
+    "",
+    "theorem tsRangeNat_map_charCodeAt (chars : List Char) :",
+    "    ∀ (start : Nat) (k : Nat),",
+    "      k = chars.length - start →",
+    "      (tsRangeNat (start : Int) k).map (fun i => if i < 0 then none else match chars[i.toNat]? with | some c => some (c.toNat : Int) | none => none) =",
+    "      (chars.drop start).map (fun c => some (c.toNat : Int)) := by",
+    "  intro start k hk",
+    "  induction k generalizing start with",
+    "  | zero =>",
+    "    have hge : chars.length ≤ start := by omega",
+    "    simp [tsRangeNat, List.drop_eq_nil_of_le hge]",
+    "  | succ k ih =>",
+    "    have hlt : start < chars.length := by omega",
+    "    simp only [tsRangeNat, List.map_cons]",
+    "    have hnonneg : ¬((start : Int) < 0) := by omega",
+    "    have htoNat : (start : Int).toNat = start := by omega",
+    "    have hget : chars[start]? = some chars[start] := List.getElem?_eq_getElem hlt",
+    "    have hdrop : chars.drop start = chars[start] :: chars.drop (start + 1) := List.drop_eq_getElem_cons hlt",
+    "    simp only [hnonneg, ↓reduceIte, htoNat, hget, hdrop, List.map_cons]",
+    "    congr 1",
+    "    have hcast : ((start : Int) + 1) = ((start + 1 : Nat) : Int) := by omega",
+    "    rw [hcast]",
+    "    exact ih (start + 1) (by omega)",
+    "",
+    "theorem tsRange_map_charCodeAt (s : String) (start : Int) (h0 : 0 ≤ start) :",
+    "    (tsRange start (s.length : Int)).map (fun i => tsStringCharCodeAt s i) =",
+    "    (tsStringSplit (tsSlice s start (s.length : Int)) \"\").map (fun c => tsStringCharCodeAt c 0) := by",
+    "  have hlen : s.toList.length = s.length := String.length_toList",
+    "  have hs0 : start = (start.toNat : Int) := by omega",
+    "  have hslice_list : (tsSlice s start (s.length : Int)).toList = s.toList.drop start.toNat := by",
+    "    unfold tsSlice",
+    "    dsimp only",
+    "    have hnonneg : ¬(start < 0) := by omega",
+    "    have hnn : ¬((s.length : Int) < 0) := by omega",
+    "    have hmin_n : min (s.length : Int) (s.length : Int) = (s.length : Int) := by omega",
+    "    simp only [hnonneg, hnn, ↓reduceIte, hmin_n]",
+    "    by_cases hge : min start (s.length : Int) ≥ (s.length : Int)",
+    "    · have hle : s.toList.length ≤ start.toNat := by omega",
+    "      simp [hge, List.drop_eq_nil_of_le hle]",
+    "    · have hmin : min start (s.length : Int) = start := by omega",
+    "      have hnotle : ¬((s.length : Int) ≤ start) := by omega",
+    "      have hsub : ((s.length : Int) - start).toNat = s.toList.length - start.toNat := by omega",
+    "      simp only [hmin, ge_iff_le, hnotle, ↓reduceIte, hsub]",
+    "      simp [String.toList_copy_drop, String.toList_copy_take, List.take_of_length_le]",
+    "  simp only [tsStringSplit, ↓reduceIte, List.map_map, Function.comp_def, tsStringCharCodeAt_singleton, hslice_list]",
+    "  unfold tsRange",
+    "  by_cases hgt : (s.length : Int) > start",
+    "  · simp only [hgt, ↓reduceIte]",
+    "    have hsub : ((s.length : Int) - start).toNat = s.toList.length - start.toNat := by omega",
+    "    rw [hsub]",
+    "    conv => lhs; rw [hs0]",
+    "    unfold tsStringCharCodeAt",
+    "    exact tsRangeNat_map_charCodeAt s.toList start.toNat (s.toList.length - start.toNat) rfl",
+    "  · have hle : s.toList.length ≤ start.toNat := by omega",
+    "    simp [hgt, List.drop_eq_nil_of_le hle]",
+    "",
     ...(opaqueDecls ? [opaqueDecls, ""] : []),
     oldUnit.defsCode,
     "",
@@ -645,8 +796,16 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
       }
       if (depth === 0) calls.add(src.slice(m.index + 1, end));
     }
-    const outerCalls = [...calls].filter((c) => ![...loopVars].some((v) => new RegExp(`\\b${v}\\b`).test(c)));
-    const innerCalls = [...calls].filter((c) => !outerCalls.includes(c));
+    const boundStrVars = new Set<string>();
+    for (const bm of src.matchAll(/\(fun \(([A-Za-z0-9_]+) : String\) =>/g)) {
+      boundStrVars.add(bm[1]!);
+    }
+    const freeCalls = [...calls].filter((c) => {
+      const mStr = /^tsStringCharCodeAt ([A-Za-z0-9_]+) /.exec(c);
+      return !(mStr && boundStrVars.has(mStr[1]!));
+    });
+    const outerCalls = freeCalls.filter((c) => ![...loopVars].some((v) => new RegExp(`\\b${v}\\b`).test(c)));
+    const innerCalls = freeCalls.filter((c) => !outerCalls.includes(c));
     const boolSimp =
       "simp only [Option.isNone_none, Option.isNone_some, Bool.true_or, Bool.false_or, Bool.not_true, Bool.not_false, Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false, Bool.or_true, Bool.or_false, ↓reduceIte]";
     const outerCases = outerCalls.map((c) => `cases ${c} <;> ${boolSimp}`).join("; ");
@@ -664,6 +823,39 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
       charCodeAtCandidates.push(
         `by ${intro}simp only [${defs}]; all_goals (${peelIfs}); all_goals (${foldStep})`,
       );
+    }
+    if (src.includes("tsStringSplit") && src.includes("tsSlice") && src.includes("List.foldl")) {
+      const sliceRe = /\(tsSlice ([A-Za-z0-9_]+) ([0-9]+) \(\1\.length : Int\)\)/g;
+      const sliceArgs = new Set<string>();
+      let sm: RegExpExecArray | null;
+      while ((sm = sliceRe.exec(src)) !== null) {
+        sliceArgs.add(`${sm[1]} ${sm[2]}`);
+      }
+      for (const sa of sliceArgs) {
+        const strName = sa.split(" ")[0]!;
+        const foldRewrites = [
+          src.includes("List.all") ? "← tsFoldl_early_false_all_map" : "",
+          src.includes("List.any") ? "← tsFoldl_early_true_any_map" : "",
+        ].filter(Boolean);
+        if (foldRewrites.length === 0) continue;
+        // Keep `tsStringSplit` folded so `← tsRange_map_charCodeAt` matches it before unfolding.
+        const fnDefsOnly = defsList.filter((d) => d !== "tsStringSplit");
+        const rwList = [...fnDefsOnly, `← tsRange_map_charCodeAt ${sa} (by omega)`, ...foldRewrites, "tsBool_ite_not_false", "tsBool_ite_false", "tsBool_ite_true", "Bool.not_not"].join(", ");
+        const outerClose = outerCalls.map((c) => `(cases ${c} <;> ${boolSimp} <;> grind)`).join(" | ");
+        const innerClose = innerCalls.length > 0 ? innerCalls[0]! : `tsStringCharCodeAt ${strName} _i`;
+        const bodyClosers = [
+          `(congr 2; funext _a _i; cases _a <;> (try rfl); cases ${innerClose.replace(new RegExp(`\\b${lv}\\b`, "g"), "_i")} <;> ${boolSimp} <;> grind)`,
+          ...(outerClose ? [outerClose] : []),
+          "grind",
+        ].join(" | ");
+        const introLine = intros ? `  intro ${intros}\n` : "";
+        charCodeAtCandidates.push(
+          `by\n${introLine}  simp only [${rwList}]\n  simp only [Bool.not_or, Bool.and_assoc]\n  repeat (any_goals apply tsBool_and_congr)\n  all_goals first | rfl | ${bodyClosers}`,
+        );
+        charCodeAtCandidates.push(
+          `by\n${introLine}  simp only [${rwList}]\n  simp only [Bool.not_and, Bool.or_assoc]\n  repeat (any_goals apply tsBool_or_congr)\n  all_goals first | rfl | ${bodyClosers}`,
+        );
+      }
     }
   }
 
