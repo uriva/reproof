@@ -153,6 +153,42 @@ try {
     "label",
     0,
   );
+
+  // 10. Catches Object.prototype key leak in `key in plainObj` on unrestricted string
+  check(
+    "in-operator-prototype-key-leak",
+    `export function lookupLabel(key: string): string { return key === "a" ? "alpha" : "other"; }`,
+    `const TABLE: Record<string, string> = { a: "alpha" };
+    export function lookupLabel(key: string): string { return key in TABLE ? TABLE[key] : "other"; }`,
+    "lookupLabel",
+    2,
+    "toString",
+  );
+
+  // 11. Null-prototype dictionary `in` refactor passes even on Object.prototype keys
+  check(
+    "in-operator-null-proto-sound",
+    `export function lookupLabel(key: string): string { return key === "a" ? "" : "other"; }`,
+    `const TABLE: Record<string, string> = Object.assign(Object.create(null), { a: "" });
+    export function lookupLabel(key: string): string { return key in TABLE ? TABLE[key] : "other"; }`,
+    "lookupLabel",
+    0,
+  );
+
+  // 12. Non-tuple split array destructuring + ...rest matches indexed/slice
+  check(
+    "split-array-destructuring-rest",
+    `export function parseRecord(raw: string): [string, string[]] {
+      const parts = raw.split(",");
+      return [parts[0] + ":" + parts[1], parts.slice(2)];
+    }`,
+    `export function parseRecord(raw: string): [string, string[]] {
+      const [first, second, ...rest] = raw.split(",");
+      return [first + ":" + second, rest];
+    }`,
+    "parseRecord",
+    0,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

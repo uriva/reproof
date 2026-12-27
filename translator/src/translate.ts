@@ -105,9 +105,42 @@ export function leanIdent(tsName: string): string {
   return name;
 }
 
+const OBJECT_PROTO_KEYS = new Set([
+  "constructor",
+  "__defineGetter__",
+  "__defineSetter__",
+  "hasOwnProperty",
+  "__lookupGetter__",
+  "__lookupSetter__",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toString",
+  "valueOf",
+  "__proto__",
+  "toLocaleString",
+]);
+
+interface StaticMapInfo {
+  keyType: "Int" | "String";
+  /** Deduplicated Lean literal codes (e.g. `"ok"`, `1`) present in the literal. */
+  keyCodes: string[];
+  /** Raw JS string keys (for exact literal checks and prototype-key analysis). */
+  rawKeys: Set<string>;
+  /** True when created via `Object.assign(Object.create(null), { ... })` or `Object.create(null)`. */
+  nullProto: boolean;
+}
+
+interface StaticRecordInfo {
+  /** Exact own keys of a closed object literal (no spread from a non-static record). */
+  ownKeys: Set<string>;
+  nullProto: boolean;
+}
+
 interface TypedExpr {
   code: string;
   type: LeanType;
+  staticMap?: StaticMapInfo;
+  staticRecord?: StaticRecordInfo;
 }
 
 interface FnLike {
@@ -134,6 +167,12 @@ interface StmtCtx {
   indexSub?: { arrName: string; idxName: string; elemVar: string; elemType: LeanType };
   /** Inside a `for-of` loop lowered with early-return support. */
   earlyReturn?: { retVar: string; retType: LeanType; directOption: boolean };
+  /** Static finite-map metadata for non-mutable local `const` bindings. */
+  localStaticMaps?: Map<string, StaticMapInfo>;
+  /** Static structural-record metadata for non-mutable local `const` bindings. */
+  localStaticRecords?: Map<string, StaticRecordInfo>;
+  /** Non-mutable string identifiers whose values are statically known not to be `Object.prototype` keys. */
+  protoFreeStrings?: Set<string>;
 }
 
 function hasAsyncModifier(node: ts.HasModifiers): boolean {
@@ -176,18 +215,24 @@ export function translateSource(
   const typeImports = new Set<string>(); // imported type-only names (treated as opaque types)
   const typeAliases = new Map<string, ts.TypeNode>();
   const interfaces = new Map<string, ts.InterfaceDeclaration>();
-  const globals = new Map<string, { type: LeanType }>();
+  const globals = new Map<string, { type: LeanType; staticMap?: StaticMapInfo; staticRecord?: StaticRecordInfo }>();
+  const protoFreeGlobals = new Set<string>();
   const globalDecls: { name: string; init: ts.Expression; typeNode: ts.TypeNode | undefined; node: ts.Node }[] = [];
   const skippedDecls = new Map<string, string>(skippedClasses);
   const bodylessFns = new Map<string, string>();
   const ignoredTopLevelStmts: ts.Statement[] = [];
-  const recordPatternSkips = (b: ts.BindingName, reason: string): void => {
-    if (ts.isIdentifier(b)) skippedDecls.set(b.text, reason);
+  const collectBindingNames = (b: ts.BindingName, out: Set<string>): void => {
+    if (ts.isIdentifier(b)) out.add(b.text);
     else if (ts.isObjectBindingPattern(b)) {
-      for (const el of b.elements) recordPatternSkips(el.name, reason);
+      for (const el of b.elements) collectBindingNames(el.name, out);
     } else if (ts.isArrayBindingPattern(b)) {
-      for (const el of b.elements) if (ts.isBindingElement(el)) recordPatternSkips(el.name, reason);
+      for (const el of b.elements) if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
     }
+  };
+  const recordPatternSkips = (b: ts.BindingName, reason: string): void => {
+    const names = new Set<string>();
+    collectBindingNames(b, names);
+    for (const n of names) skippedDecls.set(n, reason);
   };
 
   for (const stmt of sf.statements) {
@@ -719,20 +764,169 @@ export function translateSource(
     return fail(at, `${what} must be annotated ': number', ': boolean', ': string', a tuple, record, array, nullable (T | null), or Promise<T> type (got ${node.getText(typeEnv.sf)})`);
   };
 
+  /** Extract all string literal members when `node` denotes a closed union of
+   *  string literals (e.g. `"ok" | "warn"` or a type alias / `typeof ARR[number]`
+   *  resolving to one). Returns `undefined` for open `string` or nullable unions. */
+  const extractClosedStringUnion = (
+    node: ts.TypeNode | undefined,
+    typeEnv: ModuleTypeEnv = rootTypeEnv,
+    resolving: Set<string> = new Set(),
+  ): string[] | undefined => {
+    if (!node) return undefined;
+    if (ts.isParenthesizedTypeNode(node)) return extractClosedStringUnion(node.type, typeEnv, resolving);
+    if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.ReadonlyKeyword) {
+      return extractClosedStringUnion(node.type, typeEnv, resolving);
+    }
+    if (ts.isLiteralTypeNode(node) && ts.isStringLiteral(node.literal)) return [node.literal.text];
+    if (ts.isUnionTypeNode(node)) {
+      const out: string[] = [];
+      for (const m of node.types) {
+        const sub = extractClosedStringUnion(m, typeEnv, resolving);
+        if (!sub) return undefined;
+        out.push(...sub);
+      }
+      return out.length > 0 ? out : undefined;
+    }
+    if (ts.isIndexedAccessTypeNode(node) && node.indexType.kind === ts.SyntaxKind.NumberKeyword) {
+      const obj = ts.isParenthesizedTypeNode(node.objectType) ? node.objectType.type : node.objectType;
+      if (ts.isTypeQueryNode(obj) && ts.isIdentifier(obj.exprName)) {
+        const qName = obj.exprName.text;
+        const gd = globalDecls.find((g) => g.name === qName);
+        const init = gd ? (ts.isAsExpression(gd.init) ? gd.init.expression : gd.init) : undefined;
+        if (init && ts.isArrayLiteralExpression(init) && init.elements.length > 0) {
+          const vals: string[] = [];
+          for (const el of init.elements) {
+            if (ts.isStringLiteral(el) || ts.isNoSubstitutionTemplateLiteral(el)) vals.push(el.text);
+            else return undefined;
+          }
+          return vals;
+        }
+      }
+    }
+    if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
+      const refName = node.typeName.text;
+      if (refName === "Readonly" && node.typeArguments?.length === 1) {
+        return extractClosedStringUnion(node.typeArguments[0], typeEnv, resolving);
+      }
+      if (refName === "Exclude" && node.typeArguments?.length === 2) {
+        const base = extractClosedStringUnion(node.typeArguments[0], typeEnv, resolving);
+        const excl = extractClosedStringUnion(node.typeArguments[1], typeEnv, resolving);
+        if (base && excl) {
+          const exclSet = new Set(excl);
+          return base.filter((k) => !exclSet.has(k));
+        }
+        return undefined;
+      }
+      if (!node.typeArguments?.length) {
+        const localAliases = typeEnv === rootTypeEnv ? typeAliases : typeEnv.typeAliases;
+        const resKey = `${typeEnv.sf.fileName}:${refName}`;
+        if (localAliases.has(refName) && !resolving.has(resKey)) {
+          const next = new Set(resolving);
+          next.add(resKey);
+          return extractClosedStringUnion(localAliases.get(refName), typeEnv, next);
+        }
+        const imp = typeEnv.importedFrom.get(refName);
+        if (imp) {
+          const ext = typeLoader.loadModule(typeEnv.dir, imp.spec);
+          if (ext) {
+            const extKey = `${ext.sf.fileName}:${imp.exportedName}`;
+            if (ext.typeAliases.has(imp.exportedName) && !resolving.has(extKey)) {
+              const next = new Set(resolving);
+              next.add(extKey);
+              return extractClosedStringUnion(ext.typeAliases.get(imp.exportedName), ext, next);
+            }
+          }
+        }
+      }
+    }
+    return undefined;
+  };
+
+  const isProtoFreeStringType = (node: ts.TypeNode | undefined): boolean => {
+    const keys = extractClosedStringUnion(node);
+    return keys !== undefined && keys.every((k) => !OBJECT_PROTO_KEYS.has(k));
+  };
+
+  const isProtoFreeStringExpr = (expr: ts.Expression, protoFreeVars?: ReadonlySet<string>): boolean => {
+    let e = expr;
+    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+    if (ts.isAsExpression(e) || ts.isTypeAssertionExpression(e)) {
+      if (isProtoFreeStringType(e.type)) return true;
+      return isProtoFreeStringExpr(e.expression, protoFreeVars);
+    }
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) {
+      return !OBJECT_PROTO_KEYS.has(e.text);
+    }
+    if (ts.isIdentifier(e)) {
+      return Boolean(protoFreeVars?.has(e.text));
+    }
+    if (ts.isConditionalExpression(e)) {
+      return isProtoFreeStringExpr(e.whenTrue, protoFreeVars) && isProtoFreeStringExpr(e.whenFalse, protoFreeVars);
+    }
+    return false;
+  };
+
+  const isObjectCreateNull = (expr: ts.Expression): boolean => {
+    let e = expr;
+    while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+    return (
+      ts.isCallExpression(e) &&
+      ts.isPropertyAccessExpression(e.expression) &&
+      ts.isIdentifier(e.expression.expression) &&
+      e.expression.expression.text === "Object" &&
+      e.expression.name.text === "create" &&
+      e.arguments.length === 1 &&
+      e.arguments[0]!.kind === ts.SyntaxKind.NullKeyword
+    );
+  };
+
+  /** Unwrap `Object.freeze(...)`, `Object.assign(Object.create(null), {...})`,
+   *  casts, and parens to find an underlying static object literal and whether
+   *  it has a null prototype. */
+  const unwrapNullProtoLiteral = (
+    expr: ts.Expression,
+  ): { obj: ts.ObjectLiteralExpression; nullProto: boolean } | undefined => {
+    let e = expr;
+    for (;;) {
+      if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e) || ts.isTypeAssertionExpression(e)) {
+        e = e.expression;
+        continue;
+      }
+      if (
+        ts.isCallExpression(e) &&
+        ts.isPropertyAccessExpression(e.expression) &&
+        ts.isIdentifier(e.expression.expression) &&
+        e.expression.expression.text === "Object" &&
+        e.expression.name.text === "freeze" &&
+        e.arguments.length === 1
+      ) {
+        e = e.arguments[0]!;
+        continue;
+      }
+      break;
+    }
+    if (ts.isObjectLiteralExpression(e)) return { obj: e, nullProto: false };
+    if (
+      ts.isCallExpression(e) &&
+      ts.isPropertyAccessExpression(e.expression) &&
+      ts.isIdentifier(e.expression.expression) &&
+      e.expression.expression.text === "Object" &&
+      e.expression.name.text === "assign" &&
+      e.arguments.length === 2 &&
+      isObjectCreateNull(e.arguments[0]!)
+    ) {
+      const inner = unwrapNullProtoLiteral(e.arguments[1]!);
+      if (inner) return { obj: inner.obj, nullProto: true };
+    }
+    return undefined;
+  };
+
   // ---- call graph: reject recursion, get callee-first order ----------------
   const calleesOf = (fn: FnLike): string[] => {
     const bound = new Set<string>();
-    const collectBindingNames = (b: ts.BindingName): void => {
-      if (ts.isIdentifier(b)) bound.add(b.text);
-      else if (ts.isObjectBindingPattern(b)) {
-        for (const el of b.elements) collectBindingNames(el.name);
-      } else if (ts.isArrayBindingPattern(b)) {
-        for (const el of b.elements) if (ts.isBindingElement(el)) collectBindingNames(el.name);
-      }
-    };
-    for (const p of fn.params) collectBindingNames(p.name);
+    for (const p of fn.params) collectBindingNames(p.name, bound);
     const collectBound = (n: ts.Node): void => {
-      if (ts.isVariableDeclaration(n)) collectBindingNames(n.name);
+      if (ts.isVariableDeclaration(n)) collectBindingNames(n.name, bound);
       n.forEachChild(collectBound);
     };
     collectBound(fn.body);
@@ -769,6 +963,7 @@ export function translateSource(
     params: ParamMeta[];
     paramNodes: readonly ts.ParameterDeclaration[];
     defaultInits: (ts.Expression | undefined)[];
+    protoFreeStringParams: Set<string>;
     annotatedReturn: LeanType | undefined;
     isVoidEffect: boolean;
     returnType?: LeanType;
@@ -777,6 +972,7 @@ export function translateSource(
   for (const name of order) {
     const fn = fnLikes.get(name)!;
     const defaultInits: (ts.Expression | undefined)[] = [];
+    const protoFreeStringParams = new Set<string>();
     const params: ParamMeta[] = fn.params.map((p, idx) => {
       if (p.dotDotDotToken) fail(p, `rest parameters are not supported (parameter of '${name}')`);
       if (ts.isIdentifier(p.name)) {
@@ -786,6 +982,9 @@ export function translateSource(
         if (!baseT) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit type annotation`);
         defaultInits.push(p.initializer);
         const paramT = (p.initializer || p.questionToken) && !isOptionType(baseT) ? optionType(baseT) : baseT;
+        if (baseT === "String" && isProtoFreeStringType(p.type)) {
+          protoFreeStringParams.add(pName.text);
+        }
         return { tsName: pName.text, leanName: leanIdent(pName.text), type: paramT };
       }
       if (ts.isObjectBindingPattern(p.name) || ts.isArrayBindingPattern(p.name)) {
@@ -816,6 +1015,7 @@ export function translateSource(
       params,
       paramNodes: fn.params,
       defaultInits,
+      protoFreeStringParams,
       annotatedReturn: isVoidEffect ? WORLD_TYPE : rawRet,
       isVoidEffect,
     });
@@ -1147,6 +1347,7 @@ export function translateSource(
     env: Map<string, LeanType>,
     overrides?: Map<string, LeanType>,
     expectedRet?: LeanType,
+    outerSctx: StmtCtx = emptyCtx,
   ): TypedExpr => {
     if (ts.isFunctionExpression(node) && node.name) fail(node, "named function expressions are not supported");
     if (node.parameters.length === 0) fail(node, "lambdas need at least 1 parameter");
@@ -1156,6 +1357,9 @@ export function translateSource(
     const binders: string[] = [];
     const seen = new Set<string>();
     const destructBindings: { code: (inner: string) => string }[] = [];
+    const lambdaProtoFree = new Set(outerSctx.protoFreeStrings ?? protoFreeGlobals);
+    const lambdaStaticMaps = new Map(outerSctx.localStaticMaps ?? []);
+    const lambdaStaticRecords = new Map(outerSctx.localStaticRecords ?? []);
 
     for (let pi = 0; pi < node.parameters.length; pi++) {
       const p = node.parameters[pi]!;
@@ -1175,6 +1379,10 @@ export function translateSource(
         }
         paramTypes.push(t);
         env2.set(pName.text, t);
+        lambdaStaticMaps.delete(pName.text);
+        lambdaStaticRecords.delete(pName.text);
+        if (t === "String" && isProtoFreeStringType(p.type)) lambdaProtoFree.add(pName.text);
+        else lambdaProtoFree.delete(pName.text);
         binders.push(`(${leanIdent(pName.text)} : ${leanTypeCode(t)})`);
       } else {
         // Destructured lambda parameter, e.g. ([a, b]) => ... or ({ x, y }) => ...
@@ -1185,6 +1393,13 @@ export function translateSource(
         const tmp = freshVar("param", env2);
         paramTypes.push(t);
         binders.push(`(${tmp} : ${leanTypeCode(t)})`);
+        const bound = new Set<string>();
+        collectBindingNames(p.name, bound);
+        for (const bn of bound) {
+          lambdaProtoFree.delete(bn);
+          lambdaStaticMaps.delete(bn);
+          lambdaStaticRecords.delete(bn);
+        }
         const wrap = preparePattern(p.name, tmp, t, env2, p);
         destructBindings.push({ code: wrap });
       }
@@ -1195,6 +1410,9 @@ export function translateSource(
       mutArrays: new Set(),
       inAsync: isAsync,
       expectedReturn: retAnn,
+      localStaticMaps: lambdaStaticMaps,
+      localStaticRecords: lambdaStaticRecords,
+      protoFreeStrings: lambdaProtoFree,
     };
     const rawBody = ts.isBlock(node.body)
       ? transStmts(node.body.statements, env2, bodyCtx)
@@ -1220,6 +1438,8 @@ export function translateSource(
     srcType: LeanType,
     env: Map<string, LeanType>,
     at: ts.Node,
+    sctx: StmtCtx = emptyCtx,
+    freshArraysOut?: Set<string>,
   ): ((innerCode: string) => string) => {
     if (ts.isIdentifier(pat)) {
       env.set(pat.text, srcType);
@@ -1227,69 +1447,101 @@ export function translateSource(
       const vt = leanTypeCode(srcType);
       return (innerCode) => `(let ${vn} : ${vt} := ${srcCode}; ${innerCode})`;
     }
+    const bindElem = (
+      name: ts.BindingName,
+      valCode: string,
+      valType: LeanType,
+      elAt: ts.Node,
+    ): ((innerCode: string) => string) => {
+      if (ts.isIdentifier(name)) {
+        env.set(name.text, valType);
+        const vn = leanIdent(name.text);
+        const vt = leanTypeCode(valType);
+        return (innerCode) => `(let ${vn} : ${vt} := ${valCode}; ${innerCode})`;
+      }
+      const subTmp = freshVar("sub", env);
+      const subWrap = preparePattern(name, subTmp, valType, env, elAt, sctx, freshArraysOut);
+      const vt = leanTypeCode(valType);
+      return (innerCode) => `(let ${subTmp} : ${vt} := ${valCode}; ${subWrap(innerCode)})`;
+    };
+    const composeWraps = (wraps: ((innerCode: string) => string)[]): ((innerCode: string) => string) =>
+      (innerCode) => {
+        let out = innerCode;
+        for (let i = wraps.length - 1; i >= 0; i--) out = wraps[i]!(out);
+        return out;
+      };
     if (ts.isObjectBindingPattern(pat)) {
       if (!isRecordType(srcType)) return fail(at, `object destructuring requires a record type (got ${leanTypeCode(srcType)})`);
-      const bindings: { varName: string; code: string; type: LeanType }[] = [];
+      const wraps: ((innerCode: string) => string)[] = [];
       for (const el of pat.elements) {
         if (el.dotDotDotToken) return fail(el, "rest element in object destructuring is not supported");
         if (el.initializer) return fail(el, "default values in object destructuring are not supported");
-        if (!ts.isIdentifier(el.name)) return fail(el, "nested destructuring patterns are not supported");
         const fieldName = el.propertyName
           ? (ts.isIdentifier(el.propertyName) || ts.isStringLiteral(el.propertyName)
             ? el.propertyName.text
             : fail(el.propertyName, "computed property names in destructuring are not supported"))
-          : el.name.text;
+          : ts.isIdentifier(el.name)
+          ? el.name.text
+          : fail(el, "nested object destructuring requires a property name");
         const idx = srcType.fields.findIndex((f) => f.name === fieldName);
         if (idx === -1) return fail(el, `record has no field '${fieldName}' (available: ${srcType.fields.map((f) => f.name).join(", ")})`);
         const ft = srcType.fields[idx]!.type;
-        env.set(el.name.text, ft);
-        bindings.push({ varName: leanIdent(el.name.text), code: tupleProj(srcCode, idx, srcType.fields.length), type: ft });
+        wraps.push(bindElem(el.name, tupleProj(srcCode, idx, srcType.fields.length), ft, el));
       }
-      return (innerCode) => {
-        let out = innerCode;
-        for (let i = bindings.length - 1; i >= 0; i--) {
-          const b = bindings[i]!;
-          out = `(let ${b.varName} : ${leanTypeCode(b.type)} := ${b.code}; ${out})`;
-        }
-        return out;
-      };
+      return composeWraps(wraps);
     }
     if (ts.isArrayBindingPattern(pat)) {
-      if (!isProdType(srcType)) return fail(at, `array destructuring requires a tuple type (got ${leanTypeCode(srcType)})`);
-      const comps = flattenProd(srcType)!;
-      if (pat.elements.length > comps.length) return fail(at, `tuple destructuring has ${pat.elements.length} bindings, but tuple has ${comps.length} elements`);
-      const bindings: { varName: string; code: string; type: LeanType }[] = [];
-      for (let i = 0; i < pat.elements.length; i++) {
-        const el = pat.elements[i]!;
-        if (ts.isOmittedExpression(el)) continue;
-        if (el.dotDotDotToken) return fail(el, "rest element in tuple destructuring is not supported");
-        if (el.initializer) return fail(el, "default values in tuple destructuring are not supported");
-        if (!ts.isIdentifier(el.name)) return fail(el, "nested destructuring patterns are not supported");
-        const ct = comps[i]!;
-        env.set(el.name.text, ct);
-        bindings.push({ varName: leanIdent(el.name.text), code: tupleProj(srcCode, i, comps.length), type: ct });
-      }
-      return (innerCode) => {
-        let out = innerCode;
-        for (let i = bindings.length - 1; i >= 0; i--) {
-          const b = bindings[i]!;
-          out = `(let ${b.varName} : ${leanTypeCode(b.type)} := ${b.code}; ${out})`;
+      if (isProdType(srcType)) {
+        const comps = flattenProd(srcType)!;
+        if (pat.elements.length > comps.length) return fail(at, `tuple destructuring has ${pat.elements.length} bindings, but tuple has ${comps.length} elements`);
+        const wraps: ((innerCode: string) => string)[] = [];
+        for (let i = 0; i < pat.elements.length; i++) {
+          const el = pat.elements[i]!;
+          if (ts.isOmittedExpression(el)) continue;
+          if (el.dotDotDotToken) return fail(el, "rest element in tuple destructuring is not supported");
+          if (el.initializer) return fail(el, "default values in tuple destructuring are not supported");
+          const ct = comps[i]!;
+          wraps.push(bindElem(el.name, tupleProj(srcCode, i, comps.length), ct, el));
         }
-        return out;
-      };
+        return composeWraps(wraps);
+      }
+      if (isListType(srcType)) {
+        const elem = srcType.elem;
+        const wraps: ((innerCode: string) => string)[] = [];
+        for (let i = 0; i < pat.elements.length; i++) {
+          const el = pat.elements[i]!;
+          if (ts.isOmittedExpression(el)) continue;
+          if (el.dotDotDotToken) {
+            if (i !== pat.elements.length - 1) return fail(el, "rest element must be last in array destructuring");
+            if (el.initializer) return fail(el, "rest element cannot have a default value");
+            const restCode = i === 0 ? srcCode : `(List.drop ${i} ${srcCode})`;
+            if (ts.isIdentifier(el.name)) freshArraysOut?.add(el.name.text);
+            wraps.push(bindElem(el.name, restCode, srcType, el));
+            continue;
+          }
+          let dfltCode: string;
+          if (el.initializer) {
+            if (isOptionType(elem)) {
+              return fail(el, "default values in array destructuring on nullable element types are not supported (JS treats null and undefined differently)");
+            }
+            const initRaw = transExpr(el.initializer, env, elem, sctx);
+            const init = coerceExpr(initRaw, elem, el.initializer, "array destructuring default");
+            dfltCode = init.code;
+          } else {
+            const dflt = defaultCode(elem);
+            if (dflt === undefined) {
+              return fail(el, `array destructuring on list of ${leanTypeCode(elem)} is not supported (no out-of-bounds default; JS gives undefined)`);
+            }
+            dfltCode = dflt;
+          }
+          wraps.push(bindElem(el.name, `(tsListGetD ${srcCode} ${i} ${dfltCode})`, elem, el));
+        }
+        return composeWraps(wraps);
+      }
+      return fail(at, `array destructuring requires a tuple or array type (got ${leanTypeCode(srcType)})`);
     }
     return fail(at, "unsupported binding pattern");
   };
-
-  /** Bind a destructuring pattern (object or array) into `env`, wrapping `innerCode` in nested `let`s. */
-  const bindPattern = (
-    pat: ts.BindingName,
-    srcCode: string,
-    srcType: LeanType,
-    env: Map<string, LeanType>,
-    at: ts.Node,
-    innerCode: string,
-  ): string => preparePattern(pat, srcCode, srcType, env, at)(innerCode);
 
   /** Translate a 1-arg list callback (used by .map/.filter/.find/.some/.every/.flatMap/.then). */
   const transUnaryCb = (
@@ -1313,7 +1565,7 @@ export function translateSource(
       const overrides = new Map<string, LeanType>();
       if (ts.isIdentifier(p0.name)) overrides.set(p0.name.text, elem);
       else overrides.set("__param0__", elem);
-      const cb = transLambda(cbNode, env, overrides, expectedCod);
+      const cb = transLambda(cbNode, env, overrides, expectedCod, sctx);
       return { code: cb.code, cod: (cb.type as FunLeanType).cod };
     }
     let unwrapped = cbNode;
@@ -1460,7 +1712,15 @@ export function translateSource(
     if (expr.kind === ts.SyntaxKind.FalseKeyword) return { code: "false", type: "Bool" };
     if (ts.isIdentifier(expr)) {
       const t = env.get(expr.text);
-      if (t) return { code: leanIdent(expr.text), type: t };
+      if (t) {
+        const isMut = sctx.mutVars.has(expr.text);
+        return {
+          code: leanIdent(expr.text),
+          type: t,
+          staticMap: isMut ? undefined : sctx.localStaticMaps?.get(expr.text),
+          staticRecord: isMut ? undefined : sctx.localStaticRecords?.get(expr.text),
+        };
+      }
       const pf = pointFreeFns.get(expr.text);
       if (pf) {
         if (isCharCodePredType(expected) && isFunType(pf.type) && pf.type.dom === "Int" && pf.type.cod === "Bool") {
@@ -1470,7 +1730,14 @@ export function translateSource(
         return { code: pf.leanName, type: pf.type };
       }
       const g = globals.get(expr.text);
-      if (g) return { code: `${prefix}${leanIdent(expr.text)}`, type: g.type };
+      if (g) {
+        return {
+          code: `${prefix}${leanIdent(expr.text)}`,
+          type: g.type,
+          staticMap: g.staticMap,
+          staticRecord: g.staticRecord,
+        };
+      }
       const sig = sigs.get(expr.text);
       if (sig && fnLikes.has(expr.text)) {
         if (
@@ -1495,6 +1762,9 @@ export function translateSource(
     }
     if (ts.isParenthesizedExpression(expr)) return transExpr(expr.expression, env, expected, sctx);
     if (ts.isAsExpression(expr) || ts.isTypeAssertionExpression(expr)) {
+      if (ts.isTypeReferenceNode(expr.type) && ts.isIdentifier(expr.type.typeName) && expr.type.typeName.text === "const") {
+        return transExpr(expr.expression, env, expected, sctx);
+      }
       const target = annotationType(expr.type, "type assertion", expr);
       return transExpr(expr.expression, env, target ?? expected, sctx);
     }
@@ -1696,6 +1966,25 @@ export function translateSource(
         if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "freeze") {
           if (expr.arguments.length !== 1) fail(expr, "Object.freeze requires exactly 1 argument");
           return transExpr(expr.arguments[0]!, env, expected, sctx);
+        }
+
+        if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "assign") {
+          const np = unwrapNullProtoLiteral(expr);
+          if (np && np.nullProto) {
+            return transObjectLiteral(np.obj, env, expected, sctx, true);
+          }
+        }
+
+        if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "create") {
+          if (isObjectCreateNull(expr) && expected && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int")) {
+            const dflt = isOptionType(expected.cod) ? "none" : defaultCode(expected.cod);
+            if (dflt === undefined) fail(expr, `Object.create(null) map values of type ${leanTypeCode(expected.cod)} are not supported`);
+            return {
+              code: `(fun (_ : ${expected.dom}) => ${dflt})`,
+              type: expected,
+              staticMap: { keyType: expected.dom, keyCodes: [], rawKeys: new Set(), nullProto: true },
+            };
+          }
         }
 
         if (ts.isIdentifier(objNode) && objNode.text === "Promise" && !env.has("Promise")) {
@@ -1925,7 +2214,7 @@ export function translateSource(
             else overrides.set("__param0__", accType);
             if (ts.isIdentifier(p1.name)) overrides.set(p1.name.text, elemType);
             else overrides.set("__param1__", elemType);
-            const cb = transLambda(cbNode, env, overrides, accType);
+            const cb = transLambda(cbNode, env, overrides, accType, sctx);
             const t1 = cb.type as FunLeanType;
             const t2 = t1.cod as FunLeanType;
             if (!sameLeanType(t2.cod, accType)) {
@@ -2243,103 +2532,9 @@ export function translateSource(
       return fail(expr, `unsupported 'new' expression in reproof subset`);
     }
     if (ts.isObjectLiteralExpression(expr)) {
-      if (expr.properties.length === 0) {
-        const recExp = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
-        if (recExp && isRecordType(recExp) && recExp.fields.every((f) => isOptionType(f.type))) {
-          return { code: tupleExpr(recExp.fields.map(() => "none")), type: recExp };
-        }
-        return fail(expr, "empty object literals are not supported");
-      }
-      const recExpected = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
-      // Decide between finite-map object literal ({ 1: "st", 2: "nd" } or Record<K, V>) and structural record ({ a: 1, b: "x" }).
-      const expectFunMap = expected !== undefined && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int");
-      const allNumericOrStringKeys = expr.properties.every(
-        (p) =>
-          ts.isPropertyAssignment(p) &&
-          (ts.isNumericLiteral(p.name) || ts.isStringLiteral(p.name) || (expectFunMap && ts.isIdentifier(p.name))),
-      );
-      if ((expectFunMap || allNumericOrStringKeys) && !(recExpected && isRecordType(recExpected))) {
-        if (!allNumericOrStringKeys) return fail(expr, "Record/lookup object literal only supports literal or identifier property assignments");
-        const entries: { keyCode: string; value: TypedExpr }[] = [];
-        let keyType: "Int" | "String" | undefined = expectFunMap ? (expected.dom as "Int" | "String") : undefined;
-        const valExp = expectFunMap ? (isOptionType(expected.cod) ? expected.cod.elem : expected.cod) : undefined;
-        let valType: LeanType | undefined;
-        for (const prop of expr.properties as ts.NodeArray<ts.PropertyAssignment>) {
-          const nameNode = prop.name;
-          let keyCode: string;
-          let kt: "Int" | "String";
-          if (ts.isNumericLiteral(nameNode)) {
-            const kv = Number(nameNode.text);
-            if (!Number.isInteger(kv)) return fail(nameNode, "object numeric keys must be integers");
-            kt = "Int";
-            keyCode = `${kv}`;
-          } else if (ts.isStringLiteral(nameNode)) {
-            kt = "String";
-            keyCode = JSON.stringify(nameNode.text);
-          } else {
-            kt = "String";
-            keyCode = JSON.stringify((nameNode as ts.Identifier).text);
-          }
-          if (keyType === undefined) keyType = kt;
-          else if (keyType !== kt) return fail(prop, "object keys must match the expected key type (all numeric or all strings)");
-          const v = transExpr(prop.initializer, env, valExp, sctx);
-          if (valType === undefined) valType = v.type;
-          else if (!sameLeanType(valType, v.type)) return fail(prop, "finite-map object literal values must all have the same type");
-          entries.push({ keyCode, value: v });
-        }
-        const vt = valType!;
-        const wrapOption = expectFunMap && isOptionType(expected.cod);
-        const dflt = wrapOption ? "none" : defaultCode(vt);
-        if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(vt)} are not supported (no out-of-bounds default)`);
-        const kvName = freshVar("objKey", env);
-        let code = dflt;
-        for (let i = entries.length - 1; i >= 0; i--) {
-          const vCode = wrapOption ? `(some ${entries[i]!.value.code})` : entries[i]!.value.code;
-          code = `(if (decide (${kvName} = ${entries[i]!.keyCode})) then ${vCode} else ${code})`;
-        }
-        const codType = wrapOption ? optionType(vt) : vt;
-        return { code: `(fun (${kvName} : ${keyType}) => ${code})`, type: funType(keyType!, codType) };
-      }
-
-      // Structural record literal (supports shorthand `{ a }` and spread `{ ...base, a: 2 }`).
-      const expectedFieldMap = new Map<string, LeanType>();
-      if (expected && isRecordType(expected)) {
-        for (const f of expected.fields) expectedFieldMap.set(f.name, f.type);
-      }
-      const fieldMap = new Map<string, TypedExpr>();
-      for (const prop of expr.properties) {
-        if (ts.isSpreadAssignment(prop)) {
-          const base = transExpr(prop.expression, env, undefined, sctx);
-          if (!isRecordType(base.type)) return fail(prop, `object spread requires a record value (got ${leanTypeCode(base.type)})`);
-          const len = base.type.fields.length;
-          for (let i = 0; i < len; i++) {
-            const f = base.type.fields[i]!;
-            fieldMap.set(f.name, { code: tupleProj(base.code, i, len), type: f.type });
-          }
-        } else if (ts.isShorthandPropertyAssignment(prop)) {
-          const fname = prop.name.text;
-          const expF = expectedFieldMap.get(fname);
-          const vRaw = transExpr(prop.name, env, expF, sctx);
-          const v = expF ? coerceExpr(vRaw, expF, prop, `record field '${fname}'`) : vRaw;
-          fieldMap.set(fname, v);
-        } else if (ts.isPropertyAssignment(prop)) {
-          const fname = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
-            ? prop.name.text
-            : fail(prop.name, "record property names must be identifiers or string literals");
-          const expF = expectedFieldMap.get(fname);
-          const vRaw = transExpr(prop.initializer, env, expF, sctx);
-          const v = expF ? coerceExpr(vRaw, expF, prop, `record field '${fname}'`) : vRaw;
-          fieldMap.set(fname, v);
-        } else {
-          return fail(prop, "record literals support only 'key: value', shorthand '{ key }', and '{ ...spread }'");
-        }
-      }
-      const sortedNames = [...fieldMap.keys()].sort();
-      const fields: RecordField[] = sortedNames.map((name) => ({ name, type: fieldMap.get(name)!.type }));
-      const codes = sortedNames.map((name) => fieldMap.get(name)!.code);
-      return { code: tupleExpr(codes), type: recordType(fields) };
+      return transObjectLiteral(expr, env, expected, sctx, false);
     }
-    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return transLambda(expr, env);
+    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return transLambda(expr, env, undefined, undefined, sctx);
     if (ts.isArrayLiteralExpression(expr)) {
       if (expr.elements.length === 0) {
         if (expected && isListType(expected)) return { code: "[]", type: expected };
@@ -2534,6 +2729,160 @@ export function translateSource(
     return fail(expr, "unsupported expression in reproof subset");
   };
 
+  const transObjectLiteral = (
+    expr: ts.ObjectLiteralExpression,
+    env: Map<string, LeanType>,
+    expected: LeanType | undefined,
+    sctx: StmtCtx,
+    nullProto: boolean,
+  ): TypedExpr => {
+    if (expr.properties.length === 0) {
+      const recExp = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
+      if (recExp && isRecordType(recExp) && recExp.fields.every((f) => isOptionType(f.type))) {
+        return {
+          code: tupleExpr(recExp.fields.map(() => "none")),
+          type: recExp,
+          staticRecord: { ownKeys: new Set(), nullProto },
+        };
+      }
+      if (expected && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int")) {
+        const dflt = isOptionType(expected.cod) ? "none" : defaultCode(expected.cod);
+        if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(expected.cod)} are not supported (no out-of-bounds default)`);
+        return {
+          code: `(fun (_ : ${expected.dom}) => ${dflt})`,
+          type: expected,
+          staticMap: { keyType: expected.dom, keyCodes: [], rawKeys: new Set(), nullProto },
+        };
+      }
+      return fail(expr, "empty object literals are not supported");
+    }
+    const recExpected = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
+    // Decide between finite-map object literal ({ 1: "st", 2: "nd" } or Record<K, V>) and structural record ({ a: 1, b: "x" }).
+    const expectFunMap = expected !== undefined && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int");
+    const allNumericOrStringKeys = expr.properties.every(
+      (p) =>
+        ts.isPropertyAssignment(p) &&
+        (ts.isNumericLiteral(p.name) || ts.isStringLiteral(p.name) || (expectFunMap && ts.isIdentifier(p.name))),
+    );
+    if ((expectFunMap || allNumericOrStringKeys) && !(recExpected && isRecordType(recExpected))) {
+      if (!allNumericOrStringKeys) return fail(expr, "Record/lookup object literal only supports literal or identifier property assignments");
+      const entries: { keyCode: string; rawKey: string; value: TypedExpr }[] = [];
+      let keyType: "Int" | "String" | undefined = expectFunMap ? (expected.dom as "Int" | "String") : undefined;
+      const valExp = expectFunMap ? (isOptionType(expected.cod) ? expected.cod.elem : expected.cod) : undefined;
+      let valType: LeanType | undefined;
+      for (const prop of expr.properties as ts.NodeArray<ts.PropertyAssignment>) {
+        const nameNode = prop.name;
+        let keyCode: string;
+        let rawKey: string;
+        let kt: "Int" | "String";
+        if (ts.isNumericLiteral(nameNode)) {
+          const kv = Number(nameNode.text);
+          if (!Number.isInteger(kv)) return fail(nameNode, "object numeric keys must be integers");
+          kt = "Int";
+          keyCode = `${kv}`;
+          rawKey = `${kv}`;
+        } else if (ts.isStringLiteral(nameNode)) {
+          kt = "String";
+          keyCode = JSON.stringify(nameNode.text);
+          rawKey = nameNode.text;
+        } else {
+          kt = "String";
+          rawKey = (nameNode as ts.Identifier).text;
+          keyCode = JSON.stringify(rawKey);
+        }
+        if (rawKey === "__proto__") {
+          return fail(nameNode, "'__proto__' property in an object literal mutates prototype rather than defining an own key and is not supported");
+        }
+        if (keyType === undefined) keyType = kt;
+        else if (keyType !== kt) return fail(prop, "object keys must match the expected key type (all numeric or all strings)");
+        const v = transExpr(prop.initializer, env, valExp, sctx);
+        if (valType === undefined) valType = v.type;
+        else if (!sameLeanType(valType, v.type)) return fail(prop, "finite-map object literal values must all have the same type");
+        entries.push({ keyCode, rawKey, value: v });
+      }
+      const vt = valType!;
+      const wrapOption = expectFunMap && isOptionType(expected.cod);
+      const dflt = wrapOption ? "none" : defaultCode(vt);
+      if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(vt)} are not supported (no out-of-bounds default)`);
+      const kvName = freshVar("objKey", env);
+      let code = dflt;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const vCode = wrapOption ? `(some ${entries[i]!.value.code})` : entries[i]!.value.code;
+        code = `(if (decide (${kvName} = ${entries[i]!.keyCode})) then ${vCode} else ${code})`;
+      }
+      const codType = wrapOption ? optionType(vt) : vt;
+      const seenKeys = new Set<string>();
+      const keyCodes: string[] = [];
+      const rawKeys = new Set<string>();
+      for (const e of entries) {
+        if (!seenKeys.has(e.keyCode)) {
+          seenKeys.add(e.keyCode);
+          keyCodes.push(e.keyCode);
+        }
+        rawKeys.add(e.rawKey);
+      }
+      return {
+        code: `(fun (${kvName} : ${keyType}) => ${code})`,
+        type: funType(keyType!, codType),
+        staticMap: { keyType: keyType!, keyCodes, rawKeys, nullProto },
+      };
+    }
+
+    // Structural record literal (supports shorthand `{ a }` and spread `{ ...base, a: 2 }`).
+    const expectedFieldMap = new Map<string, LeanType>();
+    if (expected && isRecordType(expected)) {
+      for (const f of expected.fields) expectedFieldMap.set(f.name, f.type);
+    }
+    const fieldMap = new Map<string, TypedExpr>();
+    let closedStaticRecord = true;
+    const ownKeys = new Set<string>();
+    for (const prop of expr.properties) {
+      if (ts.isSpreadAssignment(prop)) {
+        const base = transExpr(prop.expression, env, undefined, sctx);
+        if (!isRecordType(base.type)) return fail(prop, `object spread requires a record value (got ${leanTypeCode(base.type)})`);
+        if (base.staticRecord) {
+          for (const k of base.staticRecord.ownKeys) ownKeys.add(k);
+        } else {
+          closedStaticRecord = false;
+        }
+        const len = base.type.fields.length;
+        for (let i = 0; i < len; i++) {
+          const f = base.type.fields[i]!;
+          fieldMap.set(f.name, { code: tupleProj(base.code, i, len), type: f.type });
+        }
+      } else if (ts.isShorthandPropertyAssignment(prop)) {
+        const fname = prop.name.text;
+        const expF = expectedFieldMap.get(fname);
+        const vRaw = transExpr(prop.name, env, expF, sctx);
+        const v = expF ? coerceExpr(vRaw, expF, prop, `record field '${fname}'`) : vRaw;
+        fieldMap.set(fname, v);
+        ownKeys.add(fname);
+      } else if (ts.isPropertyAssignment(prop)) {
+        const fname = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
+          ? prop.name.text
+          : fail(prop.name, "record property names must be identifiers or string literals");
+        if (fname === "__proto__") {
+          return fail(prop.name, "'__proto__' property in an object literal mutates prototype rather than defining an own key and is not supported");
+        }
+        const expF = expectedFieldMap.get(fname);
+        const vRaw = transExpr(prop.initializer, env, expF, sctx);
+        const v = expF ? coerceExpr(vRaw, expF, prop, `record field '${fname}'`) : vRaw;
+        fieldMap.set(fname, v);
+        ownKeys.add(fname);
+      } else {
+        return fail(prop, "record literals support only 'key: value', shorthand '{ key }', and '{ ...spread }'");
+      }
+    }
+    const sortedNames = [...fieldMap.keys()].sort();
+    const fields: RecordField[] = sortedNames.map((name) => ({ name, type: fieldMap.get(name)!.type }));
+    const codes = sortedNames.map((name) => fieldMap.get(name)!.code);
+    return {
+      code: tupleExpr(codes),
+      type: recordType(fields),
+      staticRecord: closedStaticRecord ? { ownKeys, nullProto } : undefined,
+    };
+  };
+
   const literalIntValue = (node: ts.Expression): number | undefined => {
     if (ts.isNumericLiteral(node)) {
       const v = Number(node.text);
@@ -2559,6 +2908,81 @@ export function translateSource(
       const text = op === ts.SyntaxKind.SlashToken ? "/" : "**";
       fail(expr, `'${text}' is not in the Int subset: JS ${text === "/" ? "division" : "exponent"} semantics differ from Lean's (use reproof fuzz for float checks)`);
     }
+    // Property membership: `key in obj`
+    if (op === ts.SyntaxKind.InKeyword) {
+      const rhs = transExpr(expr.right, env, undefined, sctx);
+      let uLeft = expr.left;
+      while (ts.isParenthesizedExpression(uLeft) || ts.isNonNullExpression(uLeft)) uLeft = uLeft.expression;
+      const strLitKey =
+        ts.isStringLiteral(uLeft) || ts.isNoSubstitutionTemplateLiteral(uLeft) ? uLeft.text : undefined;
+
+      // 1. Static finite-map literal (covers both Record<K, V> and Partial<Record<K, V>>,
+      //    and remains sound even when mapped values equal defaults "", 0, or false).
+      if (rhs.staticMap) {
+        const sm = rhs.staticMap;
+        const lhs = transExpr(expr.left, env, sm.keyType, sctx);
+        if (lhs.type !== sm.keyType) {
+          return fail(expr.left, `'in' key must have type ${sm.keyType} for this lookup table (got ${leanTypeCode(lhs.type)})`);
+        }
+        if (sm.keyType === "Int") {
+          if (sm.keyCodes.length === 0) return { code: "false", type: "Bool" };
+          return { code: `(${sm.keyCodes.map((kc) => `(decide (${lhs.code} = ${kc}))`).join(" || ")})`, type: "Bool" };
+        }
+        if (strLitKey !== undefined) {
+          const present = sm.rawKeys.has(strLitKey) || (!sm.nullProto && OBJECT_PROTO_KEYS.has(strLitKey));
+          return { code: present ? "true" : "false", type: "Bool" };
+        }
+        if (!sm.nullProto && !isProtoFreeStringExpr(expr.left, sctx.protoFreeStrings)) {
+          return fail(
+            expr,
+            `'in' on a plain object literal with an unrestricted string key checks Object.prototype keys (e.g. "toString" in obj is true in JS); use a string-literal union key type or Object.assign(Object.create(null), { ... })`,
+          );
+        }
+        if (sm.keyCodes.length === 0) return { code: "false", type: "Bool" };
+        return { code: `(${sm.keyCodes.map((kc) => `(decide (${lhs.code} = ${kc}))`).join(" || ")})`, type: "Bool" };
+      }
+
+      // 2. Structural record type ({ a: T; b?: U })
+      if (isRecordType(rhs.type)) {
+        if (strLitKey === undefined) {
+          return fail(expr.left, `'in' on a structural record requires a string literal key`);
+        }
+        if (rhs.staticRecord) {
+          const present = rhs.staticRecord.ownKeys.has(strLitKey) || (!rhs.staticRecord.nullProto && OBJECT_PROTO_KEYS.has(strLitKey));
+          return { code: present ? "true" : "false", type: "Bool" };
+        }
+        const field = rhs.type.fields.find((f) => f.name === strLitKey);
+        if (field && !isOptionType(field.type)) {
+          return { code: "true", type: "Bool" };
+        }
+        if (field && isOptionType(field.type)) {
+          return fail(
+            expr,
+            `'in' on optional/nullable record field '${strLitKey}' is not supported (in JS, '{ ${strLitKey}: undefined }' and '{ ${strLitKey}: null }' satisfy '"${strLitKey}" in obj' even though the value is nullish)`,
+          );
+        }
+        return fail(
+          expr,
+          `'in' for undeclared key '${strLitKey}' on a non-literal record is not supported (JS structural subtyping and Object.prototype allow extra keys)`,
+        );
+      }
+
+      // 3. Non-literal Record<K, V> / Partial<Record<K, V>>
+      if (isFunType(rhs.type)) {
+        if (isOptionType(rhs.type.cod)) {
+          return fail(
+            expr,
+            `'in' on a non-literal Partial<Record<K, V>> is not supported (in JS, '{ k: undefined }' satisfies 'k in obj' while 'obj[k]' is undefined, and plain objects inherit Object.prototype)`,
+          );
+        }
+        return fail(
+          expr,
+          `'in' on a non-literal Record<K, V> is not supported (only static object literals have a statically known key set)`,
+        );
+      }
+      return fail(expr, `'in' is only supported on static lookup object literals and structural records (got ${leanTypeCode(rhs.type)})`);
+    }
+
     // Nullish coalescing: a ?? b
     if (op === ts.SyntaxKind.QuestionQuestionToken) {
       const l = transExpr(expr.left, env, undefined, sctx);
@@ -2819,12 +3243,7 @@ export function translateSource(
       }
       if (ts.isVariableStatement(s)) {
         for (const d of s.declarationList.declarations) {
-          if (ts.isIdentifier(d.name)) innerBound.add(d.name.text);
-          else if (ts.isObjectBindingPattern(d.name)) {
-            for (const el of d.name.elements) if (ts.isIdentifier(el.name)) innerBound.add(el.name.text);
-          } else if (ts.isArrayBindingPattern(d.name)) {
-            for (const el of d.name.elements) if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) innerBound.add(el.name.text);
-          }
+          collectBindingNames(d.name, innerBound);
         }
         return;
       }
@@ -2832,7 +3251,7 @@ export function translateSource(
         const subBound = new Set(innerBound);
         if (ts.isVariableDeclarationList(s.initializer)) {
           const d = s.initializer.declarations[0];
-          if (d && ts.isIdentifier(d.name)) subBound.add(d.name.text);
+          if (d) collectBindingNames(d.name, subBound);
         }
         for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, subBound)) {
           mutated.add(m);
@@ -3256,8 +3675,12 @@ export function translateSource(
             return { code: `(tsThenPure ${asyncSrc} (fun (${leanIdent(declName.text)} : ${leanTypeCode(innerType)}) => ${inner.code}))`, type: asyncType(inner.type) };
           }
           const tmp = freshVar("awaited", env2);
-          const wrap = preparePattern(decl.name, tmp, innerType, env2, decl);
-          const inner = go(i + 1, env2, curCtx);
+          const freshArrs = new Set<string>();
+          const wrap = preparePattern(decl.name, tmp, innerType, env2, decl, curCtx, freshArrs);
+          const nextCtx: StmtCtx = freshArrs.size > 0
+            ? { ...curCtx, mutArrays: new Set([...curCtx.mutArrays, ...freshArrs]) }
+            : curCtx;
+          const inner = go(i + 1, env2, nextCtx);
           const wrapped = wrap(inner.code);
           if (isAsyncType(inner.type)) {
             return { code: `(tsThen ${asyncSrc} (fun (${tmp} : ${leanTypeCode(innerType)}) => ${wrapped}))`, type: inner.type };
@@ -3268,16 +3691,33 @@ export function translateSource(
         // Destructuring declaration: `const { a, b } = expr;` or `const [x, y] = expr;`
         if (!ts.isIdentifier(decl.name)) {
           if (isLet) fail(decl, "destructured variables must be declared with 'const'");
-          const init = transExpr(declInit, env, undefined, curCtx);
+          const annotated = annotationType(decl.type, "destructured variable", decl);
+          const initRaw = transExpr(declInit, env, annotated, curCtx);
+          const init = annotated ? coerceExpr(initRaw, annotated, decl, "destructured variable") : initRaw;
           const env2 = new Map(env);
           const tmp = freshVar("destr", env2);
-          // Collect names into env2 first via a dry bind, then translate `rest`
-          const tmpWrap = (innerCode: string) => bindPattern(decl.name, tmp, init.type, env2, decl, innerCode);
-          // Run bindPattern once to populate env2
-          tmpWrap("");
-          const inner = go(i + 1, env2, curCtx);
-          const body = bindPattern(decl.name, tmp, init.type, new Map(env), decl, inner.code);
-          return { code: `(let ${tmp} : ${leanTypeCode(init.type)} := ${init.code}; ${body})`, type: inner.type };
+          const freshArrs = new Set<string>();
+          const wrap = preparePattern(decl.name, tmp, init.type, env2, decl, curCtx, freshArrs);
+          const boundNames = new Set<string>();
+          collectBindingNames(decl.name, boundNames);
+          const nextMutArrays = new Set([...curCtx.mutArrays, ...freshArrs]);
+          const nextStaticMaps = new Map(curCtx.localStaticMaps ?? []);
+          const nextStaticRecords = new Map(curCtx.localStaticRecords ?? []);
+          const nextProtoFree = new Set(curCtx.protoFreeStrings ?? []);
+          for (const bn of boundNames) {
+            nextStaticMaps.delete(bn);
+            nextStaticRecords.delete(bn);
+            nextProtoFree.delete(bn);
+          }
+          const nextCtx: StmtCtx = {
+            ...curCtx,
+            mutArrays: nextMutArrays,
+            localStaticMaps: nextStaticMaps,
+            localStaticRecords: nextStaticRecords,
+            protoFreeStrings: nextProtoFree,
+          };
+          const inner = go(i + 1, env2, nextCtx);
+          return { code: `(let ${tmp} : ${leanTypeCode(init.type)} := ${init.code}; ${wrap(inner.code)})`, type: inner.type };
         }
 
         const declName = decl.name;
@@ -3292,10 +3732,29 @@ export function translateSource(
             ts.isPropertyAccessExpression(declInit.expression) &&
             declInit.expression.name.text === "slice" &&
             isListType(init.type));
+        const nextStaticMaps = new Map(curCtx.localStaticMaps ?? []);
+        if (!isLet && init.staticMap) nextStaticMaps.set(declName.text, init.staticMap);
+        else nextStaticMaps.delete(declName.text);
+        const nextStaticRecords = new Map(curCtx.localStaticRecords ?? []);
+        if (!isLet && init.staticRecord) nextStaticRecords.set(declName.text, init.staticRecord);
+        else nextStaticRecords.delete(declName.text);
+        const nextProtoFree = new Set(curCtx.protoFreeStrings ?? []);
+        if (
+          !isLet &&
+          init.type === "String" &&
+          (isProtoFreeStringType(decl.type) || isProtoFreeStringExpr(declInit, curCtx.protoFreeStrings))
+        ) {
+          nextProtoFree.add(declName.text);
+        } else {
+          nextProtoFree.delete(declName.text);
+        }
         const nextCtx: StmtCtx = {
           ...curCtx,
           mutVars: isLet ? new Set([...curCtx.mutVars, declName.text]) : curCtx.mutVars,
           mutArrays: isFreshArray ? new Set([...curCtx.mutArrays, declName.text]) : curCtx.mutArrays,
+          localStaticMaps: nextStaticMaps,
+          localStaticRecords: nextStaticRecords,
+          protoFreeStrings: nextProtoFree,
         };
         const inner = go(i + 1, env2, nextCtx);
         return { code: `(let ${leanIdent(declName.text)} : ${leanTypeCode(init.type)} := ${init.code}; ${inner.code})`, type: inner.type };
@@ -3397,26 +3856,35 @@ export function translateSource(
       return fail(first, "unsupported expression statement (only local assignments, ++/--, and local arr.push() are supported)");
     }
 
-    // Structured `for (const x of xs) { ... }`
+    // Structured `for (const x of xs) { ... }` (also supports array/object destructuring)
     if (ts.isForOfStatement(first)) {
       if (!ts.isVariableDeclarationList(first.initializer) || first.initializer.declarations.length !== 1) {
         return fail(first, "for-of requires a single variable binding: for (const x of xs)");
       }
       const elemDecl = first.initializer.declarations[0]!;
-      const elemIdent = asIdent(elemDecl.name, elemDecl, "for-of loop variable must be a plain identifier");
       const iterExpr = transExpr(first.expression, envIn, undefined, sctx);
       if (!isListType(iterExpr.type)) return fail(first.expression, `for-of requires an array/list iterable (got ${leanTypeCode(iterExpr.type)})`);
+      const isPat = !ts.isIdentifier(elemDecl.name);
+      if (isPat && (first.initializer.flags & ts.NodeFlags.Let) !== 0) {
+        return fail(elemDecl, "destructured loop variables must be declared with 'const'");
+      }
+      const elemVarName = ts.isIdentifier(elemDecl.name) ? elemDecl.name.text : freshVar("elem", envIn);
+      const elemPat = isPat ? { pat: elemDecl.name, at: elemDecl } : undefined;
+      const boundNames = new Set<string>();
+      collectBindingNames(elemDecl.name, boundNames);
       const bodyStmts = branchStmts(first.statement);
       if (!loopStateVars && !sctx.inAsync && sctx.expectedReturn && hasReturnStmt(bodyStmts)) {
-        const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([elemIdent.text]), true);
-        return emitEarlyReturnFoldLoop(iterExpr.code, iterExpr.type.elem, elemIdent.text, bodyStmts, mutated, rest, envIn, sctx);
+        const mutated = collectLoopMutations(bodyStmts, envIn, sctx, boundNames, true);
+        return emitEarlyReturnFoldLoop(iterExpr.code, iterExpr.type.elem, elemVarName, bodyStmts, mutated, rest, envIn, sctx, elemPat);
       }
-      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([elemIdent.text]));
+      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, boundNames);
       if (mutated.length === 0) {
+        // Still validate destructuring pattern even on a side-effect-free loop.
+        if (elemPat) preparePattern(elemPat.pat, leanIdent(elemVarName), iterExpr.type.elem, new Map(envIn), elemPat.at, sctx);
         // Pure side-effect-free loop has no effect on return value
         return transStmts(rest, envIn, sctx, loopStateVars);
       }
-      return emitFoldLoop(iterExpr.code, iterExpr.type.elem, elemIdent.text, bodyStmts, mutated, rest, envIn, sctx, loopStateVars);
+      return emitFoldLoop(iterExpr.code, iterExpr.type.elem, elemVarName, bodyStmts, mutated, rest, envIn, sctx, loopStateVars, elemPat);
     }
 
     // Structured `for (let i = start; i < end; i++) { ... }`
@@ -3667,6 +4135,7 @@ export function translateSource(
     rest: readonly ts.Statement[],
     envIn: Map<string, LeanType>,
     sctx: StmtCtx,
+    elemPat?: { pat: ts.BindingName; at: ts.Node },
   ): TypedExpr => {
     const retType = sctx.expectedReturn!;
     const restIsNullReturn =
@@ -3687,14 +4156,17 @@ export function translateSource(
     const bodyEnv = new Map(envIn);
     bodyEnv.set(retVar, retSlotType);
     bodyEnv.set(elemVarName, elemType);
+    const freshArrs = new Set<string>();
+    const patWrap = elemPat ? preparePattern(elemPat.pat, leanIdent(elemVarName), elemType, bodyEnv, elemPat.at, sctx, freshArrs) : undefined;
+    const bodySctx = shadowLoopBindings(sctx, elemPat ? elemPat.pat : undefined, elemVarName, freshArrs);
     const accVar = freshVar("acc", bodyEnv);
     const bodyRes = transStmts(
       bodyStmts,
       bodyEnv,
-      { ...sctx, earlyReturn: { retVar, retType, directOption } },
+      { ...bodySctx, earlyReturn: { retVar, retType, directOption } },
       stateVars,
     );
-    let stepBody = bodyRes.code;
+    let stepBody = patWrap ? patWrap(bodyRes.code) : bodyRes.code;
     for (let i = stateVars.length - 1; i >= 0; i--) {
       const v = stateVars[i]!;
       const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
@@ -3723,6 +4195,38 @@ export function translateSource(
     return { code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`, type: retType };
   };
 
+  /** Remove shadowed loop-bound variable names from `sctx` metadata for a loop body. */
+  const shadowLoopBindings = (
+    sctx: StmtCtx,
+    pat: ts.BindingName | undefined,
+    elemVarName: string,
+    freshArrs: Set<string>,
+  ): StmtCtx => {
+    const names = new Set<string>([elemVarName]);
+    if (pat) collectBindingNames(pat, names);
+    const nextMutVars = new Set(sctx.mutVars);
+    const nextMutArrays = new Set(sctx.mutArrays);
+    const nextStaticMaps = new Map(sctx.localStaticMaps ?? []);
+    const nextStaticRecords = new Map(sctx.localStaticRecords ?? []);
+    const nextProtoFree = new Set(sctx.protoFreeStrings ?? []);
+    for (const n of names) {
+      nextMutVars.delete(n);
+      nextMutArrays.delete(n);
+      nextStaticMaps.delete(n);
+      nextStaticRecords.delete(n);
+      nextProtoFree.delete(n);
+    }
+    for (const fa of freshArrs) nextMutArrays.add(fa);
+    return {
+      ...sctx,
+      mutVars: nextMutVars,
+      mutArrays: nextMutArrays,
+      localStaticMaps: nextStaticMaps,
+      localStaticRecords: nextStaticRecords,
+      protoFreeStrings: nextProtoFree,
+    };
+  };
+
   /** Emit a `List.foldl` threading `mutated` state variables over `listCode`. */
   const emitFoldLoop = (
     listCode: string,
@@ -3734,10 +4238,15 @@ export function translateSource(
     envIn: Map<string, LeanType>,
     sctx: StmtCtx,
     outerLoopState?: string[],
+    elemPat?: { pat: ts.BindingName; at: ts.Node },
   ): TypedExpr => {
     const bodyEnv = new Map(envIn);
     bodyEnv.set(elemVarName, elemType);
-    const bodyResult = transStmts(bodyStmts, bodyEnv, sctx, mutated);
+    const freshArrs = new Set<string>();
+    const patWrap = elemPat ? preparePattern(elemPat.pat, leanIdent(elemVarName), elemType, bodyEnv, elemPat.at, sctx, freshArrs) : undefined;
+    const bodySctx = shadowLoopBindings(sctx, elemPat ? elemPat.pat : undefined, elemVarName, freshArrs);
+    const bodyResult = transStmts(bodyStmts, bodyEnv, bodySctx, mutated);
+    const wrappedBody = patWrap ? patWrap(bodyResult.code) : bodyResult.code;
     const elemLean = leanIdent(elemVarName);
     const afterLoop = transStmts(rest, envIn, sctx, outerLoopState);
 
@@ -3745,7 +4254,7 @@ export function translateSource(
       const v = mutated[0]!;
       const vt = envIn.get(v)!;
       const vl = leanIdent(v);
-      const foldCode = `(List.foldl (fun (${vl} : ${leanTypeCode(vt)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${bodyResult.code}) ${vl} ${listCode})`;
+      const foldCode = `(List.foldl (fun (${vl} : ${leanTypeCode(vt)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${wrappedBody}) ${vl} ${listCode})`;
       return {
         code: `(let ${vl} : ${leanTypeCode(vt)} := ${foldCode}; ${afterLoop.code})`,
         type: afterLoop.type,
@@ -3759,7 +4268,7 @@ export function translateSource(
     const initTuple = tupleExpr(mutated.map((v) => leanIdent(v)));
     const accVar = freshVar("loopAcc", bodyEnv);
     const resVar = freshVar("loopRes", envIn);
-    let unpackedBody = bodyResult.code;
+    let unpackedBody = wrappedBody;
     let unpackedAfter = afterLoop.code;
     for (let i = mutated.length - 1; i >= 0; i--) {
       const vl = leanIdent(mutated[i]!);
@@ -3789,6 +4298,9 @@ export function translateSource(
     }
     if (ts.isTemplateExpression(e)) return e.templateSpans.every((s) => isLiteralish(s.expression, allowed));
     if (ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e)) return isLiteralish(e.expression, allowed);
+    if (isObjectCreateNull(e)) return true;
+    const np = unwrapNullProtoLiteral(e);
+    if (np && np.obj !== e) return isLiteralish(np.obj, allowed);
     return false;
   };
   // Collect only top-level consts reachable from `order` (transitively).
@@ -3887,8 +4399,13 @@ export function translateSource(
     const initRaw = transExpr(gd.init, new Map(), annotated);
     const initT = annotated ? coerceExpr(initRaw, annotated, gd.node, `const '${gd.name}'`) : initRaw;
     const t = annotated ?? initT.type;
-    if (isFunType(t) && !ts.isObjectLiteralExpression(gd.init)) fail(gd.node, `top-level const '${gd.name}' cannot hold a function`);
-    globals.set(gd.name, { type: t });
+    if (isFunType(t) && !unwrapNullProtoLiteral(gd.init) && !isObjectCreateNull(gd.init)) {
+      fail(gd.node, `top-level const '${gd.name}' cannot hold a function`);
+    }
+    globals.set(gd.name, { type: t, staticMap: initRaw.staticMap, staticRecord: initRaw.staticRecord });
+    if (t === "String" && (isProtoFreeStringType(gd.typeNode) || isProtoFreeStringExpr(gd.init, protoFreeGlobals))) {
+      protoFreeGlobals.add(gd.name);
+    }
     constLeanNames.push(`${prefix}${leanIdent(gd.name)}`);
     globalDefs.push(`def ${prefix}${leanIdent(gd.name)} : ${leanTypeCode(t)} := ${initT.code}`);
   }
@@ -3945,6 +4462,7 @@ export function translateSource(
       inAsync: fn.isAsync,
       inVoidEffect: sig.isVoidEffect,
       expectedReturn: sig.annotatedReturn,
+      protoFreeStrings: new Set([...protoFreeGlobals, ...sig.protoFreeStringParams]),
     };
     const body = ts.isBlock(fn.body)
       ? transStmts(fn.body.statements, env, fnCtx)

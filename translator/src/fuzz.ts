@@ -414,6 +414,14 @@ function buildProbes(sig: FnSignatureHints): ProbeCase[] {
     return cases;
   }
 
+  // Single-param string probes (includes Object.prototype keys & delimiter shapes)
+  if (hints.length === 1 && hints[0]!.kind === "string" && !hints[0]!.nullable) {
+    for (const s of ["", "a", "a,b", "a,b,c", "0", "toString", "constructor", "__proto__", "hasOwnProperty", "valueOf"]) {
+      cases.push({ label: `(${JSON.stringify(s)})`, makeArgs: () => [s] });
+    }
+    return cases;
+  }
+
   // Two-param number probes (e.g. range(start, end))
   if (
     hints.length === 2 &&

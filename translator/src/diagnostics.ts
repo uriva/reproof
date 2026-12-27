@@ -219,6 +219,61 @@ function isDirectAwaitPosition(node: ts.AwaitExpression): boolean {
   return false;
 }
 
+function isObjectCreateNullExpr(expr: ts.Expression): boolean {
+  let e = expr;
+  while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
+  return (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    ts.isIdentifier(e.expression.expression) &&
+    e.expression.expression.text === "Object" &&
+    e.expression.name.text === "create" &&
+    e.arguments.length === 1 &&
+    e.arguments[0]!.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
+function isStaticObjectLiteralExpr(expr: ts.Expression): boolean {
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isTypeAssertionExpression(e)
+    ) {
+      e = e.expression;
+      continue;
+    }
+    if (
+      ts.isCallExpression(e) &&
+      ts.isPropertyAccessExpression(e.expression) &&
+      ts.isIdentifier(e.expression.expression) &&
+      e.expression.expression.text === "Object" &&
+      e.expression.name.text === "freeze" &&
+      e.arguments.length === 1
+    ) {
+      e = e.arguments[0]!;
+      continue;
+    }
+    break;
+  }
+  return ts.isObjectLiteralExpression(e);
+}
+
+function isSupportedObjectCall(prop: string, node: ts.CallExpression): boolean {
+  if (SUPPORTED_OBJECT_METHODS.has(prop)) return true;
+  if (prop === "create") return isObjectCreateNullExpr(node);
+  if (prop === "assign") {
+    return (
+      node.arguments.length === 2 &&
+      isObjectCreateNullExpr(node.arguments[0]!) &&
+      isStaticObjectLiteralExpr(node.arguments[1]!)
+    );
+  }
+  return false;
+}
+
 function inspectTypeNode(
   t: ts.TypeNode,
   sf: ts.SourceFile,
@@ -252,10 +307,14 @@ function inspectTypeNode(
         location: locOf(sf, fileName, n),
       });
     }
+    const isSupportedTypeofNumberAccess =
+      ts.isIndexedAccessTypeNode(n) &&
+      n.indexType.kind === ts.SyntaxKind.NumberKeyword &&
+      ts.isTypeQueryNode(ts.isParenthesizedTypeNode(n.objectType) ? n.objectType.type : n.objectType);
     if (
       ts.isConditionalTypeNode(n) ||
       ts.isMappedTypeNode(n) ||
-      ts.isIndexedAccessTypeNode(n) ||
+      (ts.isIndexedAccessTypeNode(n) && !isSupportedTypeofNumberAccess) ||
       ts.isTemplateLiteralTypeNode(n)
     ) {
       add({
@@ -631,6 +690,15 @@ export function collectSingleSideDiagnostics(
           ) {
             return;
           }
+          if (ts.isVariableDeclaration(inner)) {
+            if (ts.isArrayBindingPattern(inner.name)) {
+              for (const el of inner.name.elements) {
+                if (ts.isBindingElement(el) && el.dotDotDotToken && ts.isIdentifier(el.name)) {
+                  nextLocalArrays.add(el.name.text);
+                }
+              }
+            }
+          }
           if (ts.isVariableDeclaration(inner) && ts.isIdentifier(inner.name)) {
             if (inner.initializer && ts.isArrayLiteralExpression(inner.initializer)) {
               nextLocalArrays.add(inner.name.text);
@@ -917,27 +985,33 @@ export function collectSingleSideDiagnostics(
               location: locOf(sf, fileName, node),
             });
           }
-        } else if (recvIdent === "Promise" && !SUPPORTED_PROMISE_METHODS.has(prop)) {
-          add({
-            category: "builtin",
-            construct: `Promise.${prop}()`,
-            message: `\`Promise.${prop}()\` is not supported (only resolve, reject, all)`,
-            location: locOf(sf, fileName, node),
-          });
-        } else if (recvIdent === "Object" && !SUPPORTED_OBJECT_METHODS.has(prop)) {
-          add({
-            category: "builtin",
-            construct: `Object.${prop}()`,
-            message: `\`Object.${prop}()\` reflection/mutation helper is not modelled in the Lean subset`,
-            location: locOf(sf, fileName, node),
-          });
-        } else if (recvIdent === "Number" && !SUPPORTED_NUMBER_METHODS.has(prop)) {
-          add({
-            category: "builtin",
-            construct: `Number.${prop}()`,
-            message: `\`Number.${prop}()\` is not supported in the Lean subset`,
-            location: locOf(sf, fileName, node),
-          });
+        } else if (recvIdent === "Promise") {
+          if (!SUPPORTED_PROMISE_METHODS.has(prop)) {
+            add({
+              category: "builtin",
+              construct: `Promise.${prop}()`,
+              message: `\`Promise.${prop}()\` is not supported (only resolve, reject, all)`,
+              location: locOf(sf, fileName, node),
+            });
+          }
+        } else if (recvIdent === "Object") {
+          if (!isSupportedObjectCall(prop, node)) {
+            add({
+              category: "builtin",
+              construct: `Object.${prop}()`,
+              message: `\`Object.${prop}()\` reflection/mutation helper is not modelled in the Lean subset`,
+              location: locOf(sf, fileName, node),
+            });
+          }
+        } else if (recvIdent === "Number") {
+          if (!SUPPORTED_NUMBER_METHODS.has(prop)) {
+            add({
+              category: "builtin",
+              construct: `Number.${prop}()`,
+              message: `\`Number.${prop}()\` is not supported in the Lean subset`,
+              location: locOf(sf, fileName, node),
+            });
+          }
         } else if (recvIdent === "Array") {
           add({
             category: "builtin",
