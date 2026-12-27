@@ -135,6 +135,24 @@ try {
     "isMissingChar",
     2,
   );
+
+  // 8. Catches bare Option truthiness vs null-check mismatch on falsy string ""
+  check(
+    "option-string-truthiness-vs-null-check",
+    `export function pick(s: string | null): string { return s ? s : "fallback"; }`,
+    `export function pick(s: string | null): string { return s !== null ? s : "fallback"; }`,
+    "pick",
+    2,
+  );
+
+  // 9. Clean switch-to-find lookup-table refactor passes fuzz
+  check(
+    "switch-to-find-lookup-table",
+    `export function label(k: string): string { switch (k) { case "a": return "A"; case "b": return "B"; default: return "other"; } }`,
+    `const TBL: [string, string][] = [["a", "A"], ["b", "B"]]; export function label(k: string): string { return TBL.find((r) => r[0] === k)?.[1] ?? "other"; }`,
+    "label",
+    0,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

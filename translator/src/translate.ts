@@ -1380,7 +1380,7 @@ export function translateSource(
       const innerEnv = new Map(env);
       innerEnv.set(v, elem);
       const inner = toJsBool(v, elem, innerEnv, node, context, negate);
-      return `(match ${code} with | none => ${negate ? "true" : "false"} | some ${v} => ${inner})`;
+      return `(Option.elim ${code} ${negate ? "true" : "false"} (fun (${v} : ${leanTypeCode(elem)}) => ${inner}))`;
     }
     return fail(node, `${context}: JS truthiness of ${leanTypeCode(type)} is not supported`);
   };
@@ -1418,7 +1418,7 @@ export function translateSource(
     const vLean = leanIdent(check.varName);
     if (isAlwaysTruthyType(check.innerType)) {
       return {
-        code: `(match ${vLean} with | none => ${falsyCode} | some ${vLean} => ${truthyCode})`,
+        code: `(Option.elim ${vLean} ${falsyCode} (fun (${vLean} : ${leanTypeCode(check.innerType)}) => ${truthyCode}))`,
         type: resultType,
       };
     }
@@ -1553,16 +1553,16 @@ export function translateSource(
         const noneCode = isNullCheck ? thenT.code : elseT.code;
         const someCode = isNullCheck ? elseT.code : thenT.code;
         return {
-          code: `(match ${vLean} with | none => ${noneCode} | some ${vLean} => ${someCode})`,
+          code: `(Option.elim ${vLean} ${noneCode} (fun (${vLean} : ${leanTypeCode(innerType)}) => ${someCode}))`,
           type: thenT.type,
         };
       }
-      // Narrow `(x !== null && rhs) ? thenBranch : elseBranch`
+      // Narrow `(x !== null && rhs) ? thenBranch : elseBranch` (and `(hit && rhs) ? ...` for always-truthy Option)
       if (
         ts.isBinaryExpression(expr.condition) &&
         expr.condition.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
       ) {
-        const leftCheck = parseNullCheck(expr.condition.left, env);
+        const leftCheck = parseNullOrAlwaysTruthyCheck(expr.condition.left, env, sctx.mutVars);
         if (leftCheck && !leftCheck.isNullCheck) {
           const { varName, innerType } = leftCheck;
           const vLean = leanIdent(varName);
@@ -1579,7 +1579,7 @@ export function translateSource(
           );
           const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
           return {
-            code: `(match ${vLean} with | none => ${elseT.code} | some ${vLean} => (if ${rhsCond.code} then ${thenT.code} else ${elseT.code}))`,
+            code: `(Option.elim ${vLean} ${elseT.code} (fun (${vLean} : ${leanTypeCode(innerType)}) => (if ${rhsCond.code} then ${thenT.code} else ${elseT.code})))`,
             type: thenT.type,
           };
         }
@@ -1820,11 +1820,58 @@ export function translateSource(
           if (prop === "some") return { code: `(List.any ${recv.code} ${cb.code})`, type: "Bool" };
           if (prop === "every") return { code: `(List.all ${recv.code} ${cb.code})`, type: "Bool" };
           const dflt = defaultCode(elem);
+          const isNodeOptionConsumer = (p: ts.Node | undefined, child: ts.Node): boolean => {
+            if (!p) return false;
+            if (ts.isParenthesizedExpression(p)) return isNodeOptionConsumer(p.parent, p);
+            if ((ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p) || ts.isCallExpression(p)) && p.expression === child && p.questionDotToken !== undefined) {
+              return true;
+            }
+            if (ts.isBinaryExpression(p)) {
+              const k = p.operatorToken.kind;
+              if (k === ts.SyntaxKind.QuestionQuestionToken || k === ts.SyntaxKind.BarBarToken) return p.left === child;
+              if (
+                k === ts.SyntaxKind.EqualsEqualsToken ||
+                k === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+                k === ts.SyntaxKind.ExclamationEqualsToken ||
+                k === ts.SyntaxKind.ExclamationEqualsEqualsToken
+              ) {
+                return (p.left === child && isNullOrUndefinedExpr(p.right)) || (p.right === child && isNullOrUndefinedExpr(p.left));
+              }
+              if (k === ts.SyntaxKind.AmpersandAmpersandToken && p.left === child) return true;
+            }
+            if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
+            if (ts.isConditionalExpression(p) && p.condition === child) return true;
+            if (ts.isIfStatement(p) && p.expression === child) return true;
+            if (ts.isReturnStatement(p) && sctx.expectedReturn !== undefined && isOptionType(sctx.expectedReturn)) return true;
+            return false;
+          };
+          const varUsedAsOption = (decl: ts.VariableDeclaration): boolean => {
+            if (!ts.isIdentifier(decl.name)) return false;
+            const vName = decl.name.text;
+            const varStmt = decl.parent?.parent;
+            const container = varStmt?.parent;
+            if (!varStmt || !container || !("statements" in container)) return false;
+            const stmts = (container as ts.Block | ts.CaseClause | ts.DefaultClause | ts.SourceFile).statements;
+            const idx = stmts.indexOf(varStmt as ts.Statement);
+            if (idx < 0) return false;
+            let usedAsOption = false;
+            const visit = (n: ts.Node): void => {
+              if (usedAsOption) return;
+              if (ts.isIdentifier(n) && n.text === vName) {
+                if (isNodeOptionConsumer(n.parent, n)) {
+                  usedAsOption = true;
+                  return;
+                }
+              }
+              ts.forEachChild(n, visit);
+            };
+            for (let i = idx + 1; i < stmts.length; i++) visit(stmts[i]!);
+            return usedAsOption;
+          };
           const parentWantsOption =
             (expected !== undefined && isOptionType(expected)) ||
-            (expr.parent !== undefined &&
-              ((ts.isPropertyAccessExpression(expr.parent) && expr.parent.questionDotToken !== undefined) ||
-                (ts.isBinaryExpression(expr.parent) && expr.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)));
+            isNodeOptionConsumer(expr.parent, expr) ||
+            (expr.parent !== undefined && ts.isVariableDeclaration(expr.parent) && varUsedAsOption(expr.parent));
           if (parentWantsOption || dflt === undefined) {
             return { code: `(List.find? ${cb.code} ${recv.code})`, type: optionType(elem) };
           }
@@ -2366,6 +2413,54 @@ export function translateSource(
         return { code: sctx.indexSub.elemVar, type: sctx.indexSub.elemType };
       }
       const obj = transExpr(expr.expression, env, undefined, sctx);
+      if (expr.questionDotToken && isOptionType(obj.type)) {
+        const inner = obj.type.elem;
+        const v = freshVar("optVal", env);
+        if (isProdType(inner)) {
+          if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "optional tuple indexing needs a numeric literal index like d?.[0]");
+          const idx = Number(expr.argumentExpression.text);
+          if (!Number.isInteger(idx) || idx < 0) return fail(expr, `tuple index must be a non-negative integer (got ${expr.argumentExpression.getText(sf)})`);
+          const comps = flattenProd(inner)!;
+          if (idx >= comps.length) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(inner)}`);
+          const elemType = comps[idx]!;
+          const proj = tupleProj(v, idx, comps.length);
+          if (isOptionType(elemType)) {
+            return { code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => ${proj}))`, type: elemType };
+          }
+          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => ${proj}) ${obj.code})`, type: optionType(elemType) };
+        }
+        if (isListType(inner)) {
+          const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
+          if (idxT.type !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxT.type)})`);
+          if (isOptionType(inner.elem)) {
+            return {
+              code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => Option.join (tsListGet ${v} ${idxT.code})))`,
+              type: inner.elem,
+            };
+          }
+          return {
+            code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => (tsListGet ${v} ${idxT.code})))`,
+            type: optionType(inner.elem),
+          };
+        }
+        if (inner === "String") {
+          const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
+          if (idxT.type !== "Int") return fail(expr.argumentExpression, `string index must be a number (got ${leanTypeCode(idxT.type)})`);
+          return {
+            code: `(Option.bind ${obj.code} (fun (${v} : String) => (tsStringGet ${v} ${idxT.code})))`,
+            type: optionType("String"),
+          };
+        }
+        if (isFunType(inner)) {
+          const idxT = transExpr(expr.argumentExpression, env, inner.dom, sctx);
+          if (!sameLeanType(idxT.type, inner.dom)) return fail(expr.argumentExpression, `index must be ${leanTypeCode(inner.dom)} for this object type (got ${leanTypeCode(idxT.type)})`);
+          if (isOptionType(inner.cod)) {
+            return { code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => (${v} ${idxT.code})))`, type: inner.cod };
+          }
+          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => (${v} ${idxT.code})) ${obj.code})`, type: optionType(inner.cod) };
+        }
+        return fail(expr, `optional indexing '?.[]' is not supported on type ${leanTypeCode(obj.type)}`);
+      }
       if (isProdType(obj.type)) {
         if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "tuple indexing needs a numeric literal index like d[0]");
         const idx = Number(expr.argumentExpression.text);
@@ -2378,6 +2473,18 @@ export function translateSource(
         const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
         if (idxT.type !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxT.type)})`);
         const elem = obj.type.elem;
+        const wantsOpt =
+          expr.questionDotToken !== undefined ||
+          (expected !== undefined && isOptionType(expected)) ||
+          (expr.parent !== undefined &&
+            ((ts.isBinaryExpression(expr.parent) && expr.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && expr.parent.left === expr) ||
+              ((ts.isPropertyAccessExpression(expr.parent) || ts.isElementAccessExpression(expr.parent)) && expr.parent.expression === expr && expr.parent.questionDotToken !== undefined)));
+        if (wantsOpt) {
+          if (isOptionType(elem)) {
+            return { code: `(Option.join (tsListGet ${obj.code} ${idxT.code}))`, type: elem };
+          }
+          return { code: `(tsListGet ${obj.code} ${idxT.code})`, type: optionType(elem) };
+        }
         const dflt = defaultCode(elem);
         if (dflt === undefined) return fail(expr, `indexing a list of ${leanTypeCode(elem)} is not supported (no out-of-bounds default; JS gives undefined)`);
         return { code: `(tsListGetD ${obj.code} ${idxT.code} ${dflt})`, type: elem };
@@ -2485,7 +2592,7 @@ export function translateSource(
       }
     }
 
-    // Short-circuit null narrowing: `x !== null && rhs` / `x === null || rhs`
+    // Short-circuit null narrowing: `x !== null && rhs` / `x === null || rhs` (and `!hit || rhs`)
     if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
       const nc = parseNullCheck(expr.left, env);
       if (nc && !nc.isNullCheck) {
@@ -2494,18 +2601,18 @@ export function translateSource(
         narrowEnv.set(nc.varName, nc.innerType);
         const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
         if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
-        return { code: `(match ${vLean} with | none => false | some ${vLean} => ${rhs.code})`, type: "Bool" };
+        return { code: `(Option.elim ${vLean} false (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
     }
     if (op === ts.SyntaxKind.BarBarToken) {
-      const nc = parseNullCheck(expr.left, env);
+      const nc = parseNullOrAlwaysTruthyCheck(expr.left, env, sctx.mutVars);
       if (nc && nc.isNullCheck) {
         const vLean = leanIdent(nc.varName);
         const narrowEnv = new Map(env);
         narrowEnv.set(nc.varName, nc.innerType);
         const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
         if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
-        return { code: `(match ${vLean} with | none => true | some ${vLean} => ${rhs.code})`, type: "Bool" };
+        return { code: `(Option.elim ${vLean} true (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
     }
 
@@ -2932,7 +3039,8 @@ export function translateSource(
     cond: ts.Expression,
     env: Map<string, LeanType>,
   ): { varName: string; isNullCheck: boolean; innerType: LeanType } | undefined => {
-    const c = ts.isParenthesizedExpression(cond) ? cond.expression : cond;
+    let c = cond;
+    while (ts.isParenthesizedExpression(c)) c = c.expression;
     if (!ts.isBinaryExpression(c)) return undefined;
     const op = c.operatorToken.kind;
     const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
@@ -2945,6 +3053,21 @@ export function translateSource(
     const t = env.get(id.text);
     if (!t || !isOptionType(t)) return undefined;
     return { varName: id.text, isNullCheck: isEq, innerType: t.elem };
+  };
+
+  /** Detect explicit null checks or bare `x` / `!x` on an immutable always-truthy Option. */
+  const parseNullOrAlwaysTruthyCheck = (
+    cond: ts.Expression,
+    env: Map<string, LeanType>,
+    mutVars: ReadonlySet<string>,
+  ): { varName: string; isNullCheck: boolean; innerType: LeanType } | undefined => {
+    const nc = parseNullCheck(cond, env);
+    if (nc) return nc;
+    const tc = parseTruthyOptionCheck(cond, env, mutVars);
+    if (tc && isAlwaysTruthyType(tc.innerType)) {
+      return { varName: tc.varName, isNullCheck: tc.negated, innerType: tc.innerType };
+    }
+    return undefined;
   };
 
   // ---- statement-list translation ------------------------------------------
@@ -3386,9 +3509,33 @@ export function translateSource(
         const someBranch = isNullCheck ? elseT.code : thenT.code;
         const vLean = leanIdent(varName);
         return {
-          code: `(match ${vLean} with | none => ${noneBranch} | some ${vLean} => ${someBranch})`,
+          code: `(Option.elim ${vLean} ${noneBranch} (fun (${vLean} : ${leanTypeCode(innerType)}) => ${someBranch}))`,
           type: thenT.type,
         };
+      }
+      // Narrow `if (x !== null && rhs)` / `if (hit && rhs)` (for always-truthy Option)
+      if (
+        ts.isBinaryExpression(first.expression) &&
+        first.expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        const leftCheck = parseNullOrAlwaysTruthyCheck(first.expression.left, envIn, sctx.mutVars);
+        if (leftCheck && !leftCheck.isNullCheck) {
+          const { varName, innerType } = leftCheck;
+          const vLean = leanIdent(varName);
+          const narrowEnv = new Map(envIn);
+          narrowEnv.set(varName, innerType);
+          const rhsCond = transExpr(first.expression.right, narrowEnv, "Bool", sctx);
+          if (rhsCond.type !== "Bool") fail(first.expression.right, "&& right operand must be Bool");
+          const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], narrowEnv, sctx, loopStateVars);
+          const elseRaw = first.elseStatement
+            ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn), sctx, loopStateVars)
+            : transStmts(rest, new Map(envIn), sctx, loopStateVars);
+          const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
+          return {
+            code: `(Option.elim ${vLean} ${elseT.code} (fun (${vLean} : ${leanTypeCode(innerType)}) => (if ${rhsCond.code} then ${thenT.code} else ${elseT.code})))`,
+            type: thenT.type,
+          };
+        }
       }
 
       // Sound truthiness narrowing: `if (x)` / `if (!x)` for Option x
