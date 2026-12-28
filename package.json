@@ -13,6 +13,7 @@
     "test:examples": "node scripts/run-examples.mjs",
     "test:policy": "node scripts/run-policy-checks.mjs",
     "test:fuzz": "node scripts/run-fuzz-checks.mjs",
+    "test:diff": "node scripts/run-diff-checks.mjs",
     "typecheck": "tsc --noEmit -p translator/tsconfig.json"
   },
   "engines": {

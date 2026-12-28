@@ -15,12 +15,14 @@ import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { checkMain } from "./check.js";
 import { formatValue } from "./counterexample.js";
+import { diffMain } from "./diff.js";
 import { fuzzPair } from "./fuzz.js";
 import { erasedJsTokensEqual, findLeanCwd, provePair } from "./prove.js";
 import { listTopLevelFunctions } from "./translate.js";
 
 const PROVE_USAGE =
   "usage: reproof BEFORE.ts AFTER.ts --entry <fnName> [--out PATH] [--timeout SECONDS] [--no-counterexample] [--bound PARAM=LO..HI]\n" +
+  "       reproof diff [RANGE] [--base <ref>] [--head <ref>] [--json|--markdown] [--strict] [--timeout SECONDS]\n" +
   "       reproof fuzz BEFORE.ts AFTER.ts --entry <fnName> [--timeout-ms MS]\n" +
   "       reproof check [--config reproof.config.json] --base <git-ref> --author <login-or-email> [--timeout SECONDS]";
 
@@ -174,6 +176,7 @@ async function fuzzMain(argv: string[]): Promise<number> {
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
+  if (argv[0] === "diff") return diffMain(argv.slice(1));
   if (argv[0] === "check") return checkMain(argv.slice(1));
   if (argv[0] === "fuzz") return fuzzMain(argv.slice(1));
   if (argv[0] === "--help" || argv[0] === "-h" || argv.length === 0) {

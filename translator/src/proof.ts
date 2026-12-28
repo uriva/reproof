@@ -731,6 +731,7 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     newUnit.defsCode,
     "",
     stmt,
+    `#print axioms ${theoremName}`,
     "",
   ].join("\n");
 }
@@ -936,9 +937,24 @@ export function resolveLeanBinary(): string {
   return "lean";
 }
 
+export const STANDARD_LEAN_AXIOMS = new Set(["propext", "Classical.choice", "Quot.sound"]);
+
+export function parseLeanAxioms(output: string): { axioms: string[]; customAxioms: string[] } {
+  const m = /depends on axioms:\s*\[([^\]]*)\]/.exec(output);
+  if (!m) return { axioms: [], customAxioms: [] };
+  const axioms = m[1]!
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const customAxioms = axioms.filter((a) => !STANDARD_LEAN_AXIOMS.has(a));
+  return { axioms, customAxioms };
+}
+
 export interface LeanRun {
   ok: boolean;
   output: string;
+  axioms: string[];
+  customAxioms: string[];
 }
 
 export function runLean(filePath: string, cwd: string, timeoutMs: number): LeanRun {
@@ -953,10 +969,24 @@ export function runLean(filePath: string, cwd: string, timeoutMs: number): LeanR
       );
     }
     if (err.code === "ETIMEDOUT") {
-      return { ok: false, output: `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}` };
+      return {
+        ok: false,
+        output: `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}`,
+        axioms: [],
+        customAxioms: [],
+      };
     }
     throw err;
   }
   const timedOut = res.signal !== null;
-  return { ok: res.status === 0, output: timedOut ? `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}` : `${res.stdout ?? ""}${res.stderr ?? ""}` };
+  const output = timedOut
+    ? `(timeout after ${timeoutMs}ms)\n${res.stdout ?? ""}${res.stderr ?? ""}`
+    : `${res.stdout ?? ""}${res.stderr ?? ""}`;
+  const { axioms, customAxioms } = parseLeanAxioms(output);
+  return {
+    ok: !timedOut && res.status === 0 && customAxioms.length === 0,
+    output,
+    axioms,
+    customAxioms,
+  };
 }
