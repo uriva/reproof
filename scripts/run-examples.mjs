@@ -180,6 +180,9 @@ const cases = [
   { dir: "127-bounded-while-equivalence", entry: "sumPrefixWhilePositive", expect: 0 },
   { dir: "128-loop-break-off-by-one-refute", entry: "lastIndexMatching", expect: 2 },
   { dir: "129-unbounded-while-reject", entry: "findStep", expect: 1 },
+  { dir: "130-prelude-shadowing-min-max", entry: "clampBounds", expect: 0 },
+  { dir: "131-option-bool-range-shift", entry: "pruneWindow", expect: 0 },
+  { dir: "132-option-bool-range-shift-refute", entry: "pruneWindow", expect: 2 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

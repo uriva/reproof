@@ -231,6 +231,54 @@ try {
     "lastPositive",
     2,
   );
+
+  // 16. Files importing Node built-ins (`node:util`, `node:path`, bare `path`) load cleanly in fuzzer
+  check(
+    "node-builtin-imports-pass",
+    `import { format } from "node:util";
+    import path from "node:path";
+    import { join } from "path";
+    export const unusedFmt = (s: string) => format("%s:%s", path.basename(s), join("a", s));
+    export function computeMargin(total: number, used: number): [number, number] {
+      const left = Math.floor((total - used) / 2);
+      const right = (total - used) - left;
+      return [left, right];
+    }`,
+    `import { format } from "node:util";
+    import path from "node:path";
+    import { join } from "path";
+    export const unusedFmt = (s: string) => format("%s:%s", path.basename(s), join("a", s));
+    export function computeMargin(total: number, used: number): [number, number] {
+      const free = total - used;
+      const left = Math.floor(free / 2);
+      return [left, free - left];
+    }`,
+    "computeMargin",
+    0,
+  );
+
+  // 17. Files importing Node built-ins still catch real discrepancies in fuzzer
+  check(
+    "node-builtin-imports-catch-bug",
+    `import { format } from "node:util";
+    export function tagValue(n: number): string { return format("v=%d", n); }`,
+    `import { format } from "node:util";
+    export function tagValue(n: number): string { return format("v=%d", n + 1); }`,
+    "tagValue",
+    2,
+  );
+
+  // 18. Relative TS ESM `.js` specifier resolves sibling `.ts` file cleanly in fuzzer
+  writeFileSync(join(tmp, "scale_helper.ts"), `export const SCALE = 3;\n`);
+  check(
+    "esm-js-specifier-to-ts-sibling",
+    `import { SCALE } from "./scale_helper.js";
+    export function scaled(x: number): number { return x * SCALE + 1; }`,
+    `import { SCALE } from "./scale_helper.js";
+    export function scaled(x: number): number { return 1 + SCALE * x; }`,
+    "scaled",
+    0,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

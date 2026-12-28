@@ -121,6 +121,10 @@ const LEAN_KEYWORDS = new Set([
   "some", "none", "end", "prefix", "infix", "infixl", "infixr", "postfix",
   "syntax", "macro", "notation", "fun", "by", "have", "show", "from",
   "import", "section", "attribute", "deriving",
+  // Lean prelude identifiers that would shadow emitted operators, types, or tactics.
+  "min", "max", "Int", "Nat", "Bool", "String", "List", "Option", "Except",
+  "Unit", "Char", "Prod", "Sum", "Type", "Prop", "true", "false",
+  "id", "not", "and", "or", "decide", "abs",
 ]);
 
 export function leanIdent(tsName: string): string {
