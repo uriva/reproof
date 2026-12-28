@@ -153,7 +153,6 @@ try {
     "label",
     0,
   );
-
   // 10. Catches Object.prototype key leak in `key in plainObj` on unrestricted string
   check(
     "in-operator-prototype-key-leak",
@@ -188,6 +187,15 @@ try {
     }`,
     "parseRecord",
     0,
+  );
+
+  // 13. Catches swallowed throw regression in fuzz
+  check(
+    "swallowed-throw-vs-propagate",
+    `export function checkPos(n: number): number { if (n <= 0) throw new RangeError("bad"); return n * 2; }`,
+    `export function checkPos(n: number): number { try { if (n <= 0) throw new RangeError("bad"); return n * 2; } catch { return 0; } }`,
+    "checkPos",
+    2,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

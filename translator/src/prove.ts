@@ -9,7 +9,7 @@ import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
 import { checkUntypedCallers, formatUntypedCallerRefutation } from "./export-check.js";
 import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
-import { TranslateError, leanTypeCode, sameLeanType, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
+import { TranslateError, leanTypeCode, sameLeanType, sourceHasTryOrThrow, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
 
 export type Verdict = "proven" | "refuted" | "inconclusive" | "unsupported";
 
@@ -111,18 +111,22 @@ export function provePair(
   const afterEntry = opts.afterEntry ?? entry;
   const beforeDir = dirname(resolve(beforeName));
   const afterDir = dirname(resolve(afterName));
+  const enableExceptions =
+    sourceHasTryOrThrow(beforeText, beforeName, entry) ||
+    sourceHasTryOrThrow(afterText, afterName, afterEntry);
+  const translateOpts = enableExceptions ? { enableExceptions: true } : {};
   let oldUnit: TranslatedUnit | undefined;
   let newUnit: TranslatedUnit | undefined;
   let beforeTranslateError: string | undefined;
   let afterTranslateError: string | undefined;
   try {
-    oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir]);
+    oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir], translateOpts);
   } catch (e) {
     if (e instanceof TranslateError) beforeTranslateError = e.message;
     else throw e;
   }
   try {
-    newUnit = translateSource(afterText, afterName, "new_", afterEntry, [afterDir, beforeDir]);
+    newUnit = translateSource(afterText, afterName, "new_", afterEntry, [afterDir, beforeDir], translateOpts);
   } catch (e) {
     if (e instanceof TranslateError) afterTranslateError = e.message;
     else throw e;
