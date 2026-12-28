@@ -1,0 +1,547 @@
+// Unit and end-to-end integration tests for `reproof diff` (git-diff assurance mode).
+// All fixtures are synthetic (zero real PII or external proprietary code).
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { collectUnverifiedDiagnostics } from "../dist/diagnostics.js";
+import { extractChangedCallables } from "../dist/diff-extract.js";
+import { fuzzSourcePair } from "../dist/fuzz.js";
+import { parseLeanAxioms } from "../dist/proof.js";
+
+const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const cli = join(repoRoot, "dist", "cli.js");
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`PASS (${name})`);
+  } catch (err) {
+    failed += 1;
+    console.log(`FAIL (${name}): ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Unit tests
+// ---------------------------------------------------------------------------
+
+await test("unit: parseLeanAxioms distinguishes standard vs custom/sorry axioms", () => {
+  const none = parseLeanAxioms("'old_f_equiv_new_f' does not depend on any axioms");
+  assert.deepEqual(none.axioms, []);
+  assert.deepEqual(none.customAxioms, []);
+
+  const std = parseLeanAxioms("'old_f_equiv_new_f' depends on axioms: [propext, Classical.choice, Quot.sound]");
+  assert.deepEqual(std.axioms, ["propext", "Classical.choice", "Quot.sound"]);
+  assert.deepEqual(std.customAxioms, []);
+
+  const bad = parseLeanAxioms("'old_f_equiv_new_f' depends on axioms: [propext, sorryAx, customTrust]");
+  assert.deepEqual(bad.customAxioms, ["sorryAx", "customTrust"]);
+});
+
+await test("unit: multi-diagnostic AST collector reports ALL blockers without bailing at first error", () => {
+  const srcBefore = `
+import { RemoteStore } from "./remote-store";
+
+export function syncPayload(raw: string, store: RemoteStore): number {
+  const cache = new Map<string, number>();
+  let retries = 0;
+  while (retries < 2) {
+    retries += 1;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    const weight = 1.5;
+    cache.set("k", parsed.count * weight);
+    store.persist(parsed.count);
+    return cache.get("k") ?? 0;
+  } catch (e) {
+    throw e;
+  }
+}
+`;
+  const srcAfter = srcBefore.replace("retries < 2", "retries < 3");
+  const reasons = collectUnverifiedDiagnostics(
+    srcBefore,
+    srcAfter,
+    "src/sync.ts",
+    "src/sync.ts",
+    "syncPayload",
+  );
+  const constructs = reasons.map((r) => r.construct);
+  assert.ok(constructs.some((c) => c === "try/catch"), `expected try/catch in ${JSON.stringify(constructs)}`);
+  assert.ok(constructs.some((c) => c === "JSON.parse()"), `expected JSON.parse() in ${JSON.stringify(constructs)}`);
+  assert.ok(constructs.some((c) => c === "new Map()"), `expected new Map() in ${JSON.stringify(constructs)}`);
+  assert.ok(constructs.some((c) => c.includes("RemoteStore.persist")), `expected external class method RemoteStore.persist() in ${JSON.stringify(constructs)}`);
+  assert.ok(constructs.some((c) => c === "while loop"), `expected while loop in ${JSON.stringify(constructs)}`);
+  assert.ok(constructs.some((c) => c === "throw"), `expected throw in ${JSON.stringify(constructs)}`);
+  assert.ok(constructs.some((c) => c.includes("float literal")), `expected float literal in ${JSON.stringify(constructs)}`);
+  assert.ok(reasons.length >= 7, `expected >= 7 itemized blockers, got ${reasons.length}`);
+});
+
+await test("unit: AST collector detects external class method via this.<field> inside a class", () => {
+  const src = `
+import type { RemoteRepo } from "./remote-repo";
+
+export class SyncWorker {
+  constructor(private readonly repo: RemoteRepo) {}
+  run(raw: string): number {
+    try {
+      const parsed = JSON.parse(raw);
+      this.repo.save(parsed);
+      return 1;
+    } catch {
+      return 0;
+    }
+  }
+}
+`;
+  const reasons = collectUnverifiedDiagnostics(src, src, "src/worker.ts", "src/worker.ts", "SyncWorker__run");
+  const constructs = reasons.map((r) => r.construct);
+  assert.ok(constructs.some((c) => c === "try/catch"));
+  assert.ok(constructs.some((c) => c === "JSON.parse()"));
+  assert.ok(constructs.some((c) => c.includes("RemoteRepo.save")), `got ${JSON.stringify(constructs)}`);
+});
+
+await test("unit: extractChangedCallables handles extract-function, class methods, renames, and const tables", () => {
+  // Extract-function refactor: private helper added should NOT be falsely flagged.
+  const extracted = extractChangedCallables({
+    status: "M",
+    beforePath: "src/price.ts",
+    afterPath: "src/price.ts",
+    beforeText: `export function price(qty: number): number { return qty * 3 + 5; }\nexport function untouched(x: number): number { return x; }\n`,
+    afterText: `function sub(qty: number): number { return qty * 3; }\nexport function price(qty: number): number { return sub(qty) + 5; }\nexport function untouched(x: number): number { return x; }\n`,
+  });
+  assert.equal(extracted.length, 1);
+  assert.equal(extracted[0].displayName, "price");
+  assert.equal(extracted[0].changeKind, "modified");
+
+  // Transitive const table change marks referencing function as modified.
+  const constChanged = extractChangedCallables({
+    status: "M",
+    beforePath: "src/tax.ts",
+    afterPath: "src/tax.ts",
+    beforeText: `const TAX = 2;\nexport function total(x: number): number { return x + TAX; }\n`,
+    afterText: `const TAX = 3;\nexport function total(x: number): number { return x + TAX; }\n`,
+  });
+  assert.equal(constChanged.length, 1);
+  assert.equal(constChanged[0].displayName, "total");
+  assert.equal(constChanged[0].changeKind, "modified");
+
+  // Exported rename detection.
+  const renamed = extractChangedCallables({
+    status: "M",
+    beforePath: "src/rename.ts",
+    afterPath: "src/rename.ts",
+    beforeText: `export function oldName(x: number): number { return x + 1; }\n`,
+    afterText: `export function newName(x: number): number { return x + 1; }\n`,
+  });
+  assert.equal(renamed.length, 1);
+  assert.equal(renamed[0].changeKind, "renamed");
+  assert.equal(renamed[0].exported, true);
+  assert.equal(renamed[0].beforeName, "oldName");
+  assert.equal(renamed[0].afterName, "newName");
+});
+
+await test("unit: adversarial fuzzer catches synthetic undefined error-sentinel regression (throw undefined)", async () => {
+  const before = `
+export function executeWithGuard(run: () => unknown): { ok: boolean; value?: unknown; error?: unknown } {
+  let failed = false;
+  let caught: unknown = undefined;
+  let value: unknown = undefined;
+  try {
+    value = run();
+  } catch (err) {
+    failed = true;
+    caught = err;
+  }
+  if (failed) {
+    return { ok: false, error: caught };
+  }
+  return { ok: true, value };
+}
+`;
+  const after = `
+export function executeWithGuard(run: () => unknown): { ok: boolean; value?: unknown; error?: unknown } {
+  let caught: unknown = undefined;
+  let value: unknown = undefined;
+  try {
+    value = run();
+  } catch (err) {
+    caught = err;
+  }
+  if (caught !== undefined) {
+    return { ok: false, error: caught };
+  }
+  return { ok: true, value };
+}
+`;
+  const res = await fuzzSourcePair(before, after, "guard.ts", "guard.ts", "executeWithGuard", 150);
+  assert.equal(res.ok, false);
+  assert.ok(res.discrepancy, "expected fuzz discrepancy");
+  assert.ok(res.discrepancy.label.includes("throws undefined"), `got label: ${res.discrepancy.label}`);
+});
+
+await test("unit: adversarial fuzzer catches nullable/undefined callback return regression (null vs ??)", async () => {
+  const before = `
+export function dispatchOrFallback(
+  handler: (input: string) => unknown,
+  input: string,
+  fallback: string,
+): unknown {
+  const outcome = handler(input);
+  return outcome === null ? fallback : outcome;
+}
+`;
+  const after = `
+export function dispatchOrFallback(
+  handler: (input: string) => unknown,
+  input: string,
+  fallback: string,
+): unknown {
+  return handler(input) ?? fallback;
+}
+`;
+  const res = await fuzzSourcePair(before, after, "dispatch.ts", "dispatch.ts", "dispatchOrFallback", 150);
+  assert.equal(res.ok, false);
+  assert.ok(res.discrepancy, "expected fuzz discrepancy");
+  assert.ok(res.discrepancy.label.includes("returns undefined"), `got label: ${res.discrepancy.label}`);
+});
+
+await test("unit: adversarial fuzzer catches record-callback undefined return regression", async () => {
+  const before = `
+interface LoaderCtx {
+  load: () => unknown;
+  fallback: string;
+}
+export function loadValue(ctx: LoaderCtx): unknown {
+  const v = ctx.load();
+  return v === null ? ctx.fallback : v;
+}
+`;
+  const after = `
+interface LoaderCtx {
+  load: () => unknown;
+  fallback: string;
+}
+export function loadValue(ctx: LoaderCtx): unknown {
+  return ctx.load() ?? ctx.fallback;
+}
+`;
+  const res = await fuzzSourcePair(before, after, "loader.ts", "loader.ts", "loadValue", 150);
+  assert.equal(res.ok, false);
+  assert.ok(res.discrepancy, "expected fuzz discrepancy");
+  assert.ok(res.discrepancy.label.includes("returns undefined"), `got label: ${res.discrepancy.label}`);
+});
+
+// ---------------------------------------------------------------------------
+// 2. End-to-end Git Diff CLI integration tests
+// ---------------------------------------------------------------------------
+
+const work = mkdtempSync(join(tmpdir(), "reproof-diff-test-"));
+
+function git(...args) {
+  const res = spawnSync("git", ["-C", work, ...args], { encoding: "utf8" });
+  if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+  return res.stdout.trim();
+}
+
+function writeRel(rel, content) {
+  const p = join(work, rel);
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, content);
+}
+
+function runDiff(args) {
+  const res = spawnSync("node", [cli, "diff", "--cwd", work, ...args], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    timeout: 5 * 60 * 1000,
+  });
+  return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+}
+
+try {
+  // Base commit
+  writeRel(
+    "src/math.ts",
+    `export function totalPrice(qty: number): number {
+  return qty * 3 + 5;
+}
+
+export function discount(amount: number): number {
+  return amount - 5;
+}
+
+export class Scaler {
+  constructor(private readonly factor: number) {}
+  apply(x: number): number {
+    return x * this.factor + 1;
+  }
+}
+`,
+  );
+  writeRel(
+    "src/guard.ts",
+    `export function executeWithGuard(run: () => unknown): { ok: boolean; value?: unknown; error?: unknown } {
+  let failed = false;
+  let caught: unknown = undefined;
+  let value: unknown = undefined;
+  try {
+    value = run();
+  } catch (err) {
+    failed = true;
+    caught = err;
+  }
+  if (failed) {
+    return { ok: false, error: caught };
+  }
+  return { ok: true, value };
+}
+`,
+  );
+  writeRel(
+    "src/sync.ts",
+    `import { RemoteStore } from "./remote-store";
+
+export function syncPayload(raw: string, store: RemoteStore): number {
+  const cache = new Map<string, number>();
+  try {
+    const parsed = JSON.parse(raw);
+    cache.set("k", parsed.count);
+    store.persist(parsed.count);
+    return cache.get("k") ?? 0;
+  } catch {
+    return -1;
+  }
+}
+`,
+  );
+  writeRel(
+    "src/remote-store.ts",
+    `export class RemoteStore {
+  persist(_count: number): void {}
+}
+`,
+  );
+
+  git("init", "-q", "-b", "main");
+  git("config", "user.email", "test@example.com");
+  git("config", "user.name", "Reproof Diff Test");
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+  const baseSha = git("rev-parse", "HEAD");
+
+  // Commit 1: Pure refactors ONLY (extract helper + arithmetic commute + class method)
+  writeRel(
+    "src/math.ts",
+    `function subtotal(qty: number): number {
+  return qty * 3;
+}
+
+export function totalPrice(qty: number): number {
+  return 5 + subtotal(qty);
+}
+
+export function discount(amount: number): number {
+  return amount - 5;
+}
+
+export class Scaler {
+  constructor(private readonly factor: number) {}
+  apply(x: number): number {
+    const scaled = this.factor * x;
+    return 1 + scaled;
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "pure refactors");
+  const pureRefactorSha = git("rev-parse", "HEAD");
+
+  await test("e2e: pure refactor diff -> all proven (0 custom axioms + fuzz clean), exit 0", () => {
+    const res = runDiff([`${baseSha}..${pureRefactorSha}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.total, 2);
+    assert.equal(report.counts.proven, 2);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    for (const e of report.entries) {
+      assert.equal(e.verdict, "proven");
+      assert.equal(e.customAxioms, 0);
+      assert.equal(e.fuzz.status, "passed");
+    }
+  });
+
+  // Commit 2: Proven + Unverified ONLY (no semantic change) -> test default vs --strict
+  writeRel(
+    "src/sync.ts",
+    `import { RemoteStore } from "./remote-store";
+
+export function syncPayload(raw: string, store: RemoteStore): number {
+  const cache = new Map<string, number>();
+  try {
+    const data = JSON.parse(raw);
+    cache.set("k", data.count);
+    store.persist(data.count);
+    return cache.get("k") ?? 0;
+  } catch {
+    return -1;
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "refactor unverified function");
+  const provenPlusUnverifiedSha = git("rev-parse", "HEAD");
+
+  await test("e2e: proven + unverified (default mode exit 0, --strict mode exit 3, ALL blockers listed)", () => {
+    const defRes = runDiff(["--base", baseSha, "--head", provenPlusUnverifiedSha, "--json"]);
+    assert.equal(defRes.status, 0, `expected exit 0, got ${defRes.status}\n${defRes.stdout}\n${defRes.stderr}`);
+    const report = JSON.parse(defRes.stdout);
+    assert.equal(report.counts.proven, 2);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 1);
+    const unv = report.entries.find((e) => e.displayName === "syncPayload");
+    assert.ok(unv, "expected syncPayload entry");
+    const constructs = unv.reasons.map((r) => r.construct);
+    assert.ok(constructs.includes("try/catch"), `missing try/catch in ${JSON.stringify(constructs)}`);
+    assert.ok(constructs.includes("JSON.parse()"), `missing JSON.parse() in ${JSON.stringify(constructs)}`);
+    assert.ok(constructs.includes("new Map()"), `missing new Map() in ${JSON.stringify(constructs)}`);
+    assert.ok(
+      constructs.some((c) => c.includes("RemoteStore.persist")),
+      `missing external class method in ${JSON.stringify(constructs)}`,
+    );
+
+    const strictRes = runDiff(["--base", baseSha, "--head", provenPlusUnverifiedSha, "--strict", "--json"]);
+    assert.equal(strictRes.status, 3, `expected exit 3 in --strict mode, got ${strictRes.status}`);
+  });
+
+  // Commit 3: Add BOTH a Lean-refuted semantic bug AND a JS-fuzzer-caught undefined error-sentinel bug!
+  writeRel(
+    "src/math.ts",
+    `function subtotal(qty: number): number {
+  return qty * 3;
+}
+
+export function totalPrice(qty: number): number {
+  return 5 + subtotal(qty);
+}
+
+export function discount(amount: number): number {
+  return amount - 6;
+}
+
+export class Scaler {
+  constructor(private readonly factor: number) {}
+  apply(x: number): number {
+    const scaled = this.factor * x;
+    return 1 + scaled;
+  }
+}
+`,
+  );
+  writeRel(
+    "src/guard.ts",
+    `export function executeWithGuard(run: () => unknown): { ok: boolean; value?: unknown; error?: unknown } {
+  let caught: unknown = undefined;
+  let value: unknown = undefined;
+  try {
+    value = run();
+  } catch (err) {
+    caught = err;
+  }
+  if (caught !== undefined) {
+    return { ok: false, error: caught };
+  }
+  return { ok: true, value };
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "introduce semantic regressions");
+  const mixedSha = git("rev-parse", "HEAD");
+
+  await test("e2e: mixed diff catches Lean + JS fuzz semantic changes (exit 2) + Markdown PR table", () => {
+    const jsonRes = runDiff(["--base", baseSha, "--head", mixedSha, "--json"]);
+    assert.equal(jsonRes.status, 2, `expected exit 2, got ${jsonRes.status}\n${jsonRes.stdout}\n${jsonRes.stderr}`);
+    const report = JSON.parse(jsonRes.stdout);
+    assert.equal(report.counts.proven, 2);
+    assert.equal(report.counts.semanticChange, 2);
+    assert.equal(report.counts.unverified, 1);
+
+    const disc = report.entries.find((e) => e.displayName === "discount");
+    assert.equal(disc.verdict, "semantic-change");
+    assert.equal(disc.counterexample.source, "lean");
+
+    const guard = report.entries.find((e) => e.displayName === "executeWithGuard");
+    assert.equal(guard.verdict, "semantic-change");
+    assert.equal(guard.counterexample.source, "fuzz");
+    assert.ok(guard.counterexample.input.includes("throws undefined"));
+
+    const mdRes = runDiff([`${baseSha}..${mixedSha}`, "--markdown"]);
+    assert.equal(mdRes.status, 2);
+    assert.ok(mdRes.stdout.includes("## Reproof Diff Assurance Report"));
+    assert.ok(mdRes.stdout.includes("| File | Function | Change | Verdict | Details |"));
+    assert.ok(mdRes.stdout.includes("`proven`"));
+    assert.ok(mdRes.stdout.includes("`semantic-change`"));
+    assert.ok(mdRes.stdout.includes("`unverified`"));
+    assert.ok(mdRes.stdout.includes("throws undefined"));
+    assert.ok(mdRes.stdout.includes("JSON.parse()"));
+    assert.ok(mdRes.stdout.includes("try/catch"));
+    assert.ok(mdRes.stdout.includes("new Map()"));
+    assert.ok(mdRes.stdout.includes("RemoteStore.persist"));
+  });
+
+  // Working-tree diff against HEAD (no range args) with renamed/added/removed exports
+  writeRel(
+    "src/math.ts",
+    `function subtotal(qty: number): number {
+  return qty * 3;
+}
+
+export function totalPriceRenamed(qty: number): number {
+  return 5 + subtotal(qty);
+}
+
+export function brandNewExport(x: number): number {
+  return x + 1;
+}
+
+export class Scaler {
+  constructor(private readonly factor: number) {}
+  apply(x: number): number {
+    const scaled = this.factor * x;
+    return 1 + scaled;
+  }
+}
+`,
+  );
+
+  await test("e2e: working tree diff vs HEAD flags renamed, added, and removed exports as semantic-change", () => {
+    const res = runDiff(["--json"]);
+    assert.equal(res.status, 2, `expected exit 2, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.head, "WORKTREE");
+    const byKind = new Map(report.entries.map((e) => [e.changeKind, e]));
+    assert.ok(byKind.has("renamed"), `expected renamed in ${JSON.stringify(report.entries)}`);
+    assert.ok(byKind.has("added"), `expected added in ${JSON.stringify(report.entries)}`);
+    assert.ok(byKind.has("removed"), `expected removed in ${JSON.stringify(report.entries)}`);
+    for (const e of report.entries) {
+      assert.equal(e.verdict, "semantic-change");
+    }
+  });
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}
+
+console.log(`\nDiff assurance checks: ${passed} passed, ${failed} failed.`);
+process.exit(failed === 0 ? 0 : 1);

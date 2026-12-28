@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
 import { checkUntypedCallers, formatUntypedCallerRefutation } from "./export-check.js";
@@ -20,6 +21,10 @@ export interface ProveResult {
   proofBody?: string;
   attempt?: number;
   totalAttempts?: number;
+  axioms?: string[];
+  customAxioms?: string[];
+  beforeTranslateError?: string;
+  afterTranslateError?: string;
   counterexample?: Counterexample | null;
   oldUnit?: TranslatedUnit;
   newUnit?: TranslatedUnit;
@@ -31,6 +36,8 @@ export interface ProveOptions {
   /** If set, (over)write each attempt's Lean file here. Otherwise a temp file is used. */
   outFile?: string;
   counterexample: boolean;
+  /** Optional entry name in `afterText` when checking a renamed function. */
+  afterEntry?: string;
   /** Bounded-domain hypotheses by before-file parameter name, e.g.
    *  { day: { lo: 1, hi: 31 } } proves ∀ day, 1 ≤ day ≤ 31 → old = new. */
   bounds?: Record<string, { lo: number; hi: number }>;
@@ -39,13 +46,16 @@ export interface ProveOptions {
 }
 
 export function findLeanCwd(start: string): string {
-  let dir = resolve(start);
-  for (;;) {
-    if (existsSync(join(dir, "lean-toolchain")) || existsSync(join(dir, "lakefile.lean"))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) return resolve(start);
-    dir = parent;
-  }
+  const searchUp = (from: string): string | null => {
+    let dir = resolve(from);
+    for (;;) {
+      if (existsSync(join(dir, "lean-toolchain")) || existsSync(join(dir, "lakefile.lean"))) return dir;
+      const parent = dirname(dir);
+      if (parent === dir) return null;
+      dir = parent;
+    }
+  };
+  return searchUp(start) ?? searchUp(dirname(fileURLToPath(import.meta.url))) ?? resolve(start);
 }
 
 /** True when `before` and `after` transpile to identical JavaScript token streams
@@ -98,26 +108,43 @@ export function provePair(
     };
   }
 
-  let oldUnit: TranslatedUnit;
-  let newUnit: TranslatedUnit;
+  const afterEntry = opts.afterEntry ?? entry;
+  const beforeDir = dirname(resolve(beforeName));
+  const afterDir = dirname(resolve(afterName));
+  let oldUnit: TranslatedUnit | undefined;
+  let newUnit: TranslatedUnit | undefined;
+  let beforeTranslateError: string | undefined;
+  let afterTranslateError: string | undefined;
   try {
-    const beforeDir = dirname(resolve(beforeName));
-    const afterDir = dirname(resolve(afterName));
     oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir]);
-    newUnit = translateSource(afterText, afterName, "new_", entry, [afterDir, beforeDir]);
   } catch (e) {
-    if (e instanceof TranslateError) {
-      if (erasedJsTokensEqual(beforeText, afterText, beforeName, afterName)) {
-        return {
-          verdict: "proven",
-          proofMethod: "type-erasure",
-          detail: "type-erasure: identical emitted JavaScript (0 runtime tokens changed)",
-          proofBody: "type-erasure (identical JS)",
-        };
-      }
-      return { verdict: "unsupported", detail: e.message };
+    if (e instanceof TranslateError) beforeTranslateError = e.message;
+    else throw e;
+  }
+  try {
+    newUnit = translateSource(afterText, afterName, "new_", afterEntry, [afterDir, beforeDir]);
+  } catch (e) {
+    if (e instanceof TranslateError) afterTranslateError = e.message;
+    else throw e;
+  }
+  if (!oldUnit || !newUnit) {
+    if (afterEntry === entry && erasedJsTokensEqual(beforeText, afterText, beforeName, afterName)) {
+      return {
+        verdict: "proven",
+        proofMethod: "type-erasure",
+        detail: "type-erasure: identical emitted JavaScript (0 runtime tokens changed)",
+        proofBody: "type-erasure (identical JS)",
+        axioms: [],
+        customAxioms: [],
+      };
     }
-    throw e;
+    const detail = beforeTranslateError ?? afterTranslateError ?? "translation failed";
+    return {
+      verdict: "unsupported",
+      detail,
+      beforeTranslateError,
+      afterTranslateError,
+    };
   }
 
   const o = oldUnit.entry;
@@ -170,10 +197,13 @@ export function provePair(
       if (run.ok) {
         return {
           verdict: "proven",
+          proofMethod: "lean",
           detail: `∀ ${o.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ") || "(no arguments)"}${bounds.map((b) => `, ${b.lo} ≤ ${b.leanName} ≤ ${b.hi}`).join("")}, ${o.leanName} = ${n.leanName}`,
           proofBody,
           attempt: i + 1,
           totalAttempts: candidates.length,
+          axioms: run.axioms,
+          customAxioms: run.customAxioms,
           oldUnit,
           newUnit,
         };
@@ -192,6 +222,7 @@ export function provePair(
         newUnit.functions.map((f) => f.tsName),
         entry, o.params, undefined,
         o.params.map((p) => opts.bounds?.[p.tsName]),
+        afterEntry,
       );
       if (cx) {
         return { verdict: "refuted", detail: "counterexample found", counterexample: cx, totalAttempts: candidates.length, oldUnit, newUnit };

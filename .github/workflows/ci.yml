@@ -24,8 +24,10 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Typecheck the translator
-        run: npm run typecheck
+      - name: Typecheck and build the translator
+        run: |
+          npm run typecheck
+          npm run build
 
       - name: Build the Lean library
         run: lake build
@@ -35,6 +37,12 @@ jobs:
 
       - name: Run CI policy-gate scenarios
         run: npm run test:policy
+
+      - name: Run adversarial JS differential fuzz checks
+        run: npm run test:fuzz
+
+      - name: Run git-diff assurance mode unit and integration checks
+        run: npm run test:diff
 
       - name: Typecheck and build the landing site
         working-directory: site

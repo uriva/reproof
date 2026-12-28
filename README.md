@@ -86,6 +86,20 @@ theorem old_combine_equiv_new_combine : ∀ (x : Int) (y : Int), old_combine x y
 
 Exit `3` is deliberately not `0`: absence of a found proof (or of a found counterexample) is not evidence either way. Raise `--timeout` (seconds per proof attempt) before concluding anything.
 
+## Git-diff assurance mode: `reproof diff`
+
+Audit every changed TypeScript function and class method across a git diff range (or working tree against `HEAD`) and classify each one into three honest verdicts:
+
+- **`proven`** — formally proven equivalent in Lean with **0 custom axioms** + JS differential fuzzing clean (or TypeScript type-erasure with 0 runtime tokens changed).
+- **`semantic-change`** — disproven with a concrete counterexample from Lean, adversarial JS differential fuzzing (including nullable/`undefined` callback returns and `throw undefined` error-sentinel probes), signature change, or breaking export change. Exits **`2`**.
+- **`unverified`** — lists **ALL** exact blockers across both versions via a multi-diagnostic AST walk (unsupported syntax, runtime built-ins, cross-file/external dependencies, side effects, type-boundary constraints, proof-search/fuzz limits) — never bailing out at the first error. Exits **`0`** by default, or **`3`** with `--strict`.
+
+```bash
+reproof diff main..HEAD --markdown
+reproof diff --base origin/main --head HEAD --json
+reproof diff --strict --out assurance-report.md
+```
+
 ## CI policy gate: `reproof check`
 
 The single-pair command answers "is *this* change a refactor?". `reproof check` turns that into a **repo policy** enforced in CI — for example: *anyone may land a proven refactor, but only listed authors may land a behaviour change*:

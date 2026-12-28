@@ -133,11 +133,12 @@ export function findCounterexample(
   params: ParamMeta[],
   maxCombos = 20000,
   intBounds?: ({ lo: number; hi: number } | undefined)[],
+  afterEntry = entry,
 ): Counterexample | null {
   const oldFns = loadFunctions(beforeText, beforeFile, beforeNames);
   const newFns = loadFunctions(afterText, afterFile, afterNames);
   const oldFn = oldFns[entry];
-  const newFn = newFns[entry];
+  const newFn = newFns[afterEntry];
   if (!oldFn || !newFn) return null;
 
   const domains = params.map((p, i) => {
