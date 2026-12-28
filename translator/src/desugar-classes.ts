@@ -37,6 +37,7 @@ interface ClassInfo {
   methods: Map<string, MethodInfo>;
   staticMethods: Map<string, MethodInfo>;
   getters: Map<string, MethodInfo>;
+  callGraph: Map<string, Set<string>>;
   isStateful: boolean;
 }
 
@@ -467,6 +468,7 @@ export function collectReferencedIds(
   root: ts.Node,
   out: Set<string> = new Set(),
   outerBound: ReadonlySet<string> = new Set(),
+  className?: string,
 ): Set<string> {
   const isScopeNode = (n: ts.Node): n is ts.FunctionLikeDeclarationBase =>
     ts.isFunctionDeclaration(n) ||
@@ -504,6 +506,51 @@ export function collectReferencedIds(
   };
 
   const walk = (n: ts.Node, bound: ReadonlySet<string>): void => {
+    if (className) {
+      if (ts.isPropertyAccessExpression(n)) {
+        const mName = memberNameText(n.name);
+        if (mName) {
+          if (n.expression.kind === ts.SyntaxKind.ThisKeyword) {
+            out.add(`${className}__${mName}`);
+            return;
+          }
+          if (ts.isIdentifier(n.expression) && n.expression.text === className && !bound.has(className)) {
+            out.add(className);
+            out.add(`${className}__${mName}`);
+            return;
+          }
+        }
+      } else if (
+        ts.isVariableDeclaration(n) &&
+        n.initializer?.kind === ts.SyntaxKind.ThisKeyword &&
+        ts.isObjectBindingPattern(n.name)
+      ) {
+        let hasRest = false;
+        for (const el of n.name.elements) {
+          if (el.dotDotDotToken) {
+            hasRest = true;
+          } else {
+            const propNode = el.propertyName ?? (ts.isIdentifier(el.name) ? el.name : undefined);
+            const mName = propNode && (ts.isIdentifier(propNode) || ts.isPrivateIdentifier(propNode))
+              ? memberNameText(propNode)
+              : undefined;
+            if (mName) out.add(`${className}__${mName}`);
+            else hasRest = true;
+          }
+          if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) {
+            walk(el.propertyName.expression, bound);
+          }
+          if (!ts.isIdentifier(el.name)) walk(el.name, bound);
+          if (el.initializer) walk(el.initializer, bound);
+        }
+        if (hasRest) out.add(`${className}__*`);
+        return;
+      } else if (n.kind === ts.SyntaxKind.ThisKeyword) {
+        // Escaping or dynamically-indexed `this` (e.g. `this[key]`, `fn(this)`, `return this`).
+        out.add(`${className}__*`);
+        return;
+      }
+    }
     if (ts.isIdentifier(n)) {
       if (!bound.has(n.text) && !isNonReferenceIdent(n)) out.add(n.text);
       return;
@@ -788,6 +835,7 @@ export function desugarClasses(
       methods,
       staticMethods,
       getters,
+      callGraph,
       isStateful,
     });
   }
@@ -857,6 +905,31 @@ export function desugarClasses(
         const asyncKw = m.isAsync ? "async " : "";
         const body = rewriteMethodBody(m.body, sf, cls, m);
         if (cls.isStateful) {
+          // For a directly-targeted non-mutating leaf method on a stateful class, project
+          // `__self` down to only the fields this method reads so unrelated class-wide
+          // field refactors do not trigger false signature refutations.
+          const isDirectNonMutatingLeaf =
+            entryName === `${cls.name}__${m.name}` &&
+            !m.mutates &&
+            (cls.callGraph.get(m.name)?.size ?? 0) === 0 &&
+            !/\b__self\b/.test(body) &&
+            ![...cls.getters.keys()].some((g) => new RegExp(`\\b${cls.name}__${g}\\b`).test(body));
+          if (isDirectNonMutatingLeaf) {
+            const usedFields = cls.fields.filter((f) => new RegExp(`\\b${fieldVar(f.name)}\\b`).test(body));
+            if (usedFields.length < cls.fields.length) {
+              const retAnn = m.returnTypeText ? `: ${m.returnTypeText}` : "";
+              if (usedFields.length > 0) {
+                const leafState = `${cls.name}__${m.name}__State`;
+                lines.push(`interface ${leafState} { ${usedFields.map((f) => `${f.name}: ${f.typeText};`).join(" ")} }`);
+                const sigParams = m.paramsText ? `__self: ${leafState}, ${m.paramsText}` : `__self: ${leafState}`;
+                const unpack = usedFields.map((f) => `  const ${fieldVar(f.name)}: ${f.typeText} = __self.${f.name};`).join("\n");
+                lines.push(`${asyncKw}function ${cls.name}__${m.name}(${sigParams})${retAnn} {\n${unpack}\n${body}\n}`);
+              } else {
+                lines.push(`${asyncKw}function ${cls.name}__${m.name}(${m.paramsText})${retAnn} {\n${body}\n}`);
+              }
+              continue;
+            }
+          }
           const sigParams = m.paramsText ? `__self: ${cls.name}__State, ${m.paramsText}` : `__self: ${cls.name}__State`;
           const kw = m.mutates ? "let" : "const";
           const unpack = cls.fields.map((f) => `  ${kw} ${fieldVar(f.name)}: ${f.typeText} = __self.${f.name};`).join("\n");

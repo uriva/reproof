@@ -328,6 +328,82 @@ try {
     "addTwo",
     0,
   );
+
+  // 22. Returned closure refactored to delegate to a helper (different .toString()) passes behavioral probing
+  check(
+    "returned-closure-refactored-equivalent-pass",
+    `export function makeOffset(k: number) {
+      return (x: number) => x + k;
+    }`,
+    `function createAdder(delta: number) {
+      return (n: number) => {
+        const result = n + delta;
+        return result;
+      };
+    }
+    export function makeOffset(k: number) {
+      return createAdder(k);
+    }`,
+    "makeOffset",
+    0,
+  );
+
+  // 23. Returned closure with genuinely divergent output is caught by behavioral probing
+  check(
+    "returned-closure-divergent-catch-bug",
+    `export function makeOffset(k: number) {
+      return (x: number) => x + k;
+    }`,
+    `export function makeOffset(k: number) {
+      return (x: number) => x + k + 1;
+    }`,
+    "makeOffset",
+    2,
+  );
+
+  // 24. Returned decorator closure refactored (same return + same mutation) passes probing
+  check(
+    "returned-decorator-refactored-equivalent-pass",
+    `export function attachTag(tag: string) {
+      return (target: Record<string, unknown>, key: string, desc: { value: unknown; tag?: string }) => {
+        target[key] = tag;
+        desc.tag = tag;
+        return desc;
+      };
+    }`,
+    `function buildDecorator(label: string) {
+      return (obj: Record<string, unknown>, prop: string, d: { value: unknown; tag?: string }) => {
+        d.tag = label;
+        obj[prop] = label;
+        return d;
+      };
+    }
+    export function attachTag(tag: string) {
+      return buildDecorator(tag);
+    }`,
+    "attachTag",
+    0,
+  );
+
+  // 25. Returned decorator closure with divergent argument mutation is caught by behavioral probing
+  check(
+    "returned-decorator-mutation-divergent-catch-bug",
+    `export function attachTag(tag: string) {
+      return (target: Record<string, unknown>, key: string, desc: { value: unknown; tag?: string }) => {
+        target[key] = tag;
+        return desc;
+      };
+    }`,
+    `export function attachTag(tag: string) {
+      return (target: Record<string, unknown>, key: string, desc: { value: unknown; tag?: string }) => {
+        target[key] = tag + "!";
+        return desc;
+      };
+    }`,
+    "attachTag",
+    2,
+    "mutated args",
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
