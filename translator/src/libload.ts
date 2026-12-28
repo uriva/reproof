@@ -6,8 +6,8 @@
 // bare specifiers) and executes the real code — for inference (see
 // inferlib.ts) and for counterexample evaluation. Resolution/execution
 // failure is a loud LibraryLoadError, never a guessed semantics.
-import { readFileSync, readdirSync, statSync } from "node:fs";
-import { builtinModules, createRequire } from "node:module";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,12 +101,20 @@ function splitSpecifier(spec: string): { name: string; subpath: string } {
 
 function nodeModulesPackage(name: string, fromDir: string): ResolvedPackage | undefined {
   const starts = new Set<string>();
-  let dir = resolve(fromDir);
-  for (;;) {
-    starts.add(dir);
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
+  const addAncestors = (p: string): void => {
+    let dir = resolve(p);
+    for (;;) {
+      starts.add(dir);
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  };
+  addAncestors(fromDir);
+  try {
+    addAncestors(realpathSync(fromDir));
+  } catch {
+    // virtual or non-existent directory
   }
   starts.add(process.cwd());
   const selfDir = dirname(fileURLToPath(import.meta.url));
@@ -177,7 +185,7 @@ function makeRequire(dir: string): (spec: string) => unknown {
       if (!f) throw new LibraryLoadError(`cannot resolve relative import '${spec}' from '${dir}'`);
       return loadModuleFile(f);
     }
-    if (spec.startsWith("node:") || builtinModules.includes(spec)) return realRequire(spec);
+    if (spec.startsWith("node:") || isBuiltin(spec)) return realRequire(spec);
     const resolved = resolveLibrary(spec, dir);
     return loadModuleFile(resolved.entryFile);
   };
@@ -189,7 +197,7 @@ export function loadModuleFile(absPath: string): Record<string, unknown> {
   const source = readFileSync(absPath, "utf8");
   const { outputText } = ts.transpileModule(source, {
     fileName: absPath.replace(/\.mjs$/, ".js"),
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
   });
   const mod: { exports: Record<string, unknown> } = { exports: {} };
   moduleCache.set(absPath, mod.exports);
@@ -199,6 +207,9 @@ export function loadModuleFile(absPath: string): Record<string, unknown> {
 }
 
 export function loadLibraryExports(spec: string, fromDir: string): Record<string, unknown> {
+  if (spec.startsWith("node:") || isBuiltin(spec)) {
+    return createRequire(join(fromDir, "__reproof__.js"))(spec) as Record<string, unknown>;
+  }
   const resolved = resolveLibrary(spec, fromDir);
   return loadModuleFile(resolved.entryFile);
 }

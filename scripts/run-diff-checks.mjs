@@ -2,13 +2,14 @@
 // All fixtures are synthetic (zero real PII or external proprietary code).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectUnverifiedDiagnostics } from "../dist/diagnostics.js";
 import { extractChangedCallables } from "../dist/diff-extract.js";
 import { fuzzSourcePair } from "../dist/fuzz.js";
+import { loadLibraryExports } from "../dist/libload.js";
 import { parseLeanAxioms } from "../dist/proof.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -294,6 +295,31 @@ export function loadValue(ctx: LoaderCtx): unknown {
   assert.equal(res.ok, false);
   assert.ok(res.discrepancy, "expected fuzz discrepancy");
   assert.ok(res.discrepancy.label.includes("returns undefined"), `got label: ${res.discrepancy.label}`);
+});
+
+await test("unit: loadLibraryExports resolves Node built-ins and pnpm-style symlinked node_modules", () => {
+  const utilMod = loadLibraryExports("node:util", repoRoot);
+  assert.equal(typeof utilMod.format, "function");
+  const pathMod = loadLibraryExports("path", repoRoot);
+  assert.equal(typeof pathMod.join, "function");
+
+  const pnpmRoot = mkdtempSync(join(tmpdir(), "reproof-pnpm-test-"));
+  try {
+    const storeA = join(pnpmRoot, "node_modules", ".pnpm", "pkg-a@1.0.0", "node_modules", "pkg-a");
+    const storeB = join(pnpmRoot, "node_modules", ".pnpm", "pkg-a@1.0.0", "node_modules", "pkg-b");
+    mkdirSync(storeA, { recursive: true });
+    mkdirSync(storeB, { recursive: true });
+    writeFileSync(join(storeB, "index.js"), `export const VALUE = 42;\n`);
+    writeFileSync(join(storeA, "index.js"), `import { VALUE } from "pkg-b";\nexport const readValue = () => VALUE;\n`);
+    mkdirSync(join(pnpmRoot, "app", "node_modules"), { recursive: true });
+    symlinkSync(storeA, join(pnpmRoot, "app", "node_modules", "pkg-a"), "dir");
+
+    const loaded = loadLibraryExports("pkg-a", join(pnpmRoot, "app"));
+    assert.equal(typeof loaded.readValue, "function");
+    assert.equal((loaded.readValue)(), 42);
+  } finally {
+    rmSync(pnpmRoot, { recursive: true, force: true });
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -668,6 +694,133 @@ export class Scaler {
     assert.ok(byKind.has("removed"), `expected removed in ${JSON.stringify(report.entries)}`);
     for (const e of report.entries) {
       assert.equal(e.verdict, "semantic-change");
+    }
+  });
+
+  // Reset working tree to baseSha and test Node built-in imports, prelude shadowing (`min`/`max`),
+  // and `Option Bool` default-flag range-shift loops all proving cleanly in `reproof diff`.
+  git("checkout", "-q", "--force", baseSha);
+  writeRel("src/constants.ts", `export const LABEL_PREFIX = "item";\n`);
+  writeRel(
+    "src/dogfood-regressions.ts",
+    `import { format } from "node:util";
+import { LABEL_PREFIX } from "./constants.js";
+
+export const formatTag = (n: number): string => format("%s-%d", LABEL_PREFIX, n);
+
+export function clampWindow(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+export function splitMargin(width: number, content: number, pad: number, align: "left" | "center" | "right" | undefined): [number, number] {
+  let left = pad;
+  let right = pad;
+  if (align === "center") {
+    left = Math.floor((width - content) / 2);
+  } else if (align === "right") {
+    left = width - content - pad;
+  }
+  right = width - left - content;
+  return [left, right];
+}
+
+export function pruneChunks(
+  chunks: Array<string[]>,
+  initialCount: number,
+  start: number,
+  end: number,
+  limit: number,
+  fromTail = false,
+): { removed: number; remaining: number } {
+  let remaining = initialCount;
+  let removed = 0;
+  if (fromTail) {
+    for (let i = end - 1; i >= start; i--) {
+      const chunk = chunks[i];
+      if (chunk) remaining -= chunk.length;
+      removed++;
+      if (remaining <= limit) break;
+    }
+  } else {
+    for (let i = start; i < end; i++) {
+      const chunk = chunks[i];
+      if (chunk) remaining -= chunk.length;
+      removed++;
+      if (remaining <= limit) break;
+    }
+  }
+  return { removed, remaining };
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "dogfood regression base");
+  const dogfoodBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/dogfood-regressions.ts",
+    `import { format } from "node:util";
+import { LABEL_PREFIX } from "./constants.js";
+
+export const formatTag = (n: number): string => format("%s-%d", LABEL_PREFIX, n);
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+export function clampWindow(value: number, min: number, max: number): number {
+  return clamp(value, min, max);
+}
+
+export function splitMargin(width: number, content: number, pad: number, align: "left" | "center" | "right" | undefined): [number, number] {
+  const space = width - content;
+  let left = pad;
+  if (align === "center") {
+    left = Math.floor(space / 2);
+  } else if (align === "right") {
+    left = space - pad;
+  }
+  return [left, space - left];
+}
+
+export function pruneChunks(
+  chunks: Array<string[]>,
+  initialCount: number,
+  start: number,
+  end: number,
+  limit: number,
+  fromTail = false,
+): { removed: number; remaining: number } {
+  let remaining = initialCount;
+  let removed = 0;
+  for (let step = 0; step < end - start; step++) {
+    let idx = start + step;
+    if (fromTail) idx = end - 1 - step;
+    const chunk = chunks[idx];
+    if (chunk) remaining -= chunk.length;
+    removed++;
+    if (remaining <= limit) break;
+  }
+  return { removed, remaining };
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "dogfood regression refactors");
+  const dogfoodHead = git("rev-parse", "HEAD");
+
+  await test("e2e: node:util + ESM .js import + min/max shadowing + Option Bool range-shift all prove cleanly", () => {
+    const res = runDiff([`${dogfoodBase}..${dogfoodHead}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.total, 3);
+    assert.equal(report.counts.proven, 3);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    for (const e of report.entries) {
+      assert.equal(e.verdict, "proven", `expected proven for ${e.displayName}, got ${JSON.stringify(e)}`);
+      assert.equal(e.customAxioms, 0);
+      assert.equal(e.fuzz.status, "passed");
     }
   });
 } finally {

@@ -1076,18 +1076,26 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
   const usesRangeDown =
     oldUnit.defsCode.includes("tsRangeDown") || newUnit.defsCode.includes("tsRangeDown");
   if (usesRangeDown) {
-    const bp = boolParams[0];
-    const splitBool = bp ? `cases ${bp} <;> ` : "";
+    const splitFlag = oldUnit.entry.params
+      .filter((p) => p.type === "Bool" || (isOptionType(p.type) && p.type.elem === "Bool"))
+      .slice(0, 2)
+      .map((p) => (p.type === "Bool" ? `cases ${p.leanName} <;> ` : `rcases ${p.leanName} with _ | (_ | _) <;> `))
+      .join("");
     const fnOnlyDefs = [
       ...oldUnit.functions.map((f) => f.leanName),
       ...newUnit.functions.map((f) => f.leanName),
       ...oldUnit.consts,
       ...newUnit.consts,
     ].join(", ");
-    const shiftBody = `simp only [${fnOnlyDefs}, Bool.false_eq_true, ↓reduceIte]; (try rw [tsFoldl_tsRangeDown_shift]); (try rw [tsFoldl_tsRange_shift])`;
+    const shiftBody = `simp only [${fnOnlyDefs}, Option.getD_none, Option.getD_some, Bool.false_eq_true, ↓reduceIte, Prod.eta]; (try rw [tsFoldl_tsRangeDown_shift]); (try rw [tsFoldl_tsRange_shift])`;
+    const leaf = "first | rfl | omega | (funext _a _k; grind)";
+    let peelCongr = leaf;
+    for (let i = 0; i < 5; i++) {
+      peelCongr = `first | rfl | omega | (funext _a _k; grind) | (congr 1; all_goals (${peelCongr}))`;
+    }
     rangeShiftCandidates.push(
-      `by ${intro}${splitBool}(${shiftBody}; all_goals (try grind))`,
-      `by ${intro}${splitBool}(${shiftBody}; all_goals (first | rfl | omega | (congr 1; all_goals first | rfl | omega | (funext _a _k; grind))))`,
+      `by ${intro}${splitFlag}(${shiftBody}; all_goals (try grind))`,
+      `by ${intro}${splitFlag}(${shiftBody}; all_goals (${peelCongr}))`,
     );
   }
 

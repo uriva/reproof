@@ -10,6 +10,7 @@
 //   - adversarial callback returns/throws (undefined, null, "", 0, false)
 //   - sync throws vs async rejections, and per-probe timeout (catches hangs)
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire, isBuiltin } from "node:module";
 import { dirname, resolve } from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
@@ -95,10 +96,25 @@ function loadSourceInVm(
   const mod: { exports: Record<string, unknown> } = { exports: {} };
   cache.set(abs, mod.exports);
   const dir = resolveDir ? resolve(resolveDir) : dirname(abs);
+  const nodeRequire = createRequire(resolve(dir, "__reproof__.js"));
   const localRequire = (spec: string): unknown => {
     if (spec.startsWith("./") || spec.startsWith("../")) {
+      const stripped =
+        spec.endsWith(".js")
+          ? spec.slice(0, -3)
+          : spec.endsWith(".mjs") || spec.endsWith(".cjs")
+            ? spec.slice(0, -4)
+            : undefined;
       const candidates = [
         resolve(dir, spec),
+        ...(stripped
+          ? [
+              resolve(dir, `${stripped}.ts`),
+              resolve(dir, `${stripped}.tsx`),
+              resolve(dir, `${stripped}.mts`),
+              resolve(dir, `${stripped}.cts`),
+            ]
+          : []),
         resolve(dir, `${spec}.ts`),
         resolve(dir, `${spec}.tsx`),
         resolve(dir, `${spec}.js`),
@@ -112,6 +128,9 @@ function loadSourceInVm(
           return loadSourceInVm(readFileSync(c, "utf8"), c, ctx, cache);
         }
       }
+    }
+    if (spec.startsWith("node:") || isBuiltin(spec)) {
+      return nodeRequire(spec);
     }
     return loadLibraryExports(spec, dir);
   };
