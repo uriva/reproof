@@ -1,12 +1,54 @@
 // Runs every example through the prover and checks the verdict:
 // refactors must exit 0 (proven), the behaviour change must exit 2 (refuted),
 // and unsupported constructs must exit 1 (rejected, never mistranslated).
-// Usage: npm run test:examples   (requires node, npm, and Lean via elan)
-import { spawnSync } from "node:child_process";
+// Usage: npm run test:examples [-- --jobs <N>]   (or REPROOF_JOBS=<N>)
+//        Requires node, npm, and Lean via elan.
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import os from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
+const CASE_TIMEOUT_MS = 10 * 60 * 1000;
+
+function defaultJobs() {
+  const detected = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
+  return Math.max(1, Math.min(4, detected));
+}
+
+function parsePositiveInt(raw, source) {
+  if (!/^[1-9]\d*$/.test(String(raw))) {
+    console.error(`Invalid ${source} value '${raw}': expected a positive integer.`);
+    process.exit(1);
+  }
+  return Number(raw);
+}
+
+function parseJobs(argv, env) {
+  let cliJobs;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--jobs" || arg === "-j") {
+      const next = argv[++i];
+      if (next === undefined) {
+        console.error(`Missing value for ${arg}: expected a positive integer.`);
+        process.exit(1);
+      }
+      cliJobs = parsePositiveInt(next, arg);
+    } else if (arg.startsWith("--jobs=")) {
+      cliJobs = parsePositiveInt(arg.slice("--jobs=".length), "--jobs");
+    } else {
+      console.error(`Unknown argument '${arg}'. Usage: node scripts/run-examples.mjs [--jobs <N>]`);
+      process.exit(1);
+    }
+  }
+  if (cliJobs !== undefined) return cliJobs;
+  if (env.REPROOF_JOBS !== undefined && env.REPROOF_JOBS !== "") {
+    return parsePositiveInt(env.REPROOF_JOBS, "REPROOF_JOBS");
+  }
+  return defaultJobs();
+}
 
 const cases = [
   { dir: "01-rename-variable", entry: "score", expect: 0 },
@@ -134,26 +176,117 @@ const cases = [
   { dir: "123-unsupported-try-finally-reject", entry: "withCleanup", expect: 1 },
 ];
 
-let failures = 0;
-for (const c of cases) {
+const distCli = join(repoRoot, "dist", "cli.js");
+const useBuiltCli = existsSync(distCli);
+
+function runCase(c) {
   const before = join("examples", c.dir, "before.ts");
   const after = join("examples", c.dir, "after.ts");
-  console.log(`\n=== ${c.dir} (entry: ${c.entry}, expected exit ${c.expect}) ===`);
-  const res = spawnSync(
-    "npm",
-    ["run", "--silent", "prove", "--", before, after, "--entry", c.entry, "--timeout", "20", "--out", join("generated", `${c.dir}.lean`), ...(c.bound ? ["--bound", c.bound] : [])],
-    { cwd: repoRoot, encoding: "utf8", timeout: 10 * 60 * 1000 },
-  );
-  const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
-  console.log(out.trim().split("\n").slice(-4).join("\n"));
-  if (res.status === c.expect) {
-    console.log(`PASS (${c.dir})`);
-  } else {
-    failures += 1;
-    console.log(`FAIL (${c.dir}): expected exit ${c.expect}, got ${res.status}`);
-    if (res.error) console.log(String(res.error));
+  const cliArgs = [
+    before,
+    after,
+    "--entry",
+    c.entry,
+    "--timeout",
+    "20",
+    "--out",
+    join("generated", `${c.dir}.lean`),
+    ...(c.bound ? ["--bound", c.bound] : []),
+  ];
+  const [cmd, args] = useBuiltCli
+    ? [process.execPath, [distCli, ...cliArgs]]
+    : ["npm", ["run", "--silent", "prove", "--", ...cliArgs]];
+
+  return new Promise((resolve) => {
+    const startedAt = performance.now();
+    const child = spawn(cmd, args, { cwd: repoRoot, stdio: ["ignore", "pipe", "pipe"] });
+    const chunks = [];
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+    }, CASE_TIMEOUT_MS);
+
+    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.stderr.on("data", (chunk) => chunks.push(chunk));
+    child.on("error", (err) => {
+      finish({
+        c,
+        status: null,
+        out: Buffer.concat(chunks).toString("utf8"),
+        error: err,
+        elapsedMs: performance.now() - startedAt,
+      });
+    });
+    child.on("close", (code, signal) => {
+      finish({
+        c,
+        status: timedOut ? null : code,
+        out: Buffer.concat(chunks).toString("utf8"),
+        error: timedOut ? new Error(`Timed out after ${CASE_TIMEOUT_MS}ms (signal=${signal ?? "SIGTERM"})`) : null,
+        elapsedMs: performance.now() - startedAt,
+      });
+    });
+  });
+}
+
+const jobs = parseJobs(process.argv.slice(2), process.env);
+const concurrency = Math.min(jobs, cases.length);
+mkdirSync(join(repoRoot, "generated"), { recursive: true });
+
+// Ensure every example writes to a unique generated/<dir>.lean path so parallel workers cannot collide.
+const seenDirs = new Set();
+for (const c of cases) {
+  if (seenDirs.has(c.dir)) {
+    console.error(`Duplicate example directory '${c.dir}' in cases list.`);
+    process.exit(1);
+  }
+  seenDirs.add(c.dir);
+}
+
+console.log(`Running ${cases.length} examples with concurrency=${concurrency} (${useBuiltCli ? "dist/cli.js" : "npm run prove"})...`);
+const suiteStart = performance.now();
+
+let nextIndex = 0;
+let failures = 0;
+const failedDirs = [];
+
+async function worker() {
+  while (true) {
+    const index = nextIndex++;
+    if (index >= cases.length) return;
+    const { c, status, out, error, elapsedMs } = await runCase(cases[index]);
+    const tail = out.trim().split("\n").slice(-4).join("\n");
+    const duration = `${(elapsedMs / 1000).toFixed(1)}s`;
+    const lines = [`\n=== ${c.dir} (entry: ${c.entry}, expected exit ${c.expect}) ===`];
+    if (tail) lines.push(tail);
+    if (status === c.expect) {
+      lines.push(`PASS (${c.dir}) [${duration}]`);
+    } else {
+      failures += 1;
+      failedDirs.push(c.dir);
+      lines.push(`FAIL (${c.dir}): expected exit ${c.expect}, got ${status} [${duration}]`);
+      if (error) lines.push(String(error));
+    }
+    console.log(lines.join("\n"));
   }
 }
 
-console.log(failures === 0 ? "\nAll examples passed." : `\n${failures} example(s) FAILED.`);
+await Promise.all(Array.from({ length: concurrency }, () => worker()));
+
+const totalSec = ((performance.now() - suiteStart) / 1000).toFixed(1);
+if (failures === 0) {
+  console.log(`\nAll ${cases.length}/${cases.length} examples passed in ${totalSec}s (jobs=${concurrency}).`);
+} else {
+  console.log(`\n${failures}/${cases.length} example(s) FAILED in ${totalSec}s (jobs=${concurrency}): ${failedDirs.join(", ")}`);
+}
 process.exit(failures === 0 ? 0 : 1);
