@@ -1346,6 +1346,93 @@ export function translateSource(
     return u.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(u) && u.text === "undefined");
   };
 
+  /** Types whose JS runtime values (objects, arrays, tuples, functions) are always truthy. */
+  const isAlwaysTruthyType = (t: LeanType): boolean =>
+    isFunType(t) || isRecordType(t) || isProdType(t) || isListType(t);
+
+  /** Convert a translated expression to its exact JavaScript truthiness (`Boolean(x)`),
+   *  or negated falsiness (`!x`) when `negate` is true. Fails loudly on types whose
+   *  JS truthiness is not modeled (e.g. opaque imported types, async values, Unit). */
+  const toJsBool = (
+    code: string,
+    type: LeanType,
+    env: Map<string, LeanType>,
+    node: ts.Node,
+    context: string,
+    negate = false,
+  ): string => {
+    if (type === "Bool") return negate ? `(!${code})` : code;
+    if (type === "Int") return negate ? `(decide (${code} = 0))` : `(decide (${code} ≠ 0))`;
+    if (type === "String") return negate ? `(decide (${code} = ""))` : `(decide (${code} ≠ ""))`;
+    if (isAlwaysTruthyType(type)) return negate ? "false" : "true";
+    if (isCharCodeType(type)) {
+      const v = freshVar("ccVal", env);
+      return negate
+        ? `(match ${code} with | none => true | some ${v} => decide (${v} = 0))`
+        : `(match ${code} with | none => false | some ${v} => decide (${v} ≠ 0))`;
+    }
+    if (isOptionType(type)) {
+      const elem = type.elem;
+      if (isAlwaysTruthyType(elem)) {
+        return negate ? `(${code}.isNone)` : `(${code}.isSome)`;
+      }
+      const v = freshVar("optVal", env);
+      const innerEnv = new Map(env);
+      innerEnv.set(v, elem);
+      const inner = toJsBool(v, elem, innerEnv, node, context, negate);
+      return `(match ${code} with | none => ${negate ? "true" : "false"} | some ${v} => ${inner})`;
+    }
+    return fail(node, `${context}: JS truthiness of ${leanTypeCode(type)} is not supported`);
+  };
+
+  /** Detect `x` or `!x` on an immutable Option variable for sound truthiness narrowing.
+   *  Only the truthy branch narrows `x` to `innerType`; the falsy branch keeps `Option innerType`. */
+  const parseTruthyOptionCheck = (
+    cond: ts.Expression,
+    env: Map<string, LeanType>,
+    mutVars: ReadonlySet<string>,
+  ): { varName: string; negated: boolean; innerType: LeanType } | undefined => {
+    let c = cond;
+    while (ts.isParenthesizedExpression(c)) c = c.expression;
+    let negated = false;
+    if (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken) {
+      negated = true;
+      c = c.operand;
+      while (ts.isParenthesizedExpression(c)) c = c.expression;
+    }
+    if (!ts.isIdentifier(c) || mutVars.has(c.text)) return undefined;
+    const t = env.get(c.text);
+    if (!t || !isOptionType(t)) return undefined;
+    return { varName: c.text, negated, innerType: t.elem };
+  };
+
+  const emitTruthyOptionBranch = (
+    check: { varName: string; innerType: LeanType },
+    truthyCode: string,
+    falsyCode: string,
+    resultType: LeanType,
+    env: Map<string, LeanType>,
+    condNode: ts.Node,
+    context: string,
+  ): TypedExpr => {
+    const vLean = leanIdent(check.varName);
+    if (isAlwaysTruthyType(check.innerType)) {
+      return {
+        code: `(match ${vLean} with | none => ${falsyCode} | some ${vLean} => ${truthyCode})`,
+        type: resultType,
+      };
+    }
+    const valVar = freshVar("optVal", env);
+    const valEnv = new Map(env);
+    valEnv.set(valVar, check.innerType);
+    const innerCond = toJsBool(valVar, check.innerType, valEnv, condNode, context, false);
+    const falsyVar = freshVar("falsyBr", valEnv);
+    return {
+      code: `(let ${falsyVar} : ${leanTypeCode(resultType)} := ${falsyCode}; match ${vLean} with | none => ${falsyVar} | some ${valVar} => (if ${innerCond} then (let ${vLean} : ${leanTypeCode(check.innerType)} := ${valVar}; ${truthyCode}) else ${falsyVar}))`,
+      type: resultType,
+    };
+  };
+
   const transExpr = (
     expr: ts.Expression,
     env: Map<string, LeanType>,
@@ -1423,13 +1510,8 @@ export function translateSource(
         case ts.SyntaxKind.PlusToken:
           if (operand.type !== "Int") fail(expr, "unary '+' needs an Int operand");
           return operand;
-        case ts.SyntaxKind.ExclamationToken: {
-          if (operand.type === "Bool") return { code: `(!${operand.code})`, type: "Bool" };
-          if (isOptionType(operand.type)) return { code: `(${operand.code}.isNone)`, type: "Bool" };
-          if (operand.type === "String") return { code: `(decide (${operand.code} = ""))`, type: "Bool" };
-          if (operand.type === "Int") return { code: `(decide (${operand.code} = 0))`, type: "Bool" };
-          return fail(expr, "'!' needs a Bool, Option, String, or Int operand");
-        }
+        case ts.SyntaxKind.ExclamationToken:
+          return { code: toJsBool(operand.code, operand.type, env, expr, "'!'", true), type: "Bool" };
         default:
           return fail(expr, `unsupported prefix operator '${ts.SyntaxKind[expr.operator]}'`);
       }
@@ -1502,13 +1584,31 @@ export function translateSource(
           };
         }
       }
+      // Sound truthiness narrowing: `x ? then : else` / `!x ? then : else` for Option x
+      const truthyCheck = parseTruthyOptionCheck(expr.condition, env, sctx.mutVars);
+      if (truthyCheck) {
+        const narrowEnv = new Map(env);
+        narrowEnv.set(truthyCheck.varName, truthyCheck.innerType);
+        const thenRaw = transExpr(expr.whenTrue, truthyCheck.negated ? env : narrowEnv, expected, sctx);
+        const elseRaw = transExpr(
+          expr.whenFalse,
+          truthyCheck.negated ? narrowEnv : env,
+          expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) ? thenRaw.type : undefined),
+          sctx,
+        );
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
+        return emitTruthyOptionBranch(
+          truthyCheck,
+          truthyCheck.negated ? elseT.code : thenT.code,
+          truthyCheck.negated ? thenT.code : elseT.code,
+          thenT.type,
+          env,
+          expr.condition,
+          "ternary condition",
+        );
+      }
       const condRaw = transExpr(expr.condition, env, "Bool", sctx);
-      const condCode =
-        condRaw.type === "Bool" ? condRaw.code
-        : isOptionType(condRaw.type) ? `(${condRaw.code}.isSome)`
-        : condRaw.type === "String" ? `(decide (${condRaw.code} != ""))`
-        : condRaw.type === "Int" ? `(decide (${condRaw.code} != 0))`
-        : fail(expr.condition, "ternary condition must be Bool, Option, String, or Int");
+      const condCode = toJsBool(condRaw.code, condRaw.type, env, expr.condition, "ternary condition", false);
       const thenRaw = transExpr(expr.whenTrue, env, expected, sctx);
       const elseRaw = transExpr(expr.whenFalse, env, expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) ? thenRaw.type : undefined), sctx);
       const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
@@ -1709,11 +1809,10 @@ export function translateSource(
           const elem = recv.type.elem;
           if (prop === "filter" && ts.isIdentifier(expr.arguments[0]!) && expr.arguments[0]!.text === "Boolean" && !env.has("Boolean")) {
             const ev = freshVar("boolEl", env);
-            if (elem === "String") return { code: `(List.filter (fun (${ev} : String) => decide (${ev} ≠ "")) ${recv.code})`, type: recv.type };
-            if (elem === "Int") return { code: `(List.filter (fun (${ev} : Int) => decide (${ev} ≠ 0)) ${recv.code})`, type: recv.type };
-            if (elem === "Bool") return { code: `(List.filter (fun (${ev} : Bool) => ${ev}) ${recv.code})`, type: recv.type };
-            if (isOptionType(elem)) return { code: `(List.filter (fun (${ev} : ${leanTypeCode(elem)}) => decide (${ev} ≠ none)) ${recv.code})`, type: recv.type };
-            return fail(expr, `.filter(Boolean) is not supported on list of ${leanTypeCode(elem)}`);
+            const evEnv = new Map(env);
+            evEnv.set(ev, elem);
+            const pred = toJsBool(ev, elem, evEnv, expr, ".filter(Boolean)", false);
+            return { code: `(List.filter (fun (${ev} : ${leanTypeCode(elem)}) => ${pred}) ${recv.code})`, type: recv.type };
           }
           const cb = transUnaryCb(expr.arguments[0]!, elem, env, sctx, prop, "Bool");
           if (cb.cod !== "Bool") return fail(expr.arguments[0]!, `.${prop}() predicate must return boolean (got ${leanTypeCode(cb.cod)}); JS truthiness is not modelled`);
@@ -1981,6 +2080,11 @@ export function translateSource(
         if (arg.type === "Int") return { code: `(toString ${arg.code})`, type: "String" };
         if (arg.type === "Bool") return { code: `(if ${arg.code} then "true" else "false")`, type: "String" };
         return fail(expr, `String() is only supported on string, number, or boolean (got ${leanTypeCode(arg.type)})`);
+      }
+      if (calleeName === "Boolean" && !env.has("Boolean") && !fnLikes.has("Boolean") && !imports.has("Boolean")) {
+        if (expr.arguments.length !== 1) fail(expr, "Boolean() takes exactly 1 argument");
+        const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
+        return { code: toJsBool(arg.code, arg.type, env, expr.arguments[0]!, "Boolean()", false), type: "Bool" };
       }
       // Imported library functions (not shadowed locally)
       if (calleeName && imports.has(calleeName) && !env.has(calleeName) && !fnLikes.has(calleeName)) {
@@ -2410,7 +2514,9 @@ export function translateSource(
       expr.right,
       env,
       op === ts.SyntaxKind.BarBarToken && isOptionType(l.type)
-        ? (isNullOrUndefinedExpr(expr.right) ? l.type : (expected ?? l.type.elem))
+        ? (isNullOrUndefinedExpr(expr.right)
+          ? l.type
+          : (expected && (sameLeanType(expected, l.type) || sameLeanType(expected, l.type.elem)) ? expected : l.type.elem))
         : undefined,
       sctx,
     );
@@ -2518,7 +2624,7 @@ export function translateSource(
           }
           const v = freshVar("orVal", env);
           const someArm = (exprCode: string): string => (rhsOpt ? `(some ${exprCode})` : exprCode);
-          if (isFunType(elem) || isRecordType(elem) || isProdType(elem) || isListType(elem)) {
+          if (isAlwaysTruthyType(elem)) {
             return { code: `(match ${l.code} with | some ${v} => ${someArm(v)} | none => ${r.code})`, type: r.type };
           }
           if (elem === "String") {
@@ -2975,8 +3081,8 @@ export function translateSource(
           if (loopStateVars) return fail(declInit, "'await' inside loops is not yet supported");
           const declName = asIdent(decl.name, decl, "awaited conditional variable must be a plain identifier");
           const annotated = annotationType(decl.type, `variable '${declName.text}'`, decl);
-          const cond = transExpr(declInit.condition, env, "Bool", curCtx);
-          if (cond.type !== "Bool") fail(declInit.condition, "ternary condition must be Bool");
+          const condRaw = transExpr(declInit.condition, env, "Bool", curCtx);
+          const condCode = toJsBool(condRaw.code, condRaw.type, env, declInit.condition, "ternary condition", false);
           const translateBranch = (br: ts.Expression, hint?: LeanType): TypedExpr => {
             if (ts.isAwaitExpression(br)) {
               const inner = transExpr(br.expression, env, hint ? asyncType(hint) : undefined, curCtx);
@@ -2994,7 +3100,7 @@ export function translateSource(
           const env2 = new Map(env);
           env2.set(declName.text, innerType);
           const inner = go(i + 1, env2, curCtx);
-          const asyncSrc = `(if ${cond.code} then ${tUnified.code} else ${fUnified.code})`;
+          const asyncSrc = `(if ${condCode} then ${tUnified.code} else ${fUnified.code})`;
           if (isAsyncType(inner.type)) {
             return { code: `(tsThen ${asyncSrc} (fun (${leanIdent(declName.text)} : ${leanTypeCode(innerType)}) => ${inner.code}))`, type: inner.type };
           }
@@ -3285,13 +3391,34 @@ export function translateSource(
         };
       }
 
+      // Sound truthiness narrowing: `if (x)` / `if (!x)` for Option x
+      const truthyCheck = parseTruthyOptionCheck(first.expression, envIn, sctx.mutVars);
+      if (truthyCheck) {
+        const narrowEnv = new Map(envIn);
+        narrowEnv.set(truthyCheck.varName, truthyCheck.innerType);
+        const thenRaw = transStmts(
+          [...branchStmts(first.thenStatement), ...rest],
+          truthyCheck.negated ? new Map(envIn) : narrowEnv,
+          sctx,
+          loopStateVars,
+        );
+        const elseRaw = first.elseStatement
+          ? transStmts([...branchStmts(first.elseStatement), ...rest], truthyCheck.negated ? narrowEnv : new Map(envIn), sctx, loopStateVars)
+          : transStmts(rest, truthyCheck.negated ? narrowEnv : new Map(envIn), sctx, loopStateVars);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
+        return emitTruthyOptionBranch(
+          truthyCheck,
+          truthyCheck.negated ? elseT.code : thenT.code,
+          truthyCheck.negated ? thenT.code : elseT.code,
+          thenT.type,
+          envIn,
+          first.expression,
+          "'if' condition",
+        );
+      }
+
       const condRaw = transExpr(first.expression, envIn, "Bool", sctx);
-      const condCode =
-        condRaw.type === "Bool" ? condRaw.code
-        : isOptionType(condRaw.type) ? `(${condRaw.code}.isSome)`
-        : condRaw.type === "String" ? `(decide (${condRaw.code} != ""))`
-        : condRaw.type === "Int" ? `(decide (${condRaw.code} != 0))`
-        : fail(first.expression, "'if' condition must be Bool, Option, String, or Int");
+      const condCode = toJsBool(condRaw.code, condRaw.type, envIn, first.expression, "'if' condition", false);
       const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], new Map(envIn), sctx, loopStateVars);
       const elseRaw = first.elseStatement
         ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn), sctx, loopStateVars)
