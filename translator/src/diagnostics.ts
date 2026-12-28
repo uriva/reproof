@@ -6,6 +6,7 @@
 // dependency, side effect, and type-boundary assumption.
 import ts from "typescript";
 import { collectReferencedIds } from "./desugar-classes.js";
+import { analyzeForLoop, analyzeWhileLoop } from "./loops.js";
 
 export type DiagnosticCategory =
   | "syntax"
@@ -175,35 +176,6 @@ function isSupportedDivisionContext(node: ts.BinaryExpression): boolean {
   if (!ts.isIdentifier(cur.expression.expression) || cur.expression.expression.text !== "Math") return false;
   const m = cur.expression.name.text;
   return m === "floor" || m === "ceil" || m === "trunc";
-}
-
-function isStructuredForLoop(stmt: ts.ForStatement): boolean {
-  if (!stmt.initializer || !ts.isVariableDeclarationList(stmt.initializer)) return false;
-  if (stmt.initializer.declarations.length !== 1) return false;
-  const decl = stmt.initializer.declarations[0]!;
-  if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
-  if (!stmt.condition || !ts.isBinaryExpression(stmt.condition)) return false;
-  const cmp = stmt.condition.operatorToken.kind;
-  if (cmp !== ts.SyntaxKind.LessThanToken && cmp !== ts.SyntaxKind.LessThanEqualsToken) return false;
-  if (!ts.isIdentifier(stmt.condition.left) || stmt.condition.left.text !== decl.name.text) return false;
-  if (!stmt.incrementor) return false;
-  if (ts.isPostfixUnaryExpression(stmt.incrementor) || ts.isPrefixUnaryExpression(stmt.incrementor)) {
-    return (
-      stmt.incrementor.operator === ts.SyntaxKind.PlusPlusToken &&
-      ts.isIdentifier(stmt.incrementor.operand) &&
-      stmt.incrementor.operand.text === decl.name.text
-    );
-  }
-  if (ts.isBinaryExpression(stmt.incrementor)) {
-    return (
-      stmt.incrementor.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken &&
-      ts.isIdentifier(stmt.incrementor.left) &&
-      stmt.incrementor.left.text === decl.name.text &&
-      ts.isNumericLiteral(stmt.incrementor.right) &&
-      Number(stmt.incrementor.right.text) === 1
-    );
-  }
-  return false;
 }
 
 function isDirectAwaitPosition(node: ts.AwaitExpression): boolean {
@@ -664,12 +636,15 @@ export function collectSingleSideDiagnostics(
         });
       }
     } else if (ts.isWhileStatement(node)) {
-      add({
-        category: "syntax",
-        construct: "while loop",
-        message: "`while` loops require termination proofs and are not supported (only structured `for`/`for-of`)",
-        location: locOf(sf, fileName, node),
-      });
+      const analyzed = analyzeWhileLoop(node);
+      if (!analyzed.ok) {
+        add({
+          category: "syntax",
+          construct: "while loop",
+          message: `${analyzed.reason} (only exact-bounded monotonic \`while\` loops are supported)`,
+          location: locOf(sf, fileName, node),
+        });
+      }
     } else if (ts.isDoStatement(node)) {
       add({
         category: "syntax",
@@ -684,18 +659,28 @@ export function collectSingleSideDiagnostics(
         message: "`for ... in` property enumeration depends on prototype/key-order semantics and is not supported",
         location: locOf(sf, fileName, node),
       });
-    } else if (ts.isForStatement(node) && !isStructuredForLoop(node)) {
+    } else if (ts.isForStatement(node)) {
+      const analyzed = analyzeForLoop(node);
+      if (!analyzed.ok) {
+        add({
+          category: "syntax",
+          construct: "unstructured for loop",
+          message: analyzed.reason,
+          location: locOf(sf, fileName, node),
+        });
+      }
+    } else if (ts.isBreakStatement(node) && node.label) {
       add({
         category: "syntax",
-        construct: "unstructured for loop",
-        message: "non-standard `for` loop header (only `for (let i = start; i < end; i++)` / `i <= end` is supported)",
+        construct: "labeled break",
+        message: "labeled `break` is not supported in the Lean subset",
         location: locOf(sf, fileName, node),
       });
-    } else if (ts.isBreakStatement(node) && inLoop) {
+    } else if (ts.isContinueStatement(node) && node.label) {
       add({
         category: "syntax",
-        construct: "loop break",
-        message: "`break` inside loops is not supported in the Lean subset",
+        construct: "labeled continue",
+        message: "labeled `continue` is not supported in the Lean subset",
         location: locOf(sf, fileName, node),
       });
     } else if (ts.isWithStatement(node)) {

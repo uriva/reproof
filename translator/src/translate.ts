@@ -23,6 +23,17 @@
 //     slice), Math.min/max, Promise.resolve/reject/all, .then/.catch, isPromise
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
+import {
+  analyzeForLoop,
+  analyzeWhileLoop,
+  collectReassignedParams,
+  exprReferencesAny,
+  hasLoopBreak,
+  stmtsReferenceIdent,
+  type BoundCondInfo,
+  type CounterFlowOk,
+  type LoopDir,
+} from "./loops.js";
 import { InferError, inferLibraryFunction, type Term } from "./inferlib.js";
 import { collectReferencedIds, desugarClasses } from "./desugar-classes.js";
 import {
@@ -198,8 +209,12 @@ interface StmtCtx {
   expectedReturn?: LeanType;
   /** When translating a loop body, `xs[i]` replacement: { arrName, idxName, elemVar, elemType }. */
   indexSub?: { arrName: string; idxName: string; elemVar: string; elemType: LeanType };
-  /** Inside a `for-of` loop lowered with early-return support. */
+  /** Inside a loop lowered with early-return support. */
   earlyReturn?: { retVar: string; retType: LeanType; directOption: boolean };
+  /** Inside a loop lowered with `break` support. */
+  loopBreak?: { brkVar: string };
+  /** Extra counter update applied on every continuing iteration (fallthrough / `continue`) for prior-init `for (; cond; step)`. */
+  loopContinueStep?: { varName: string; delta: 1 | -1 };
   /** Static finite-map metadata for non-mutable local `const` bindings. */
   localStaticMaps?: Map<string, StaticMapInfo>;
   /** Static structural-record metadata for non-mutable local `const` bindings. */
@@ -1800,8 +1815,12 @@ export function translateSource(
     if (lambdaInExcept && isAsync) {
       fail(node, "'try'/'catch'/'throw' inside async lambdas is not yet modelled in the Lean subset");
     }
+    const plainLambdaParams = new Set<string>();
+    for (const p of node.parameters) {
+      if (ts.isIdentifier(p.name)) plainLambdaParams.add(p.name.text);
+    }
     const bodyCtx: StmtCtx = {
-      mutVars: new Set(),
+      mutVars: collectReassignedParams(node.body, plainLambdaParams),
       mutArrays: new Set(),
       inAsync: isAsync,
       inExcept: lambdaInExcept,
@@ -4137,7 +4156,7 @@ export function translateSource(
           if (hasReturnStmt(cl.statements)) return true;
         }
       }
-      if ((ts.isForStatement(s) || ts.isForOfStatement(s)) && hasReturnStmt(branchStmts(s.statement))) {
+      if ((ts.isForStatement(s) || ts.isForOfStatement(s) || ts.isWhileStatement(s)) && hasReturnStmt(branchStmts(s.statement))) {
         return true;
       }
     }
@@ -4160,7 +4179,7 @@ export function translateSource(
   };
 
   /** Collect variables from outer `env` mutated by a statement block (loop body).
-   *  Also rejects break/return/throw inside loops loudly (unless allowReturn is set). */
+   *  Also rejects labeled break/continue, throw, and disallowed early return loudly. */
   const collectLoopMutations = (
     bodyStmts: readonly ts.Statement[],
     env: Map<string, LeanType>,
@@ -4171,11 +4190,38 @@ export function translateSource(
     const mutated = new Set<string>();
     const innerBound = new Set(loopBound);
 
+    const recordStepExprMut = (e: ts.Expression): void => {
+      if (ts.isBinaryExpression(e) && isAssignOp(e.operatorToken.kind)) {
+        if (!ts.isIdentifier(e.left)) return fail(e, "only plain variable assignments are supported in loops");
+        const v = e.left.text;
+        if (!innerBound.has(v)) {
+          if (!sctx.mutVars.has(v)) return fail(e, `cannot reassign non-mutable variable '${v}' (declare with 'let' inside the function)`);
+          mutated.add(v);
+        }
+        return;
+      }
+      if (
+        (ts.isPostfixUnaryExpression(e) || ts.isPrefixUnaryExpression(e)) &&
+        (e.operator === ts.SyntaxKind.PlusPlusToken || e.operator === ts.SyntaxKind.MinusMinusToken)
+      ) {
+        if (!ts.isIdentifier(e.operand)) return fail(e, "++/-- requires a plain variable");
+        const v = e.operand.text;
+        if (!innerBound.has(v)) {
+          if (!sctx.mutVars.has(v)) fail(e, `cannot mutate non-mutable variable '${v}'`);
+          mutated.add(v);
+        }
+        return;
+      }
+    };
+
     const checkStmt = (s: ts.Statement): void => {
+      if (ts.isEmptyStatement(s)) return;
       if (ts.isBreakStatement(s)) {
-        fail(s, "'break' inside loops is not supported in the reproof subset");
+        if (s.label) fail(s, "labeled 'break' is not supported in the reproof subset");
+        return;
       }
       if (ts.isContinueStatement(s)) {
+        if (s.label) fail(s, "labeled 'continue' is not supported in the reproof subset");
         return;
       }
       if (ts.isReturnStatement(s)) {
@@ -4217,10 +4263,19 @@ export function translateSource(
       if (ts.isForStatement(s)) {
         const subBound = new Set(innerBound);
         if (s.initializer && ts.isVariableDeclarationList(s.initializer)) {
-          const d = s.initializer.declarations[0];
-          if (d && ts.isIdentifier(d.name)) subBound.add(d.name.text);
+          for (const d of s.initializer.declarations) {
+            if (ts.isIdentifier(d.name)) subBound.add(d.name.text);
+          }
+        } else if (s.incrementor) {
+          recordStepExprMut(s.incrementor);
         }
         for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, subBound)) {
+          mutated.add(m);
+        }
+        return;
+      }
+      if (ts.isWhileStatement(s)) {
+        for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, new Set(innerBound))) {
           mutated.add(m);
         }
         return;
@@ -4229,12 +4284,7 @@ export function translateSource(
         const e = s.expression;
         // x = ..., x += ..., x -= ..., x *= ...
         if (ts.isBinaryExpression(e) && isAssignOp(e.operatorToken.kind)) {
-          if (!ts.isIdentifier(e.left)) return fail(e, "only plain variable assignments are supported in loops");
-          const v = e.left.text;
-          if (!innerBound.has(v)) {
-            if (!sctx.mutVars.has(v)) return fail(e, `cannot reassign non-mutable variable '${v}' (declare with 'let' inside the function)`);
-            mutated.add(v);
-          }
+          recordStepExprMut(e);
           return;
         }
         // x++, ++x, x--, --x
@@ -4242,12 +4292,7 @@ export function translateSource(
           (ts.isPostfixUnaryExpression(e) || ts.isPrefixUnaryExpression(e)) &&
           (e.operator === ts.SyntaxKind.PlusPlusToken || e.operator === ts.SyntaxKind.MinusMinusToken)
         ) {
-          if (!ts.isIdentifier(e.operand)) return fail(e, "++/-- requires a plain variable");
-          const v = e.operand.text;
-          if (!innerBound.has(v)) {
-            if (!sctx.mutVars.has(v)) fail(e, `cannot mutate non-mutable variable '${v}'`);
-            mutated.add(v);
-          }
+          recordStepExprMut(e);
           return;
         }
         // arr.push(val)
@@ -4321,36 +4366,6 @@ export function translateSource(
     };
     walk(node);
     return found;
-  };
-
-  /** Parse `for (let i = start; i < end; i++)` or `for (let i = start; i <= end; i++)` header. */
-  const parseIndexedFor = (
-    stmt: ts.ForStatement,
-  ): { idxName: string; startNode: ts.Expression; endNode: ts.Expression; inclusive: boolean } | undefined => {
-    if (!stmt.initializer || !ts.isVariableDeclarationList(stmt.initializer)) return undefined;
-    if (stmt.initializer.declarations.length !== 1) return undefined;
-    const decl = stmt.initializer.declarations[0]!;
-    if (!ts.isIdentifier(decl.name) || !decl.initializer) return undefined;
-    const idxName = decl.name.text;
-    if (!stmt.condition || !ts.isBinaryExpression(stmt.condition)) return undefined;
-    const opKind = stmt.condition.operatorToken.kind;
-    if (opKind !== ts.SyntaxKind.LessThanToken && opKind !== ts.SyntaxKind.LessThanEqualsToken) return undefined;
-    if (!ts.isIdentifier(stmt.condition.left) || stmt.condition.left.text !== idxName) return undefined;
-    const endNode = stmt.condition.right;
-    if (!stmt.incrementor) return undefined;
-    const inc = stmt.incrementor;
-    const validInc =
-      ((ts.isPostfixUnaryExpression(inc) || ts.isPrefixUnaryExpression(inc)) &&
-        inc.operator === ts.SyntaxKind.PlusPlusToken &&
-        ts.isIdentifier(inc.operand) &&
-        inc.operand.text === idxName) ||
-      (ts.isBinaryExpression(inc) &&
-        inc.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken &&
-        ts.isIdentifier(inc.left) &&
-        inc.left.text === idxName &&
-        literalIntValue(inc.right) === 1);
-    if (!validInc) return undefined;
-    return { idxName, startNode: decl.initializer, endNode, inclusive: opKind === ts.SyntaxKind.LessThanEqualsToken };
   };
 
   /** Detect `new Array(countExpr)`. */
@@ -4620,6 +4635,30 @@ export function translateSource(
   };
 
   // ---- statement-list translation ------------------------------------------
+  const emitLoopStateTuple = (
+    envIn: Map<string, LeanType>,
+    sctx: StmtCtx,
+    loopStateVars: string[],
+    mode: "continue" | "break" | { returnCode: string },
+  ): TypedExpr => {
+    const codes = loopStateVars.map((v) => {
+      if (sctx.earlyReturn && v === sctx.earlyReturn.retVar) {
+        return typeof mode === "object" ? mode.returnCode : "none";
+      }
+      if (sctx.loopBreak && v === sctx.loopBreak.brkVar) {
+        return mode === "continue" ? "false" : "true";
+      }
+      if (mode === "continue" && sctx.loopContinueStep && v === sctx.loopContinueStep.varName) {
+        return sctx.loopContinueStep.delta === 1 ? `(${leanIdent(v)} + 1)` : `(${leanIdent(v)} - 1)`;
+      }
+      return leanIdent(v);
+    });
+    const types = loopStateVars.map((v) => envIn.get(v)!);
+    let t = types[types.length - 1]!;
+    for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
+    return { code: tupleExpr(codes), type: t };
+  };
+
   /** Translate a statement list; when `loopStateVars` is provided, falling off the end
    *  returns the tuple of updated loop state variables instead of requiring `return`. */
   const transStmts = (
@@ -4630,11 +4669,7 @@ export function translateSource(
   ): TypedExpr => {
     if (stmts.length === 0) {
       if (loopStateVars) {
-        const codes = loopStateVars.map((v) => leanIdent(v));
-        const types = loopStateVars.map((v) => envIn.get(v)!);
-        let t = types[types.length - 1]!;
-        for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
-        return { code: tupleExpr(codes), type: t };
+        return emitLoopStateTuple(envIn, sctx, loopStateVars, "continue");
       }
       if (sctx.tryTarget) {
         if (sctx.tryTarget.mode === "fallOnly") {
@@ -4661,9 +4696,20 @@ export function translateSource(
 
     const [first, ...rest] = stmts as [ts.Statement, ...ts.Statement[]];
 
+    if (ts.isEmptyStatement(first)) {
+      return transStmts(rest, envIn, sctx, loopStateVars);
+    }
+
     if (ts.isContinueStatement(first)) {
-      if (!loopStateVars) fail(first, "'continue' is only allowed inside a loop");
-      return transStmts([], envIn, sctx, loopStateVars);
+      if (first.label) return fail(first, "labeled 'continue' is not supported in the reproof subset");
+      if (!loopStateVars) return fail(first, "'continue' is only allowed inside a loop");
+      return emitLoopStateTuple(envIn, sctx, loopStateVars, "continue");
+    }
+
+    if (ts.isBreakStatement(first)) {
+      if (first.label) return fail(first, "labeled 'break' is not supported in the reproof subset");
+      if (!loopStateVars || !sctx.loopBreak) return fail(first, "'break' is only allowed inside a loop or switch");
+      return emitLoopStateTuple(envIn, sctx, loopStateVars, "break");
     }
 
     if (ts.isThrowStatement(first)) {
@@ -4838,18 +4884,14 @@ export function translateSource(
         if (!sctx.earlyReturn) return fail(first, "early 'return' inside loops is not supported");
         const retExpr = first.expression;
         if (!retExpr) return fail(first, "bare 'return;' is not supported (functions must return a value)");
-        const { retVar, retType, directOption } = sctx.earlyReturn;
+        const { retType, directOption } = sctx.earlyReturn;
         const valRaw = transExpr(retExpr, envIn, retType, sctx);
         if (isExceptType(valRaw.type)) {
           return fail(first, "throwing calls inside loops are not yet modelled in the Lean subset");
         }
         const val = coerceExpr(valRaw, retType, first, "early return statement");
         const retSlotCode = directOption ? val.code : `(some ${val.code})`;
-        const codes = loopStateVars.map((v) => (v === retVar ? retSlotCode : leanIdent(v)));
-        const types = loopStateVars.map((v) => envIn.get(v)!);
-        let t = types[types.length - 1]!;
-        for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
-        return { code: tupleExpr(codes), type: t };
+        return emitLoopStateTuple(envIn, sctx, loopStateVars, { returnCode: retSlotCode });
       }
       const retExpr = first.expression;
       if (!retExpr) {
@@ -4907,14 +4949,18 @@ export function translateSource(
           if (countExpr) {
             const arrName = decl.name.text;
             const annotated = annotationType(decl.type, `variable '${arrName}'`, decl);
-            const forInfo = parseIndexedFor(rest[0]!);
+            const forInfo = analyzeForLoop(rest[0]!);
             if (
-              forInfo &&
-              !forInfo.inclusive &&
+              forInfo.ok &&
+              forInfo.kind === "decl" &&
+              forInfo.decls.length === 1 &&
+              forInfo.dir === "up" &&
+              !forInfo.bound.inclusive &&
+              forInfo.bound.extraConds.length === 0 &&
               literalIntValue(forInfo.startNode) === 0 &&
-              forInfo.endNode.getText(sf) === countExpr.getText(sf)
+              forInfo.bound.endNode.getText(sf) === countExpr.getText(sf)
             ) {
-              const fillExpr = parseIndexedFillBody(branchStmts(rest[0]!.statement), arrName, forInfo.idxName);
+              const fillExpr = parseIndexedFillBody(forInfo.bodyStmts, arrName, forInfo.idxName);
               if (fillExpr) {
                 const countT = transExpr(countExpr, envIn, "Int", sctx);
                 if (countT.type !== "Int") fail(countExpr, "new Array(count) length must be Int");
@@ -5226,7 +5272,7 @@ export function translateSource(
       return fail(first, "unsupported expression statement (only local assignments, ++/--, local arr.push(), and throwing calls are supported)");
     }
 
-    // Structured `for (const x of xs) { ... }` (also supports array/object destructuring)
+    // Structured `for (const x of xs) { ... }` (supports destructuring, break, continue, early return)
     if (ts.isForOfStatement(first)) {
       if (!ts.isVariableDeclarationList(first.initializer) || first.initializer.declarations.length !== 1) {
         return fail(first, "for-of requires a single variable binding: for (const x of xs)");
@@ -5243,62 +5289,169 @@ export function translateSource(
       const boundNames = new Set<string>();
       collectBindingNames(elemDecl.name, boundNames);
       const bodyStmts = branchStmts(first.statement);
-      if (!loopStateVars && !sctx.inAsync && sctx.expectedReturn && hasReturnStmt(bodyStmts)) {
-        const mutated = collectLoopMutations(bodyStmts, envIn, sctx, boundNames, true);
-        return emitEarlyReturnFoldLoop(iterExpr.code, iterExpr.type.elem, elemVarName, bodyStmts, mutated, rest, envIn, sctx, elemPat);
-      }
-      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, boundNames);
-      if (mutated.length === 0) {
-        // Still validate destructuring pattern even on a side-effect-free loop.
+      const hasEarlyRet = !loopStateVars && !sctx.inAsync && Boolean(sctx.expectedReturn) && hasReturnStmt(bodyStmts);
+      const hasBrk = hasLoopBreak(bodyStmts);
+      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, boundNames, hasEarlyRet);
+      if (!hasEarlyRet && mutated.length === 0) {
         if (elemPat) preparePattern(elemPat.pat, leanIdent(elemVarName), iterExpr.type.elem, new Map(envIn), elemPat.at, sctx);
-        // Pure side-effect-free loop has no effect on return value
         return transStmts(rest, envIn, sctx, loopStateVars);
       }
-      return emitFoldLoop(iterExpr.code, iterExpr.type.elem, elemVarName, bodyStmts, mutated, rest, envIn, sctx, loopStateVars, elemPat);
+      return emitLoopFold(iterExpr.code, iterExpr.type.elem, elemVarName, bodyStmts, mutated, rest, envIn, sctx, {
+        outerLoopState: loopStateVars,
+        elemPat,
+        hasEarlyRet,
+        hasBreak: hasBrk,
+      });
     }
 
-    // Structured `for (let i = start; i < end; i++) { ... }`
+    // Structured `for` loop: ascending/decrementing, multi-init, extra `&&` guards, break/continue/return, or prior-init `for (; cond; step)`
     if (ts.isForStatement(first)) {
-      const info = parseIndexedFor(first);
-      if (!info) {
-        return fail(first, "only structured loops 'for (let i = start; i < end; i++)' are supported");
+      const analyzed = analyzeForLoop(first);
+      if (!analyzed.ok) {
+        return fail(first, analyzed.reason);
       }
-      const bodyStmts = branchStmts(first.statement);
-      const hasEarlyRet = !loopStateVars && !sctx.inAsync && sctx.expectedReturn && hasReturnStmt(bodyStmts);
-      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([info.idxName]), Boolean(hasEarlyRet));
+      if (analyzed.kind === "prior") {
+        return emitBoundedPriorLoop(
+          first,
+          analyzed.idxName,
+          analyzed.bound,
+          analyzed.dir,
+          analyzed.headerStep,
+          analyzed.flow,
+          analyzed.bodyStmts,
+          first.condition!,
+          rest,
+          envIn,
+          sctx,
+          loopStateVars,
+        );
+      }
+      const { decls, idxName, startNode, bound, dir, bodyStmts } = analyzed;
+      const declNames = new Set<string>(decls.map((d) => (d.name as ts.Identifier).text));
+      const hasEarlyRet = !loopStateVars && !sctx.inAsync && Boolean(sctx.expectedReturn) && hasReturnStmt(bodyStmts);
+      const hasBrk = hasLoopBreak(bodyStmts);
+      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, declNames, hasEarlyRet);
       if (!hasEarlyRet && mutated.length === 0) {
         return transStmts(rest, envIn, sctx, loopStateVars);
       }
-      // Smart direct-list lowering when looping 0..xs.length or 1..xs.length and i is only used as xs[i].
-      const startLit = literalIntValue(info.startNode);
-      if (
-        !info.inclusive &&
-        (startLit === 0 || startLit === 1) &&
-        ts.isPropertyAccessExpression(info.endNode) &&
-        info.endNode.name.text === "length" &&
-        ts.isIdentifier(info.endNode.expression)
-      ) {
-        const arrName = info.endNode.expression.text;
-        const arrType = envIn.get(arrName);
-        if (arrType && isListType(arrType) && !mutated.includes(arrName) && onlyIndexedAccess(bodyStmts, arrName, info.idxName)) {
-          const elemVar = freshVar("el", envIn);
-          const listCode = startLit === 0 ? leanIdent(arrName) : `(List.drop 1 ${leanIdent(arrName)})`;
-          const subSctx = { ...sctx, indexSub: { arrName, idxName: info.idxName, elemVar, elemType: arrType.elem } };
-          if (hasEarlyRet) {
-            return emitEarlyReturnFoldLoop(listCode, arrType.elem, elemVar, bodyStmts, mutated, rest, envIn, subSctx);
+
+      // Translate `for` initializers in declaration order; extra decls are loop-invariant and scoped strictly to the loop.
+      const preEnv = new Map(envIn);
+      const extraEnvTypes = new Map<string, LeanType>();
+      const extraShadowNames: string[] = [];
+      const extraDeclInits = new Map<string, ts.Expression>();
+      const letWrappers: ((inner: string) => string)[] = [];
+      let startCode = "";
+      for (let di = 0; di < decls.length; di++) {
+        const d = decls[di]!;
+        const dName = (d.name as ts.Identifier).text;
+        const dInit = d.initializer!;
+        if (dName === idxName) {
+          const startT = transExpr(dInit, preEnv, "Int", sctx);
+          if (startT.type !== "Int") return fail(dInit, "for-loop start value must be Int");
+          const usedByLaterDecl = decls.slice(di + 1).some((later) => later.initializer && exprReferencesAny(later.initializer, new Set([idxName])));
+          if (usedByLaterDecl) {
+            preEnv.set(idxName, "Int");
+            letWrappers.push((inner) => `(let ${leanIdent(idxName)} : Int := ${startT.code}; ${inner})`);
+            startCode = leanIdent(idxName);
+          } else {
+            startCode = startT.code;
           }
-          return emitFoldLoop(listCode, arrType.elem, elemVar, bodyStmts, mutated, rest, envIn, subSctx, loopStateVars);
+        } else {
+          const annotated = annotationType(d.type, `variable '${dName}'`, d);
+          const initRaw = transExpr(dInit, preEnv, annotated, sctx);
+          if (isExceptType(initRaw.type)) {
+            return fail(dInit, "throwing calls inside for-loop initializers are not yet modelled in the Lean subset");
+          }
+          const init = annotated ? coerceExpr(initRaw, annotated, d, `variable '${dName}'`) : initRaw;
+          preEnv.set(dName, init.type);
+          extraEnvTypes.set(dName, init.type);
+          extraShadowNames.push(dName);
+          extraDeclInits.set(dName, dInit);
+          letWrappers.push((inner) => `(let ${leanIdent(dName)} : ${leanTypeCode(init.type)} := ${init.code}; ${inner})`);
         }
       }
-      const startT = transExpr(info.startNode, envIn, "Int", sctx);
-      const endT = transExpr(info.endNode, envIn, "Int", sctx);
-      if (startT.type !== "Int" || endT.type !== "Int") return fail(first, "for-loop bounds must be Int");
-      const stopCode = info.inclusive ? `(${endT.code} + 1)` : endT.code;
-      const rangeCode = `(tsRange ${startT.code} ${stopCode})`;
-      if (hasEarlyRet) {
-        return emitEarlyReturnFoldLoop(rangeCode, "Int", info.idxName, bodyStmts, mutated, rest, envIn, sctx);
+      const wrapFold =
+        letWrappers.length > 0
+          ? (inner: string): string => {
+            let acc = inner;
+            for (let wi = letWrappers.length - 1; wi >= 0; wi--) acc = letWrappers[wi]!(acc);
+            return acc;
+          }
+          : undefined;
+
+      // Smart direct-list lowering when looping ascending 0..xs.length or 1..xs.length and i is only used as xs[i].
+      const startLit = literalIntValue(startNode);
+      if (dir === "up" && !bound.inclusive && bound.extraConds.length === 0 && (startLit === 0 || startLit === 1)) {
+        let resolvedEnd: ts.Expression = bound.endNode;
+        let canSkipExtraWrap = decls.length === 1;
+        if (
+          ts.isIdentifier(bound.endNode) &&
+          extraDeclInits.has(bound.endNode.text) &&
+          decls.length === 2 &&
+          !stmtsReferenceIdent(bodyStmts, bound.endNode.text)
+        ) {
+          resolvedEnd = extraDeclInits.get(bound.endNode.text)!;
+          canSkipExtraWrap = true;
+        }
+        if (
+          canSkipExtraWrap &&
+          ts.isPropertyAccessExpression(resolvedEnd) &&
+          resolvedEnd.name.text === "length" &&
+          ts.isIdentifier(resolvedEnd.expression)
+        ) {
+          const arrName = resolvedEnd.expression.text;
+          const arrType = envIn.get(arrName);
+          if (arrType && isListType(arrType) && !mutated.includes(arrName) && onlyIndexedAccess(bodyStmts, arrName, idxName)) {
+            const elemVar = freshVar("el", envIn);
+            const listCode = startLit === 0 ? leanIdent(arrName) : `(List.drop 1 ${leanIdent(arrName)})`;
+            const subSctx = { ...sctx, indexSub: { arrName, idxName, elemVar, elemType: arrType.elem } };
+            return emitLoopFold(listCode, arrType.elem, elemVar, bodyStmts, mutated, rest, envIn, subSctx, {
+              outerLoopState: loopStateVars,
+              hasEarlyRet,
+              hasBreak: hasBrk,
+            });
+          }
+        }
       }
-      return emitFoldLoop(rangeCode, "Int", info.idxName, bodyStmts, mutated, rest, envIn, sctx, loopStateVars);
+
+      const endT = transExpr(bound.endNode, preEnv, "Int", sctx);
+      if (endT.type !== "Int") return fail(bound.endNode, "for-loop bound must be Int");
+      const rangeCode =
+        dir === "up"
+          ? `(tsRange ${startCode} ${bound.inclusive ? `(${endT.code} + 1)` : endT.code})`
+          : `(tsRangeDown ${startCode} ${bound.inclusive ? `(${endT.code} - 1)` : endT.code})`;
+      return emitLoopFold(rangeCode, "Int", idxName, bodyStmts, mutated, rest, envIn, sctx, {
+        outerLoopState: loopStateVars,
+        hasEarlyRet,
+        hasBreak: hasBrk,
+        guardExprs: bound.extraConds,
+        wrapFold,
+        bodyEnvExtras: extraEnvTypes,
+        extraShadowNames,
+      });
+    }
+
+    // Exact-bounded monotonic `while (cond) { ... }` loop
+    if (ts.isWhileStatement(first)) {
+      const analyzed = analyzeWhileLoop(first);
+      if (!analyzed.ok) {
+        return fail(first, analyzed.reason);
+      }
+      return emitBoundedPriorLoop(
+        first,
+        analyzed.idxName,
+        analyzed.bound,
+        analyzed.dir,
+        0,
+        analyzed.flow,
+        analyzed.bodyStmts,
+        first.expression,
+        rest,
+        envIn,
+        sctx,
+        loopStateVars,
+      );
     }
 
     if (ts.isIfStatement(first)) {
@@ -5532,10 +5685,11 @@ export function translateSource(
           return fail(first, "trailing empty case clause in switch is not supported");
         }
 
+        const switchCaseCtx: StmtCtx = { ...sctx, loopBreak: undefined };
         let acc: TypedExpr;
         if (defaultStmts !== undefined) {
           const dStmts = defaultBreaks || !endsInReturnOrThrow(defaultStmts) ? [...defaultStmts, ...rest] : defaultStmts;
-          acc = transStmts(dStmts, new Map(envIn), sctx, loopStateVars);
+          acc = transStmts(dStmts, new Map(envIn), switchCaseCtx, loopStateVars);
         } else if (rest.length > 0 || loopStateVars) {
           acc = transStmts(rest, new Map(envIn), sctx, loopStateVars);
         } else {
@@ -5553,7 +5707,7 @@ export function translateSource(
           });
           const condCode = conds.reduce((a, b) => `(${a} || ${b})`);
           const branchBody = g.terminatesWithBreak ? [...g.stmts, ...rest] : g.stmts;
-          const brRaw = transStmts(branchBody, new Map(envIn), sctx, loopStateVars);
+          const brRaw = transStmts(branchBody, new Map(envIn), switchCaseCtx, loopStateVars);
           const [brT, accT] = unifyBranches(brRaw, acc, first, "'switch'");
           acc = { code: `(if ${condCode} then ${brT.code} else ${accT.code})`, type: brT.type };
         }
@@ -5565,85 +5719,18 @@ export function translateSource(
     return fail(first, "unsupported statement in reproof subset");
   };
 
-  /** Emit a `List.foldl` threading an early-return `Option` slot alongside `mutated` vars. */
-  const emitEarlyReturnFoldLoop = (
-    listCode: string,
-    elemType: LeanType,
-    elemVarName: string,
-    bodyStmts: readonly ts.Statement[],
-    mutated: string[],
-    rest: readonly ts.Statement[],
-    envIn: Map<string, LeanType>,
-    sctx: StmtCtx,
-    elemPat?: { pat: ts.BindingName; at: ts.Node },
-  ): TypedExpr => {
-    const retType = sctx.expectedReturn!;
-    const restIsNullReturn =
-      rest.length === 1 &&
-      ts.isReturnStatement(rest[0]!) &&
-      rest[0]!.expression !== undefined &&
-      (rest[0]!.expression.kind === ts.SyntaxKind.NullKeyword ||
-        (ts.isIdentifier(rest[0]!.expression) && rest[0]!.expression.text === "undefined"));
-    const directOption = isOptionType(retType) && restIsNullReturn && !hasNullishReturn(bodyStmts);
-    const retSlotType = directOption ? retType : optionType(retType);
-    const retVar = freshVar("retOpt", envIn);
-    const stateVars = [retVar, ...mutated];
-    const stateTypes = [retSlotType, ...mutated.map((v) => envIn.get(v)!)];
-    let stateType = stateTypes[stateTypes.length - 1]!;
-    for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
-    const initState = tupleExpr(["none", ...mutated.map((v) => leanIdent(v))]);
-
-    const bodyEnv = new Map(envIn);
-    bodyEnv.set(retVar, retSlotType);
-    bodyEnv.set(elemVarName, elemType);
-    const freshArrs = new Set<string>();
-    const patWrap = elemPat ? preparePattern(elemPat.pat, leanIdent(elemVarName), elemType, bodyEnv, elemPat.at, sctx, freshArrs) : undefined;
-    const bodySctx = shadowLoopBindings(sctx, elemPat ? elemPat.pat : undefined, elemVarName, freshArrs);
-    const accVar = freshVar("acc", bodyEnv);
-    const bodyRes = transStmts(
-      bodyStmts,
-      bodyEnv,
-      { ...bodySctx, earlyReturn: { retVar, retType, directOption } },
-      stateVars,
-    );
-    let stepBody = patWrap ? patWrap(bodyRes.code) : bodyRes.code;
-    for (let i = stateVars.length - 1; i >= 0; i--) {
-      const v = stateVars[i]!;
-      const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
-      stepBody = `(let ${leanIdent(v)} : ${leanTypeCode(stateTypes[i]!)} := ${proj}; ${stepBody})`;
-    }
-    const retProj = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
-    const guardedStep = `(match ${retProj} with | some _ => ${accVar} | none => ${stepBody})`;
-    const foldCode = `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${leanIdent(elemVarName)} : ${leanTypeCode(elemType)}) => ${guardedStep}) ${initState} ${listCode})`;
-
-    if (directOption && mutated.length === 0) {
-      return { code: foldCode, type: retType };
-    }
-    const resVar = freshVar("loopRes", envIn);
-    const afterEnv = new Map(envIn);
-    afterEnv.set(retVar, retSlotType);
-    const fallback = transStmts(rest, afterEnv, sctx, undefined);
-    const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
-    let afterCode = directOption
-      ? `(match ${retValProj} with | some r => some r | none => ${fallback.code})`
-      : `(match ${retValProj} with | some r => r | none => ${fallback.code})`;
-    for (let i = mutated.length - 1; i >= 0; i--) {
-      const v = mutated[i]!;
-      const proj = tupleProj(resVar, i + 1, stateVars.length);
-      afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
-    }
-    return { code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`, type: retType };
-  };
-
   /** Remove shadowed loop-bound variable names from `sctx` metadata for a loop body. */
   const shadowLoopBindings = (
     sctx: StmtCtx,
     pat: ts.BindingName | undefined,
     elemVarName: string,
     freshArrs: Set<string>,
+    extraNames?: readonly string[],
+    bindElem = true,
   ): StmtCtx => {
-    const names = new Set<string>([elemVarName]);
+    const names = new Set<string>(bindElem ? [elemVarName] : []);
     if (pat) collectBindingNames(pat, names);
+    if (extraNames) for (const n of extraNames) names.add(n);
     const nextMutVars = new Set(sctx.mutVars);
     const nextMutArrays = new Set(sctx.mutArrays);
     const nextStaticMaps = new Map(sctx.localStaticMaps ?? []);
@@ -5664,11 +5751,26 @@ export function translateSource(
       localStaticMaps: nextStaticMaps,
       localStaticRecords: nextStaticRecords,
       protoFreeStrings: nextProtoFree,
+      loopBreak: undefined,
+      loopContinueStep: undefined,
     };
   };
 
-  /** Emit a `List.foldl` threading `mutated` state variables over `listCode`. */
-  const emitFoldLoop = (
+  interface LoopFoldOpts {
+    outerLoopState?: string[];
+    elemPat?: { pat: ts.BindingName; at: ts.Node };
+    hasEarlyRet?: boolean;
+    hasBreak?: boolean;
+    guardExprs?: readonly ts.Expression[];
+    wrapFold?: (foldCode: string) => string;
+    bodyEnvExtras?: Map<string, LeanType>;
+    extraShadowNames?: readonly string[];
+    bindElemInBody?: boolean;
+    continueStep?: { varName: string; delta: 1 | -1 };
+  }
+
+  /** Unified `List.foldl` emitter supporting plain loops, `break`, `continue`, early `return`, and extra `&&` guards. */
+  const emitLoopFold = (
     listCode: string,
     elemType: LeanType,
     elemVarName: string,
@@ -5677,50 +5779,285 @@ export function translateSource(
     rest: readonly ts.Statement[],
     envIn: Map<string, LeanType>,
     sctx: StmtCtx,
-    outerLoopState?: string[],
-    elemPat?: { pat: ts.BindingName; at: ts.Node },
+    opts: LoopFoldOpts = {},
   ): TypedExpr => {
-    const bodyEnv = new Map(envIn);
-    bodyEnv.set(elemVarName, elemType);
-    const freshArrs = new Set<string>();
-    const patWrap = elemPat ? preparePattern(elemPat.pat, leanIdent(elemVarName), elemType, bodyEnv, elemPat.at, sctx, freshArrs) : undefined;
-    const bodySctx = shadowLoopBindings(sctx, elemPat ? elemPat.pat : undefined, elemVarName, freshArrs);
-    const bodyResult = transStmts(bodyStmts, bodyEnv, bodySctx, mutated);
-    const wrappedBody = patWrap ? patWrap(bodyResult.code) : bodyResult.code;
+    const {
+      outerLoopState,
+      elemPat,
+      hasEarlyRet = false,
+      hasBreak = false,
+      guardExprs = [],
+      wrapFold,
+      bodyEnvExtras,
+      extraShadowNames,
+      bindElemInBody = true,
+      continueStep,
+    } = opts;
+    const effectiveBreak = hasBreak || guardExprs.length > 0;
     const elemLean = leanIdent(elemVarName);
-    const afterLoop = transStmts(rest, envIn, sctx, outerLoopState);
+    const applyWrap = (code: string): string => (wrapFold ? wrapFold(code) : code);
 
-    if (mutated.length === 1) {
-      const v = mutated[0]!;
-      const vt = envIn.get(v)!;
-      const vl = leanIdent(v);
-      const foldCode = `(List.foldl (fun (${vl} : ${leanTypeCode(vt)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${wrappedBody}) ${vl} ${listCode})`;
+    const bodyEnv = new Map(envIn);
+    if (bodyEnvExtras) {
+      for (const [k, v] of bodyEnvExtras) bodyEnv.set(k, v);
+    }
+    if (bindElemInBody) bodyEnv.set(elemVarName, elemType);
+    const freshArrs = new Set<string>();
+    const patWrap = elemPat ? preparePattern(elemPat.pat, elemLean, elemType, bodyEnv, elemPat.at, sctx, freshArrs) : undefined;
+    const baseBodySctx = shadowLoopBindings(sctx, elemPat ? elemPat.pat : undefined, elemVarName, freshArrs, extraShadowNames, bindElemInBody);
+
+    const wrapGuard = (innerCode: string, stateVars: string[], bodySctx: StmtCtx): string => {
+      if (guardExprs.length === 0) return innerCode;
+      const breakTuple = emitLoopStateTuple(bodyEnv, bodySctx, stateVars, "break");
+      let code = innerCode;
+      for (let gi = guardExprs.length - 1; gi >= 0; gi--) {
+        const gExpr = guardExprs[gi]!;
+        const gRaw = transExpr(gExpr, bodyEnv, "Bool", bodySctx);
+        if (isExceptType(gRaw.type)) {
+          return fail(gExpr, "throwing calls inside loop conditions are not yet modelled in the Lean subset");
+        }
+        const gCode = toJsBool(gRaw.code, gRaw.type, bodyEnv, gExpr, "loop condition", false);
+        code = `(if ${gCode} then ${code} else ${breakTuple.code})`;
+      }
+      return code;
+    };
+
+    // ---- Fast-path: neither early return nor break (preserves exact Lean output for existing loops) ----
+    if (!hasEarlyRet && !effectiveBreak) {
+      const bodySctx: StmtCtx = continueStep ? { ...baseBodySctx, loopContinueStep: continueStep } : baseBodySctx;
+      const bodyResult = transStmts(bodyStmts, bodyEnv, bodySctx, mutated);
+      const wrappedBody = patWrap ? patWrap(bodyResult.code) : bodyResult.code;
+      const afterLoop = transStmts(rest, envIn, sctx, outerLoopState);
+
+      if (mutated.length === 1) {
+        const v = mutated[0]!;
+        const vt = envIn.get(v)!;
+        const vl = leanIdent(v);
+        const foldCode = applyWrap(
+          `(List.foldl (fun (${vl} : ${leanTypeCode(vt)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${wrappedBody}) ${vl} ${listCode})`,
+        );
+        return {
+          code: `(let ${vl} : ${leanTypeCode(vt)} := ${foldCode}; ${afterLoop.code})`,
+          type: afterLoop.type,
+        };
+      }
+
+      const stateTypes = mutated.map((v) => envIn.get(v)!);
+      let stateType = stateTypes[stateTypes.length - 1]!;
+      for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
+      const initTuple = tupleExpr(mutated.map((v) => leanIdent(v)));
+      const accVar = freshVar("loopAcc", bodyEnv);
+      const resVar = freshVar("loopRes", envIn);
+      let unpackedBody = wrappedBody;
+      let unpackedAfter = afterLoop.code;
+      for (let i = mutated.length - 1; i >= 0; i--) {
+        const vl = leanIdent(mutated[i]!);
+        const vt = leanTypeCode(stateTypes[i]!);
+        unpackedBody = `(let ${vl} : ${vt} := ${tupleProj(accVar, i, mutated.length)}; ${unpackedBody})`;
+        unpackedAfter = `(let ${vl} : ${vt} := ${tupleProj(resVar, i, mutated.length)}; ${unpackedAfter})`;
+      }
+      const foldCode = applyWrap(
+        `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${unpackedBody}) ${initTuple} ${listCode})`,
+      );
       return {
-        code: `(let ${vl} : ${leanTypeCode(vt)} := ${foldCode}; ${afterLoop.code})`,
+        code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${unpackedAfter})`,
         type: afterLoop.type,
       };
     }
 
-    // Multiple mutated state variables: pack into a Lean tuple.
-    const stateTypes = mutated.map((v) => envIn.get(v)!);
+    // ---- General path: break and/or early return ----
+    const stateVars: string[] = [];
+    const stateTypes: LeanType[] = [];
+    const initSlots: string[] = [];
+
+    let retVar: string | undefined;
+    let retType: LeanType | undefined;
+    let directOption = false;
+    let retSlotType: LeanType | undefined;
+    if (hasEarlyRet) {
+      retType = sctx.expectedReturn!;
+      const restIsNullReturn =
+        rest.length === 1 &&
+        ts.isReturnStatement(rest[0]!) &&
+        rest[0]!.expression !== undefined &&
+        (rest[0]!.expression.kind === ts.SyntaxKind.NullKeyword ||
+          (ts.isIdentifier(rest[0]!.expression) && rest[0]!.expression.text === "undefined"));
+      directOption = isOptionType(retType) && restIsNullReturn && !hasNullishReturn(bodyStmts);
+      retSlotType = directOption ? retType : optionType(retType);
+      retVar = freshVar("retOpt", bodyEnv);
+      bodyEnv.set(retVar, retSlotType);
+      stateVars.push(retVar);
+      stateTypes.push(retSlotType);
+      initSlots.push("none");
+    }
+
+    let brkVar: string | undefined;
+    const brkIdx = stateVars.length;
+    if (effectiveBreak) {
+      brkVar = freshVar("brk", bodyEnv);
+      bodyEnv.set(brkVar, "Bool");
+      stateVars.push(brkVar);
+      stateTypes.push("Bool");
+      initSlots.push("false");
+    }
+
+    const mutStartIdx = stateVars.length;
+    for (const v of mutated) {
+      stateVars.push(v);
+      stateTypes.push(envIn.get(v)!);
+      initSlots.push(leanIdent(v));
+    }
+
     let stateType = stateTypes[stateTypes.length - 1]!;
     for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
-    const initTuple = tupleExpr(mutated.map((v) => leanIdent(v)));
-    const accVar = freshVar("loopAcc", bodyEnv);
-    const resVar = freshVar("loopRes", envIn);
-    let unpackedBody = wrappedBody;
-    let unpackedAfter = afterLoop.code;
-    for (let i = mutated.length - 1; i >= 0; i--) {
-      const vl = leanIdent(mutated[i]!);
-      const vt = leanTypeCode(stateTypes[i]!);
-      unpackedBody = `(let ${vl} : ${vt} := ${tupleProj(accVar, i, mutated.length)}; ${unpackedBody})`;
-      unpackedAfter = `(let ${vl} : ${vt} := ${tupleProj(resVar, i, mutated.length)}; ${unpackedAfter})`;
+    const initState = tupleExpr(initSlots);
+
+    const accVar = freshVar("acc", bodyEnv);
+    const bodySctx: StmtCtx = {
+      ...baseBodySctx,
+      earlyReturn: hasEarlyRet ? { retVar: retVar!, retType: retType!, directOption } : undefined,
+      loopBreak: effectiveBreak ? { brkVar: brkVar! } : undefined,
+      loopContinueStep: continueStep,
+    };
+    const bodyRes = transStmts(bodyStmts, bodyEnv, bodySctx, stateVars);
+    let stepBody = wrapGuard(bodyRes.code, stateVars, bodySctx);
+    if (patWrap) stepBody = patWrap(stepBody);
+    for (let i = stateVars.length - 1; i >= mutStartIdx; i--) {
+      const v = stateVars[i]!;
+      const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
+      stepBody = `(let ${leanIdent(v)} : ${leanTypeCode(stateTypes[i]!)} := ${proj}; ${stepBody})`;
     }
-    const foldCode = `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${unpackedBody}) ${initTuple} ${listCode})`;
+    if (hasEarlyRet && !effectiveBreak) {
+      // Preserve exact existing early-return step shape when there is no break slot.
+      const retProj0 = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
+      stepBody = `(let ${leanIdent(retVar!)} : ${leanTypeCode(retSlotType!)} := ${retProj0}; ${stepBody})`;
+    }
+
+    let guardedStep = stepBody;
+    if (effectiveBreak) {
+      const brkProj = stateVars.length === 1 ? accVar : tupleProj(accVar, brkIdx, stateVars.length);
+      guardedStep = `(if ${brkProj} then ${accVar} else ${guardedStep})`;
+    }
+    if (hasEarlyRet) {
+      const retProj = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
+      guardedStep = `(match ${retProj} with | some _ => ${accVar} | none => ${guardedStep})`;
+    }
+
+    const foldCode = applyWrap(
+      `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${guardedStep}) ${initState} ${listCode})`,
+    );
+
+    if (hasEarlyRet) {
+      if (directOption && !effectiveBreak && mutated.length === 0) {
+        return { code: foldCode, type: retType! };
+      }
+      const resVar = freshVar("loopRes", envIn);
+      const afterEnv = new Map(envIn);
+      afterEnv.set(retVar!, retSlotType!);
+      const fallback = transStmts(rest, afterEnv, sctx, undefined);
+      const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
+      let afterCode = directOption
+        ? `(match ${retValProj} with | some r => some r | none => ${fallback.code})`
+        : `(match ${retValProj} with | some r => r | none => ${fallback.code})`;
+      for (let i = mutated.length - 1; i >= 0; i--) {
+        const v = mutated[i]!;
+        const proj = tupleProj(resVar, mutStartIdx + i, stateVars.length);
+        afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
+      }
+      return { code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`, type: retType! };
+    }
+
+    // Break-only (no early return): unpack mutated variables and continue with `rest` (supports nested loops via `outerLoopState`).
+    const resVar = freshVar("loopRes", envIn);
+    const afterLoop = transStmts(rest, envIn, sctx, outerLoopState);
+    let afterCode = afterLoop.code;
+    for (let i = mutated.length - 1; i >= 0; i--) {
+      const v = mutated[i]!;
+      const proj = tupleProj(resVar, mutStartIdx + i, stateVars.length);
+      afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
+    }
     return {
-      code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${unpackedAfter})`,
+      code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`,
       type: afterLoop.type,
     };
+  };
+
+  /** Lower an exact-bounded monotonic `while` or prior-init `for (; cond; step)` loop cleanly to `List.foldl`. */
+  const emitBoundedPriorLoop = (
+    stmt: ts.Statement,
+    idxName: string,
+    bound: BoundCondInfo,
+    dir: LoopDir,
+    headerStep: 0 | 1,
+    flow: CounterFlowOk,
+    bodyStmts: ts.Statement[],
+    fullCondExpr: ts.Expression,
+    rest: readonly ts.Statement[],
+    envIn: Map<string, LeanType>,
+    sctx: StmtCtx,
+    loopStateVars?: string[],
+  ): TypedExpr => {
+    const idxType = envIn.get(idxName);
+    if (idxType !== "Int") {
+      return fail(stmt, `loop counter '${idxName}' must be Int (got ${idxType ? leanTypeCode(idxType) : "unknown"})`);
+    }
+    if (!sctx.mutVars.has(idxName)) {
+      return fail(stmt, `loop counter '${idxName}' must be a mutable 'let' variable or parameter`);
+    }
+    const endT = transExpr(bound.endNode, envIn, "Int", sctx);
+    if (endT.type !== "Int") return fail(bound.endNode, "loop bound must be Int");
+    const rangeCode =
+      dir === "up"
+        ? `(tsRange ${leanIdent(idxName)} ${bound.inclusive ? `(${endT.code} + 1)` : endT.code})`
+        : `(tsRangeDown ${leanIdent(idxName)} ${bound.inclusive ? `(${endT.code} - 1)` : endT.code})`;
+    const hasEarlyRet = !loopStateVars && !sctx.inAsync && Boolean(sctx.expectedReturn) && hasReturnStmt(bodyStmts);
+    const idxUsedAfter = stmtsReferenceIdent(rest, idxName) || Boolean(loopStateVars?.includes(idxName));
+
+    // Fast-path: unit-step loop where counter is dead after the loop -> identical Lean shape to `for (let i = ...; ...; i++/i--)`.
+    if (headerStep === 0 && flow.isTrailingUnitStep && !idxUsedAfter) {
+      const effectiveBody = bodyStmts.slice(0, -1);
+      const mutated = collectLoopMutations(effectiveBody, envIn, sctx, new Set([idxName]), hasEarlyRet);
+      if (!hasEarlyRet && mutated.length === 0) return transStmts(rest, envIn, sctx, loopStateVars);
+      return emitLoopFold(rangeCode, "Int", idxName, effectiveBody, mutated, rest, envIn, sctx, {
+        outerLoopState: loopStateVars,
+        hasEarlyRet,
+        hasBreak: hasLoopBreak(effectiveBody),
+        guardExprs: bound.extraConds,
+        bindElemInBody: true,
+      });
+    }
+    if (headerStep === 1 && !flow.mutatedInBody && !idxUsedAfter) {
+      const mutated = collectLoopMutations(bodyStmts, envIn, sctx, new Set([idxName]), hasEarlyRet);
+      if (!hasEarlyRet && mutated.length === 0) return transStmts(rest, envIn, sctx, loopStateVars);
+      return emitLoopFold(rangeCode, "Int", idxName, bodyStmts, mutated, rest, envIn, sctx, {
+        outerLoopState: loopStateVars,
+        hasEarlyRet,
+        hasBreak: hasLoopBreak(bodyStmts),
+        guardExprs: bound.extraConds,
+        bindElemInBody: true,
+      });
+    }
+
+    // General monotonic path: thread `idxName` in loop state over the exact iteration-budget list.
+    const mutatedSet = new Set(collectLoopMutations(bodyStmts, envIn, sctx, new Set(), hasEarlyRet));
+    if (headerStep === 1 || flow.mutatedInBody) mutatedSet.add(idxName);
+    const mutated = [...mutatedSet].sort();
+    if (!hasEarlyRet && mutated.length === 0) return transStmts(rest, envIn, sctx, loopStateVars);
+    const stepVar = freshVar("step", envIn);
+    const continueStep = headerStep === 1 ? { varName: idxName, delta: (dir === "up" ? 1 : -1) as 1 | -1 } : undefined;
+    // When every continuing step advances `idxName` by exactly ±1 at the end (no multi-step jumps),
+    // the range budget already enforces the bound comparison on every non-broken step, so only `extraConds` need re-checking.
+    const exactUnitAligned = (headerStep === 0 && flow.isTrailingUnitStep) || (headerStep === 1 && !flow.mutatedInBody);
+    const guardExprs = exactUnitAligned ? bound.extraConds : [fullCondExpr];
+    const hasBrk = hasLoopBreak(bodyStmts) || guardExprs.length > 0;
+    return emitLoopFold(rangeCode, "Int", stepVar, bodyStmts, mutated, rest, envIn, sctx, {
+      outerLoopState: loopStateVars,
+      hasEarlyRet,
+      hasBreak: hasBrk,
+      guardExprs,
+      bindElemInBody: false,
+      continueStep,
+    });
   };
 
   // ---- translate top-level literal tables (globals) -------------------------
@@ -5896,8 +6233,12 @@ export function translateSource(
     if (sig.isVoidEffect) {
       env.set(WORLD_VAR, WORLD_TYPE);
     }
+    const plainFnParams = new Set<string>();
+    for (const pNode of sig.paramNodes) {
+      if (ts.isIdentifier(pNode.name)) plainFnParams.add(pNode.name.text);
+    }
     const fnCtx: StmtCtx = {
-      mutVars: new Set(),
+      mutVars: collectReassignedParams(fn.body, plainFnParams),
       mutArrays: new Set(),
       inAsync: fn.isAsync,
       inVoidEffect: sig.isVoidEffect,
