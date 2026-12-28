@@ -127,27 +127,16 @@ export async function auditChangedPair(
   }
 
   if (pair.changeKind === "added") {
-    if (pair.exported) {
-      const summary = `new exported function '${pair.displayName}' added (no baseline implementation to prove equivalence against)`;
-      return {
-        file: pair.file,
-        name,
-        displayName: pair.displayName,
-        changeKind: pair.changeKind,
-        exported: true,
-        verdict: "semantic-change",
-        fuzz: { status: "skipped", tried: 0 },
-        counterexample: { source: "api-change", summary },
-        reasons: [],
-        summary,
-      };
-    }
+    const construct = pair.exported ? "added exported function" : "added function";
+    const message = pair.exported
+      ? `newly added exported function '${pair.displayName}' (no prior version to compare; verify callers and public API surface via tests)`
+      : `new non-exported function '${pair.displayName}' has no baseline implementation or modified in-file caller`;
     const reasons: UnverifiedReason[] = [
       {
         side: "after",
         category: "dependency",
-        construct: "added function",
-        message: `new non-exported function '${pair.displayName}' has no baseline implementation or modified in-file caller`,
+        construct,
+        message,
       },
     ];
     return {
@@ -155,11 +144,11 @@ export async function auditChangedPair(
       name,
       displayName: pair.displayName,
       changeKind: pair.changeKind,
-      exported: false,
+      exported: pair.exported,
       verdict: "unverified",
       fuzz: { status: "skipped", tried: 0 },
       reasons,
-      summary: reasons[0]!.message,
+      summary: message,
     };
   }
 

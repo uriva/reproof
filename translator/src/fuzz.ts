@@ -670,42 +670,194 @@ async function runOne(
   return { kind: "sync", value: res };
 }
 
-function deepEqualJs(a: unknown, b: unknown, depth = 0): boolean {
-  if (depth > 8) return true;
-  if (Object.is(a, b)) return true;
-  if (typeof a === "function" && typeof b === "function") return a.toString() === b.toString();
-  if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
-  if (typeof a === "number" && typeof b === "number" && a === 0 && b === 0) return true;
-  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
-  if (Array.isArray(a) !== Array.isArray(b)) return false;
-  if (Array.isArray(a) && Array.isArray(b)) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      if ((i in a) !== (i in b)) return false;
-      if (i in a && !deepEqualJs(a[i], b[i], depth + 1)) return false;
+interface ClosureProbe {
+  label: string;
+  makeArgs: () => unknown[];
+}
+
+interface CompareBudget {
+  remainingFnProbes: number;
+  extraTried: number;
+}
+
+type CompareResult =
+  | { equal: true }
+  | { equal: false; detailLabel?: string; before?: string; after?: string };
+
+const MAX_CLOSURE_PROBES_PER_ENTRY = 120;
+
+function makeDecoratorProbe(): ClosureProbe {
+  return {
+    label: "({ constructor: { name: 'Demo' } }, 'handle', { value: fn })",
+    makeArgs: () => [
+      { constructor: { name: "Demo" } },
+      "handle",
+      {
+        value: function handle() {
+          return 0;
+        },
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      },
+    ],
+  };
+}
+
+function buildReturnedFnProbes(arity: number): ClosureProbe[] {
+  if (arity <= 0) {
+    return [
+      { label: "()", makeArgs: () => [] },
+      { label: "(0)", makeArgs: () => [0] },
+      { label: "(1)", makeArgs: () => [1] },
+      { label: "(-1)", makeArgs: () => [-1] },
+      { label: "('a')", makeArgs: () => ["a"] },
+      { label: "(undefined)", makeArgs: () => [undefined] },
+      { label: "(null)", makeArgs: () => [null] },
+      { label: "(1, 2)", makeArgs: () => [1, 2] },
+      makeDecoratorProbe(),
+    ];
+  }
+  if (arity === 1) {
+    return [
+      { label: "(0)", makeArgs: () => [0] },
+      { label: "(1)", makeArgs: () => [1] },
+      { label: "(-1)", makeArgs: () => [-1] },
+      { label: "('')", makeArgs: () => [""] },
+      { label: "('a')", makeArgs: () => ["a"] },
+      { label: "(true)", makeArgs: () => [true] },
+      { label: "(false)", makeArgs: () => [false] },
+      { label: "(undefined)", makeArgs: () => [undefined] },
+      { label: "(null)", makeArgs: () => [null] },
+      { label: "([1, 2])", makeArgs: () => [[1, 2]] },
+      { label: "({ a: 1 })", makeArgs: () => [{ a: 1 }] },
+    ];
+  }
+  if (arity === 2) {
+    return [
+      { label: "(0, 0)", makeArgs: () => [0, 0] },
+      { label: "(1, 2)", makeArgs: () => [1, 2] },
+      { label: "(-1, 3)", makeArgs: () => [-1, 3] },
+      { label: "(1)", makeArgs: () => [1] },
+      { label: "('a', 'b')", makeArgs: () => ["a", "b"] },
+      { label: "(undefined, undefined)", makeArgs: () => [undefined, undefined] },
+      { label: "(null, null)", makeArgs: () => [null, null] },
+      { label: "({ a: 1 }, 'k')", makeArgs: () => [{ a: 1 }, "k"] },
+    ];
+  }
+  return [
+    makeDecoratorProbe(),
+    { label: "(0, 1, 2)", makeArgs: () => [0, 1, 2] },
+    { label: "('a', 'b', 'c')", makeArgs: () => ["a", "b", "c"] },
+    { label: "(undefined, undefined, undefined)", makeArgs: () => [undefined, undefined, undefined] },
+    { label: "(null, null, null)", makeArgs: () => [null, null, null] },
+  ];
+}
+
+async function compareValuesAsync(
+  ctxA: vm.Context,
+  ctxB: vm.Context,
+  a: unknown,
+  b: unknown,
+  timeoutMs: number,
+  budget: CompareBudget,
+  depth = 0,
+  fnDepth = 0,
+): Promise<CompareResult> {
+  if (depth > 8) return { equal: true };
+  if (Object.is(a, b)) return { equal: true };
+  if (typeof a === "function" && typeof b === "function") {
+    // Never compare functions by `.toString()` — probe both closures behaviorally
+    // on deterministic synthetic inputs instead. When the probe budget or nesting
+    // depth is exhausted, stay sound by not emitting a false discrepancy.
+    if (fnDepth >= 1 || budget.remainingFnProbes <= 0) return { equal: true };
+    const arity = Math.max(a.length, b.length);
+    for (const probe of buildReturnedFnProbes(arity)) {
+      if (budget.remainingFnProbes <= 0) break;
+      budget.remainingFnProbes -= 1;
+      budget.extraTried += 1;
+      const argsA = probe.makeArgs();
+      const argsB = probe.makeArgs();
+      const resA = await runOne(ctxA, a as (...args: unknown[]) => unknown, argsA, undefined, timeoutMs);
+      const resB = await runOne(ctxB, b as (...args: unknown[]) => unknown, argsB, undefined, timeoutMs);
+      const resCmp = await compareOutcomesAsync(ctxA, ctxB, resA, resB, timeoutMs, budget, fnDepth + 1);
+      if (!resCmp.equal) {
+        return {
+          equal: false,
+          detailLabel: resCmp.detailLabel ? `${probe.label} -> ${resCmp.detailLabel}` : probe.label,
+          before: resCmp.before ?? formatOutcome(resA),
+          after: resCmp.after ?? formatOutcome(resB),
+        };
+      }
+      if (resA.kind === "timeout") break;
+      if (resA.kind === "sync" || resA.kind === "promise-ok") {
+        // Check observable in-place mutations on mutable probe arguments (e.g., decorators).
+        const argCmp = await compareValuesAsync(ctxA, ctxB, argsA, argsB, timeoutMs, budget, 0, fnDepth + 1);
+        if (!argCmp.equal) {
+          return {
+            equal: false,
+            detailLabel: `${probe.label} [mutated args]`,
+            before: formatVal(argsA),
+            after: formatVal(argsB),
+          };
+        }
+      }
     }
-    return true;
+    return { equal: true };
+  }
+  if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return { equal: true };
+  if (typeof a === "number" && typeof b === "number" && a === 0 && b === 0) return { equal: true };
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return { equal: false };
+  if (Array.isArray(a) !== Array.isArray(b)) return { equal: false };
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return { equal: false };
+    for (let i = 0; i < a.length; i++) {
+      if ((i in a) !== (i in b)) return { equal: false };
+      if (i in a) {
+        const cmp = await compareValuesAsync(ctxA, ctxB, a[i], b[i], timeoutMs, budget, depth + 1, fnDepth);
+        if (!cmp.equal) return cmp;
+      }
+    }
+    return { equal: true };
   }
   // Compare plain thenables or plain objects by own enumerable keys
   const ka = Object.keys(a as Record<string, unknown>);
   const kb = Object.keys(b as Record<string, unknown>);
-  if (ka.length !== kb.length) return false;
+  if (ka.length !== kb.length) return { equal: false };
   for (const k of ka) {
-    if (!(k in (b as Record<string, unknown>))) return false;
-    if (!deepEqualJs((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth + 1)) return false;
+    if (!(k in (b as Record<string, unknown>))) return { equal: false };
+    const cmp = await compareValuesAsync(
+      ctxA,
+      ctxB,
+      (a as Record<string, unknown>)[k],
+      (b as Record<string, unknown>)[k],
+      timeoutMs,
+      budget,
+      depth + 1,
+      fnDepth,
+    );
+    if (!cmp.equal) return cmp;
   }
-  return true;
+  return { equal: true };
 }
 
-function outcomesEqual(a: Outcome, b: Outcome): boolean {
-  if (a.kind !== b.kind) return false;
-  if (a.kind === "timeout") return true;
+async function compareOutcomesAsync(
+  ctxA: vm.Context,
+  ctxB: vm.Context,
+  a: Outcome,
+  b: Outcome,
+  timeoutMs: number,
+  budget: CompareBudget,
+  fnDepth = 0,
+): Promise<CompareResult> {
+  if (a.kind !== b.kind) return { equal: false };
+  if (a.kind === "timeout") return { equal: true };
   if (a.kind === "throw" || a.kind === "promise-err") {
-    if (a.errorName !== b.errorName) return false;
-    if (a.isPrimitiveError || b.isPrimitiveError) return a.errorMessage === b.errorMessage;
-    return true;
+    if (a.errorName !== b.errorName) return { equal: false };
+    if (a.isPrimitiveError || b.isPrimitiveError) return { equal: a.errorMessage === b.errorMessage };
+    return { equal: true };
   }
-  return deepEqualJs(a.value, b.value);
+  return compareValuesAsync(ctxA, ctxB, a.value, b.value, timeoutMs, budget, 0, fnDepth);
 }
 
 function formatOutcome(o: Outcome): string {
@@ -720,13 +872,14 @@ function formatOutcome(o: Outcome): string {
   return o.kind === "promise-ok" ? `Promise<${v}>` : v;
 }
 
-function formatVal(v: unknown): string {
+function formatVal(v: unknown, depth = 0): string {
+  if (depth > 6) return "…";
   if (typeof v === "number") return Object.is(v, -0) ? "-0" : String(v);
   if (typeof v === "function") return "[Function]";
   if (Array.isArray(v)) {
     const items: string[] = [];
     for (let i = 0; i < Math.min(v.length, 12); i++) {
-      items.push(i in v ? formatVal(v[i]) : "<empty>");
+      items.push(i in v ? formatVal(v[i], depth + 1) : "<empty>");
     }
     if (v.length > 12) items.push(`…(+${v.length - 12})`);
     return `[${items.join(", ")}]`;
@@ -734,7 +887,7 @@ function formatVal(v: unknown): string {
   if (v !== null && typeof v === "object") {
     try {
       const entries = Object.entries(v as Record<string, unknown>).slice(0, 12);
-      const parts = entries.map(([k, val]) => `${k}: ${formatVal(val)}`);
+      const parts = entries.map(([k, val]) => `${k}: ${formatVal(val, depth + 1)}`);
       return `{ ${parts.join(", ")} }`;
     } catch {
       return String(v);
@@ -835,24 +988,27 @@ export async function fuzzSourcePair(
     const probes = buildProbes(sigHints);
 
     let tried = 0;
+    const budget: CompareBudget = { remainingFnProbes: MAX_CLOSURE_PROBES_PER_ENTRY, extraTried: 0 };
     for (const probe of probes) {
       tried += 1;
       const outA = await runOne(ctxA, fnA as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), timeoutMs);
       const outB = await runOne(ctxB, fnB as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), timeoutMs);
-      if (!outcomesEqual(outA, outB)) {
+      const cmp = await compareOutcomesAsync(ctxA, ctxB, outA, outB, timeoutMs, budget);
+      if (!cmp.equal) {
+        const totalTried = tried + budget.extraTried;
         return {
           ok: false,
-          tried,
+          tried: totalTried,
           discrepancy: {
-            label: `${entry}${probe.label}`,
-            before: formatOutcome(outA),
-            after: formatOutcome(outB),
-            tried,
+            label: cmp.detailLabel ? `${entry}${probe.label} -> ${cmp.detailLabel}` : `${entry}${probe.label}`,
+            before: cmp.before ?? formatOutcome(outA),
+            after: cmp.after ?? formatOutcome(outB),
+            tried: totalTried,
           },
         };
       }
     }
-    return { ok: true, tried };
+    return { ok: true, tried: tried + budget.extraTried };
   } finally {
     sandboxA.cleanup();
     sandboxB.cleanup();

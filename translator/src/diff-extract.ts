@@ -345,7 +345,7 @@ export function extractCallables(sourceText: string, fileName: string): Callable
             normalizedTokens: scanNormalizedTokens(member.getText(sf)),
             bodyTokens: scanNormalizedTokens(member.body.getText(sf)),
             signatureKey: signatureKeyOf(member.parameters, member.type, sf),
-            referencedIds: collectReferencedIds(member),
+            referencedIds: collectReferencedIds(member, undefined, undefined, clsName),
           });
         } else if (ts.isGetAccessorDeclaration(member) && member.body && ts.isIdentifier(member.name)) {
           const gName = member.name.text;
@@ -360,7 +360,7 @@ export function extractCallables(sourceText: string, fileName: string): Callable
             normalizedTokens: scanNormalizedTokens(member.getText(sf)),
             bodyTokens: scanNormalizedTokens(member.body.getText(sf)),
             signatureKey: signatureKeyOf([], member.type, sf),
-            referencedIds: collectReferencedIds(member),
+            referencedIds: collectReferencedIds(member, undefined, undefined, clsName),
           });
         } else if (
           ts.isPropertyDeclaration(member) &&
@@ -380,7 +380,7 @@ export function extractCallables(sourceText: string, fileName: string): Callable
             normalizedTokens: scanNormalizedTokens(member.getText(sf)),
             bodyTokens: scanNormalizedTokens(member.initializer.body.getText(sf)),
             signatureKey: signatureKeyOf(member.initializer.parameters, member.initializer.type, sf),
-            referencedIds: collectReferencedIds(member),
+            referencedIds: collectReferencedIds(member, undefined, undefined, clsName),
           });
         }
       }
@@ -389,42 +389,145 @@ export function extractCallables(sourceText: string, fileName: string): Callable
   return units;
 }
 
-function collectTopLevelNonFnTokens(sourceText: string, fileName: string): Map<string, string[]> {
+interface NonFnDeclInfo {
+  tokens: string[];
+  referencedIds: Set<string>;
+  classFieldOwner?: string;
+}
+
+function propMemberName(name: ts.PropertyName): string | undefined {
+  if (ts.isIdentifier(name)) return name.text;
+  if (ts.isPrivateIdentifier(name)) return `__priv_${name.text.slice(1)}`;
+  return undefined;
+}
+
+function hasModuleExports(sourceText: string, fileName: string): boolean {
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
-  const map = new Map<string, string[]>();
+  for (const stmt of sf.statements) {
+    if (ts.isExportAssignment(stmt) || ts.isExportDeclaration(stmt) || hasExportModifier(stmt)) return true;
+  }
+  return false;
+}
+
+function collectTopLevelNonFnDecls(sourceText: string, fileName: string): Map<string, NonFnDeclInfo> {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const map = new Map<string, NonFnDeclInfo>();
+  let topExprIdx = 0;
   for (const stmt of sf.statements) {
     if (ts.isVariableStatement(stmt)) {
       for (const d of stmt.declarationList.declarations) {
         if (ts.isIdentifier(d.name) && (!d.initializer || (!ts.isArrowFunction(d.initializer) && !ts.isFunctionExpression(d.initializer)))) {
-          map.set(d.name.text, scanNormalizedTokens(d.getText(sf)));
+          map.set(d.name.text, {
+            tokens: scanNormalizedTokens(d.getText(sf)),
+            referencedIds: collectReferencedIds(d),
+          });
         }
       }
     } else if (ts.isTypeAliasDeclaration(stmt)) {
-      map.set(stmt.name.text, scanNormalizedTokens(stmt.getText(sf)));
+      map.set(stmt.name.text, { tokens: scanNormalizedTokens(stmt.getText(sf)), referencedIds: new Set() });
     } else if (ts.isInterfaceDeclaration(stmt)) {
-      map.set(stmt.name.text, scanNormalizedTokens(stmt.getText(sf)));
+      map.set(stmt.name.text, { tokens: scanNormalizedTokens(stmt.getText(sf)), referencedIds: new Set() });
     } else if (ts.isEnumDeclaration(stmt)) {
-      map.set(stmt.name.text, scanNormalizedTokens(stmt.getText(sf)));
+      map.set(stmt.name.text, { tokens: scanNormalizedTokens(stmt.getText(sf)), referencedIds: new Set() });
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
-      // Track constructor / field changes on the class so class methods see them.
-      const nonMethodText = stmt.members
-        .filter((m) => ts.isConstructorDeclaration(m) || (ts.isPropertyDeclaration(m) && !(m.initializer && ts.isArrowFunction(m.initializer))))
-        .map((m) => m.getText(sf))
-        .join("\n");
-      map.set(stmt.name.text, scanNormalizedTokens(nonMethodText));
+      const clsName = stmt.name.text;
+      // Track constructor & heritage clauses under `clsName` (affects all methods of the class),
+      // while tracking each non-arrow field individually under `${clsName}__${fieldName}` so
+      // unrelated field changes do not falsely taint methods that never touch that field.
+      const headerParts: string[] = [];
+      const headerRefs = new Set<string>();
+      if (stmt.heritageClauses) {
+        for (const hc of stmt.heritageClauses) {
+          headerParts.push(hc.getText(sf));
+          collectReferencedIds(hc, headerRefs);
+        }
+      }
+      for (const m of stmt.members) {
+        if (ts.isConstructorDeclaration(m)) {
+          headerParts.push(m.getText(sf));
+          collectReferencedIds(m, headerRefs, undefined, clsName);
+        } else if (ts.isPropertyDeclaration(m) && !(m.initializer && ts.isArrowFunction(m.initializer))) {
+          const propName = propMemberName(m.name);
+          if (propName) {
+            map.set(`${clsName}__${propName}`, {
+              tokens: scanNormalizedTokens(m.getText(sf)),
+              referencedIds: collectReferencedIds(m, undefined, undefined, clsName),
+              classFieldOwner: clsName,
+            });
+          } else {
+            headerParts.push(m.getText(sf));
+            collectReferencedIds(m, headerRefs, undefined, clsName);
+          }
+        }
+      }
+      map.set(clsName, { tokens: scanNormalizedTokens(headerParts.join("\n")), referencedIds: headerRefs });
+    } else if (ts.isExportAssignment(stmt) || ts.isExpressionStatement(stmt)) {
+      const key = ts.isExportAssignment(stmt) ? "<export-default>" : `<top-expr:${topExprIdx++}>`;
+      map.set(key, {
+        tokens: scanNormalizedTokens(stmt.getText(sf)),
+        referencedIds: collectReferencedIds(stmt),
+      });
     }
   }
   return map;
 }
 
-function tokenJaccard(a: readonly string[], b: readonly string[]): number {
+/** Multiset (bag-of-tokens) Jaccard similarity in [0, 1].
+ *  Respects token multiplicities and body lengths so a tiny extracted helper
+ *  cannot spuriously score >= 0.5 against a much larger function just by sharing
+ *  common punctuation/keyword tokens. */
+function tokenMultisetJaccard(a: readonly string[], b: readonly string[]): number {
   if (a.length === 0 && b.length === 0) return 1;
-  const sa = new Set(a);
-  const sb = new Set(b);
+  if (a.length === 0 || b.length === 0) return 0;
+  const countsA = new Map<string, number>();
+  for (const t of a) countsA.set(t, (countsA.get(t) ?? 0) + 1);
+  const countsB = new Map<string, number>();
+  for (const t of b) countsB.set(t, (countsB.get(t) ?? 0) + 1);
   let inter = 0;
-  for (const x of sa) if (sb.has(x)) inter += 1;
-  const union = sa.size + sb.size - inter;
+  let union = 0;
+  for (const [t, ca] of countsA) {
+    const cb = countsB.get(t) ?? 0;
+    inter += Math.min(ca, cb);
+    union += Math.max(ca, cb);
+  }
+  for (const [t, cb] of countsB) {
+    if (!countsA.has(t)) union += cb;
+  }
   return union === 0 ? 0 : inter / union;
+}
+
+function classPrefixOf(unit: CallableUnit): string | undefined {
+  if (unit.kind === "function" || unit.kind === "const-function") return undefined;
+  const idx = unit.name.indexOf("__");
+  return idx > 0 ? unit.name.slice(0, idx) : undefined;
+}
+
+function expandNonExportedRefs(
+  initialRefs: Iterable<string>,
+  unitMap: ReadonlyMap<string, CallableUnit>,
+  eligible: ReadonlySet<string>,
+): Set<string> {
+  const visited = new Set<string>();
+  const queue: string[] = [];
+  for (const r of initialRefs) {
+    if (!visited.has(r)) {
+      visited.add(r);
+      queue.push(r);
+    }
+  }
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    if (!eligible.has(cur)) continue;
+    const u = unitMap.get(cur);
+    if (!u || u.exported) continue;
+    for (const r of u.referencedIds) {
+      if (!visited.has(r)) {
+        visited.add(r);
+        queue.push(r);
+      }
+    }
+  }
+  return visited;
 }
 
 export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[] {
@@ -437,17 +540,27 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
   const beforeMap = new Map(beforeUnits.map((u) => [u.name, u]));
   const afterMap = new Map(afterUnits.map((u) => [u.name, u]));
 
-  const beforeHasExports = beforeUnits.some((u) => u.exported);
-  const afterHasExports = afterUnits.some((u) => u.exported);
+  const beforeHasExports =
+    beforeUnits.some((u) => u.exported) || (beforeText !== null && hasModuleExports(beforeText, file.beforePath));
+  const afterHasExports =
+    afterUnits.some((u) => u.exported) || (afterText !== null && hasModuleExports(afterText, file.afterPath));
 
-  // Detect changed non-function declarations (consts, types, class fields).
-  const beforeNonFns = beforeText ? collectTopLevelNonFnTokens(beforeText, file.beforePath) : new Map<string, string[]>();
-  const afterNonFns = afterText ? collectTopLevelNonFnTokens(afterText, file.afterPath) : new Map<string, string[]>();
+  // Detect changed non-function declarations (consts, types, class fields, constructors, export default).
+  const beforeNonFns = beforeText ? collectTopLevelNonFnDecls(beforeText, file.beforePath) : new Map<string, NonFnDeclInfo>();
+  const afterNonFns = afterText ? collectTopLevelNonFnDecls(afterText, file.afterPath) : new Map<string, NonFnDeclInfo>();
   const changedSymbols = new Set<string>();
+  const changedNonFnBeforeRefs = new Set<string>();
+  const changedNonFnAfterRefs = new Set<string>();
   for (const name of new Set([...beforeNonFns.keys(), ...afterNonFns.keys()])) {
-    const bt = beforeNonFns.get(name);
-    const at = afterNonFns.get(name);
-    if (!bt || !at || !arraysEqual(bt, at)) changedSymbols.add(name);
+    const bInfo = beforeNonFns.get(name);
+    const aInfo = afterNonFns.get(name);
+    if (!bInfo || !aInfo || !arraysEqual(bInfo.tokens, aInfo.tokens)) {
+      changedSymbols.add(name);
+      const owner = bInfo?.classFieldOwner ?? aInfo?.classFieldOwner;
+      if (owner) changedSymbols.add(`${owner}__*`);
+      if (bInfo) for (const r of bInfo.referencedIds) changedNonFnBeforeRefs.add(r);
+      if (aInfo) for (const r of aInfo.referencedIds) changedNonFnAfterRefs.add(r);
+    }
   }
 
   // Directly modified callables (same name, different tokens).
@@ -462,7 +575,7 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
   for (const name of beforeMap.keys()) if (!afterMap.has(name)) changedSymbols.add(name);
   for (const name of afterMap.keys()) if (!beforeMap.has(name)) changedSymbols.add(name);
 
-  // Propagate transitive impact within the file (e.g., modified const table or helper).
+  // Propagate transitive impact within the file (e.g., modified const table, field, or helper).
   const affectedNames = new Set<string>(directlyModified);
   let changed = true;
   while (changed) {
@@ -470,7 +583,7 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
     for (const [name, au] of afterMap) {
       if (affectedNames.has(name) || !beforeMap.has(name)) continue;
       const bu = beforeMap.get(name)!;
-      const clsPrefix = name.includes("__") ? name.slice(0, name.indexOf("__")) : undefined;
+      const clsPrefix = classPrefixOf(au);
       const refsChanged =
         (clsPrefix && changedSymbols.has(clsPrefix)) ||
         [...au.referencedIds].some((r) => changedSymbols.has(r)) ||
@@ -505,7 +618,9 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
     });
   }
 
-  // 2. Pair unmatched removed + added callables as renames when strongly similar.
+  // 2. Pair unmatched removed + added callables as renames only when genuinely similar.
+  // Require a strict body-similarity floor (`bodySim >= 0.5`) and signature compatibility
+  // so unrelated removed/added helpers (even 1-to-1) are never falsely paired as renames.
   const onlyBefore = beforeUnits.filter((u) => !afterMap.has(u.name));
   const onlyAfter = afterUnits.filter((u) => !beforeMap.has(u.name));
   const matchedBefore = new Set<string>();
@@ -514,16 +629,28 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
   for (const bu of onlyBefore) {
     let best: CallableUnit | undefined;
     let bestScore = 0;
+    const bCls = classPrefixOf(bu);
     for (const au of onlyAfter) {
       if (matchedAfter.has(au.name)) continue;
       const sameFamily =
         (bu.kind === "function" || bu.kind === "const-function") ===
         (au.kind === "function" || au.kind === "const-function");
       if (!sameFamily) continue;
-      const bodySim = arraysEqual(bu.bodyTokens, au.bodyTokens) ? 1.0 : tokenJaccard(bu.bodyTokens, au.bodyTokens);
-      const sigBonus = bu.signatureKey === au.signatureKey ? 0.25 : 0;
-      const score = bodySim + sigBonus;
-      if (score > bestScore && (bodySim >= 0.5 || (onlyBefore.length === 1 && onlyAfter.length === 1 && bu.signatureKey === au.signatureKey))) {
+      if (bCls !== classPrefixOf(au)) continue;
+      const bodySim = arraysEqual(bu.bodyTokens, au.bodyTokens)
+        ? 1.0
+        : tokenMultisetJaccard(bu.bodyTokens, au.bodyTokens);
+      if (bodySim < 0.5) continue;
+      const sigEqual = bu.signatureKey === au.signatureKey;
+      // Non-exported helpers with different signatures are distinct helpers (e.g. extracted
+      // sub-helper vs removed wrapper), never renames. For exported callables with changed
+      // signatures, require overwhelming body overlap (>= 0.75) to treat as a rename.
+      if (!sigEqual) {
+        if (!bu.exported && !au.exported) continue;
+        if (bodySim < 0.75) continue;
+      }
+      const score = bodySim + (sigEqual ? 0.25 : 0);
+      if (score > bestScore) {
         bestScore = score;
         best = au;
       }
@@ -548,21 +675,31 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
     }
   }
 
-  // Track which private helpers are covered by modified callers in the same file
-  // (e.g. extract-function / inline-function refactors).
-  const referencedByModifiedAfter = new Set<string>();
-  const referencedByModifiedBefore = new Set<string>();
+  // Track which private helpers are covered (directly or transitively, including via
+  // `this.<member>` calls) by modified callers, changed constructors/top-level code, or
+  // already-flagged removed exported callers in the same file.
+  const onlyBeforeNames = new Set(onlyBefore.map((u) => u.name));
+  const onlyAfterNames = new Set(onlyAfter.map((u) => u.name));
+  const beforeSeedRefs = new Set<string>(changedNonFnBeforeRefs);
+  const afterSeedRefs = new Set<string>(changedNonFnAfterRefs);
   for (const name of affectedNames) {
-    const au = afterMap.get(name);
     const bu = beforeMap.get(name);
-    if (au) for (const r of au.referencedIds) referencedByModifiedAfter.add(r);
-    if (bu) for (const r of bu.referencedIds) referencedByModifiedBefore.add(r);
+    const au = afterMap.get(name);
+    if (bu) for (const r of bu.referencedIds) beforeSeedRefs.add(r);
+    if (au) for (const r of au.referencedIds) afterSeedRefs.add(r);
   }
+  for (const bu of onlyBefore) {
+    if (bu.exported && !matchedBefore.has(bu.name)) {
+      for (const r of bu.referencedIds) beforeSeedRefs.add(r);
+    }
+  }
+  const referencedByModifiedBefore = expandNonExportedRefs(beforeSeedRefs, beforeMap, onlyBeforeNames);
+  const referencedByModifiedAfter = expandNonExportedRefs(afterSeedRefs, afterMap, onlyAfterNames);
 
   // 3. Remaining removed functions/methods
   for (const bu of onlyBefore) {
     if (matchedBefore.has(bu.name)) continue;
-    // Non-exported helper that was inlined into a modified function in the same file.
+    // Non-exported helper that was inlined/replaced in a modified or removed caller in the same file.
     if (!bu.exported && beforeHasExports && referencedByModifiedBefore.has(bu.name)) continue;
     pairs.push({
       file: file.beforePath,

@@ -204,6 +204,103 @@ await test("unit: extractChangedCallables handles extract-function, class method
   assert.equal(renamed[0].exported, true);
   assert.equal(renamed[0].beforeName, "oldName");
   assert.equal(renamed[0].afterName, "newName");
+
+  // Unrelated 1-to-1 removed/added functions (even with identical signature) must NOT falsely pair as rename.
+  const unrelatedOneToOne = extractChangedCallables({
+    status: "M",
+    beforePath: "src/unrelated.ts",
+    afterPath: "src/unrelated.ts",
+    beforeText: `export function keep(x: number): number { return x; }\nexport function oldCalc(x: number): number { return x * 3 + 7; }\n`,
+    afterText: `export function keep(x: number): number { return x; }\nexport function newFormat(x: number): number { const clamped = Math.max(0, Math.min(100, x)); return clamped - 42; }\n`,
+  });
+  assert.equal(unrelatedOneToOne.some((p) => p.changeKind === "renamed"), false, `unexpected rename in ${JSON.stringify(unrelatedOneToOne)}`);
+  assert.ok(unrelatedOneToOne.some((p) => p.changeKind === "removed" && p.displayName === "oldCalc"));
+  assert.ok(unrelatedOneToOne.some((p) => p.changeKind === "added" && p.displayName === "newFormat"));
+
+  // Non-exported removed wrapper vs extracted sub-helper with different signature must NOT falsely pair as rename.
+  const helperSwap = extractChangedCallables({
+    status: "M",
+    beforePath: "src/filter.ts",
+    afterPath: "src/filter.ts",
+    beforeText: `
+export function selectActive(items: number[], flag: boolean | undefined): boolean {
+  return matchesFilter({ items, flag });
+}
+function matchesFilter({ items, flag }: { items: number[]; flag: boolean | undefined }): boolean {
+  const onlyPos = allPositive();
+  if (flag === undefined) return true;
+  return flag ? onlyPos : !onlyPos;
+  function allPositive(): boolean {
+    return items.every((n) => n > 0 && n < 1000);
+  }
+}
+`,
+    afterText: `
+import { checkFlag } from "./shared-flag";
+export function selectActive(items: number[], flag: boolean | undefined): boolean {
+  return checkFlag(flag, () => hasOnlyPositive(items));
+}
+function hasOnlyPositive(items: number[]): boolean {
+  return items.every((n) => n > 0 && n < 1000);
+}
+`,
+  });
+  assert.equal(helperSwap.length, 1, `expected only selectActive modified, got ${JSON.stringify(helperSwap.map((p) => [p.displayName, p.changeKind]))}`);
+  assert.equal(helperSwap[0].displayName, "selectActive");
+  assert.equal(helperSwap[0].changeKind, "modified");
+
+  // Private class methods called via `this.privHelper()` (including multi-hop chains) are tracked
+  // when refactored out of a modified caller, while removing a public method is still flagged.
+  const classPrivateRefactored = extractChangedCallables({
+    status: "M",
+    beforePath: "src/worker.ts",
+    afterPath: "src/worker.ts",
+    beforeText: `
+export class TaskWorker {
+  private runId = 0;
+  private cache = new Map<string, number>();
+
+  isCurrent(runId: number): boolean {
+    return this.runId === runId;
+  }
+
+  process(key: string): boolean {
+    return this.rememberKey(key);
+  }
+
+  private rememberKey(key: string): boolean {
+    this.pruneCache();
+    if (this.cache.has(key)) return true;
+    this.cache.set(key, 1);
+    return false;
+  }
+
+  private pruneCache(): void {
+    if (this.cache.size > 10) this.cache.clear();
+  }
+}
+`,
+    afterText: `
+import { KeyDedup } from "./key-dedup";
+export class TaskWorker {
+  private runId = 0;
+  private dedup = new KeyDedup();
+
+  isCurrent(runId: number): boolean {
+    return this.runId === runId;
+  }
+
+  process(key: string): boolean {
+    return this.dedup.remember(key);
+  }
+}
+`,
+  });
+  assert.deepEqual(
+    classPrivateRefactored.map((p) => `${p.displayName}:${p.changeKind}`),
+    ["TaskWorker.process:modified"],
+    `expected only TaskWorker.process modified (not private helpers or untouched isCurrent), got ${JSON.stringify(classPrivateRefactored.map((p) => [p.displayName, p.changeKind]))}`,
+  );
 });
 
 await test("unit: adversarial fuzzer catches synthetic undefined error-sentinel regression (throw undefined)", async () => {
@@ -750,7 +847,7 @@ export class Scaler {
 `,
   );
 
-  await test("e2e: working tree diff vs HEAD flags renamed, added, and removed exports as semantic-change", () => {
+  await test("e2e: working tree diff vs HEAD flags renamed and removed exports as semantic-change, added export as unverified", () => {
     const res = runDiff(["--json"]);
     assert.equal(res.status, 2, `expected exit 2, got ${res.status}\n${res.stdout}\n${res.stderr}`);
     const report = JSON.parse(res.stdout);
@@ -760,7 +857,12 @@ export class Scaler {
     assert.ok(byKind.has("added"), `expected added in ${JSON.stringify(report.entries)}`);
     assert.ok(byKind.has("removed"), `expected removed in ${JSON.stringify(report.entries)}`);
     for (const e of report.entries) {
-      assert.equal(e.verdict, "semantic-change");
+      if (e.changeKind === "added") {
+        assert.equal(e.verdict, "unverified", `expected newly added export to be unverified, got ${JSON.stringify(e)}`);
+        assert.ok(e.reasons.some((r) => r.construct === "added exported function"));
+      } else {
+        assert.equal(e.verdict, "semantic-change");
+      }
     }
   });
 
@@ -1032,6 +1134,199 @@ export class RunGuard {
     assert.equal(report.counts.total, 45);
     assert.equal(report.counts.semanticChange, 0);
     assert.equal(report.counts.unverified, 45);
+  });
+
+  // Reset to baseSha and test precision fixes end-to-end:
+  // (a) Newly extracted exported helper file + refactored closure factory + class private helper
+  //     extraction + unrelated field change on stateful class -> 0 false semantic-changes (exit 0, strict exit 3),
+  // (b) Divergent returned closure STILL caught as semantic-change (exit 2),
+  // (c) Removing a public exported function STILL caught as semantic-change (exit 2).
+  git("checkout", "-q", "--force", baseSha);
+  writeRel(
+    "src/precision-demo.ts",
+    `export function makeTagDecorator(tag: string) {
+  return (target: Record<string, unknown>, key: string, descriptor: { value: unknown; meta?: string }) => {
+    const out = { ...descriptor, meta: tag + ":" + key };
+    target[key] = out.meta;
+    return out;
+  };
+}
+
+export class SessionTracker {
+  private runId: number = 0;
+  private active: boolean = false;
+  private seen = new Map<string, number>();
+
+  start(nextRun: number): void {
+    this.runId = nextRun;
+    this.active = true;
+  }
+
+  isCurrentRun(runId: number): boolean {
+    return this.runId === runId && this.active;
+  }
+
+  record(key: string): boolean {
+    return this.rememberKey(key);
+  }
+
+  private rememberKey(key: string): boolean {
+    this.trimSeen();
+    if (this.seen.has(key)) return true;
+    this.seen.set(key, 1);
+    return false;
+  }
+
+  private trimSeen(): void {
+    if (this.seen.size > 16) this.seen.clear();
+  }
+}
+
+export function publicApiKeep(n: number): number {
+  return n * 2;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "precision base");
+  const precBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/tag-helper.ts",
+    `export function buildTagDecorator(prefix: string) {
+  return (target: Record<string, unknown>, key: string, descriptor: { value: unknown; meta?: string }) => {
+    const label = \`\${prefix}:\${key}\`;
+    target[key] = label;
+    return { ...descriptor, meta: label };
+  };
+}
+
+export class KeyBuffer {
+  private entries = new Map<string, number>();
+  remember(key: string): boolean {
+    if (this.entries.size > 16) this.entries.clear();
+    if (this.entries.has(key)) return true;
+    this.entries.set(key, 1);
+    return false;
+  }
+}
+`,
+  );
+  writeRel(
+    "src/precision-demo.ts",
+    `import { buildTagDecorator, KeyBuffer } from "./tag-helper.js";
+
+export function makeTagDecorator(tag: string) {
+  return buildTagDecorator(tag);
+}
+
+export class SessionTracker {
+  private runId: number = 0;
+  private active: boolean = false;
+  private seen = new KeyBuffer();
+
+  start(nextRun: number): void {
+    this.runId = nextRun;
+    this.active = true;
+  }
+
+  isCurrentRun(runId: number): boolean {
+    return this.active && runId === this.runId;
+  }
+
+  record(key: string): boolean {
+    return this.seen.remember(key);
+  }
+}
+
+export function publicApiKeep(n: number): number {
+  return n * 2;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "precision clean helper extraction");
+  const precClean = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/precision-demo.ts",
+    `import { KeyBuffer } from "./tag-helper.js";
+
+export function makeTagDecorator(tag: string) {
+  return (target: Record<string, unknown>, key: string, descriptor: { value: unknown; meta?: string }) => {
+    const out = { ...descriptor, meta: tag + "/" + key };
+    target[key] = out.meta;
+    return out;
+  };
+}
+
+export class SessionTracker {
+  private runId: number = 0;
+  private active: boolean = false;
+  private seen = new KeyBuffer();
+
+  start(nextRun: number): void {
+    this.runId = nextRun;
+    this.active = true;
+  }
+
+  isCurrentRun(runId: number): boolean {
+    return this.active && runId === this.runId;
+  }
+
+  record(key: string): boolean {
+    return this.seen.remember(key);
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "precision real regressions (divergent closure + removed export)");
+  const precRegress = git("rev-parse", "HEAD");
+
+  await test("e2e: helper extraction + refactored closure + this.<priv> removal + unrelated class field -> 0 false semantic-change (isCurrentRun proven)", () => {
+    const res = runDiff([`${precBase}..${precClean}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0, `unexpected semantic-change: ${JSON.stringify(report.entries.filter((e) => e.verdict === "semantic-change"))}`);
+
+    const isCurrent = report.entries.find((e) => e.displayName === "SessionTracker.isCurrentRun");
+    assert.ok(isCurrent, "expected SessionTracker.isCurrentRun entry");
+    assert.equal(isCurrent.verdict, "proven", `expected SessionTracker.isCurrentRun proven despite unrelated field change, got ${JSON.stringify(isCurrent)}`);
+    assert.equal(isCurrent.customAxioms, 0);
+
+    const dec = report.entries.find((e) => e.displayName === "makeTagDecorator");
+    assert.ok(dec, "expected makeTagDecorator entry");
+    assert.equal(dec.verdict, "unverified");
+    assert.equal(dec.fuzz.status, "passed");
+
+    const addedHelper = report.entries.find((e) => e.displayName === "buildTagDecorator");
+    assert.ok(addedHelper, "expected buildTagDecorator entry");
+    assert.equal(addedHelper.changeKind, "added");
+    assert.equal(addedHelper.verdict, "unverified");
+
+    // Removed private helpers must NOT appear as removed semantic changes.
+    assert.equal(report.entries.some((e) => e.displayName.includes("rememberKey") || e.displayName.includes("trimSeen")), false);
+
+    // --strict still reports unverified entries with exit 3.
+    const strictRes = runDiff([`${precBase}..${precClean}`, "--strict", "--json"]);
+    assert.equal(strictRes.status, 3, `expected exit 3 under --strict, got ${strictRes.status}`);
+  });
+
+  await test("e2e: divergent returned closure AND removed public export are STILL caught as semantic-change (exit 2)", () => {
+    const res = runDiff([`${precBase}..${precRegress}`, "--json"]);
+    assert.equal(res.status, 2, `expected exit 2, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    const dec = report.entries.find((e) => e.displayName === "makeTagDecorator");
+    assert.ok(dec, "expected makeTagDecorator entry");
+    assert.equal(dec.verdict, "semantic-change");
+    assert.equal(dec.counterexample.source, "fuzz");
+
+    const removed = report.entries.find((e) => e.displayName === "publicApiKeep");
+    assert.ok(removed, "expected publicApiKeep entry");
+    assert.equal(removed.changeKind, "removed");
+    assert.equal(removed.verdict, "semantic-change");
+    assert.equal(removed.counterexample.source, "api-change");
   });
 } finally {
   rmSync(work, { recursive: true, force: true });
