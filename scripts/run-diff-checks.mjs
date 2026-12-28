@@ -1328,6 +1328,156 @@ export class SessionTracker {
     assert.equal(removed.verdict, "semantic-change");
     assert.equal(removed.counterexample.source, "api-change");
   });
+
+  // ---- Cross-file relative TS linking + isolated class extends + git-ref isolation ----
+  writeRel(
+    "src/base-channel.ts",
+    `export abstract class BaseChannel<E> {
+  protected baseFlag = true;
+  protected baseBump(n: number): number { return n + 1; }
+  public abstract unwrap<T>(): T;
+}
+`,
+  );
+  writeRel(
+    "src/guard-util.ts",
+    `export const NOT_READY_MSG = "Not initialized.";
+
+export function assertReady<T>(value: T | null | undefined, message: string): T {
+  if (!value) {
+    throw new Error(message);
+  }
+  return value;
+}
+
+export let mutableCounter = 0;
+`,
+  );
+  writeRel(
+    "src/worker-channel.ts",
+    `import { BaseChannel } from "./base-channel.js";
+import { mutableCounter } from "./guard-util.js";
+
+type ClientHandle = any;
+
+export class WorkerChannel<E> extends BaseChannel<E> {
+  protected handle: ClientHandle | null = null;
+
+  public unwrap<T>(): T {
+    if (!this.handle) {
+      throw new Error("Not initialized.");
+    }
+    return this.handle as T;
+  }
+
+  public withSuper(n: number): number {
+    return super.baseBump(n) + 1;
+  }
+
+  public withInherited(): boolean {
+    return this.baseFlag;
+  }
+
+  public readMutable(): number {
+    return mutableCounter + 1;
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "cross-file base");
+  const cfBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/worker-channel.ts",
+    `import { BaseChannel } from "./base-channel.js";
+import { assertReady, mutableCounter, NOT_READY_MSG } from "./guard-util.js";
+
+type ClientHandle = any;
+
+export class WorkerChannel<E> extends BaseChannel<E> {
+  protected handle: ClientHandle | null = null;
+
+  public unwrap<T>(): T {
+    return assertReady(this.handle, NOT_READY_MSG);
+  }
+
+  public withSuper(n: number): number {
+    return 1 + super.baseBump(n);
+  }
+
+  public withInherited(): boolean {
+    return !(!this.baseFlag);
+  }
+
+  public readMutable(): number {
+    return 1 + mutableCounter;
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "cross-file clean refactor");
+  const cfClean = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/guard-util.ts",
+    `export const NOT_READY_MSG = "DIFFERENT_MESSAGE";
+
+export function assertReady<T>(value: T | null | undefined, message: string): T {
+  if (!value) {
+    throw new Error(message);
+  }
+  return value;
+}
+
+export let mutableCounter = 0;
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "cross-file helper regression");
+  const cfRegress = git("rev-parse", "HEAD");
+
+  await test("e2e: cross-file relative linking + isolated class extends proves from git refs even when worktree helper diverges, while rejecting super/inherited/mutable-let", () => {
+    // Mutate worktree src/guard-util.ts to prove git-ref loader ignores working-tree edits.
+    writeRel(
+      "src/guard-util.ts",
+      `export const NOT_READY_MSG = "UNCOMMITTED_WORKTREE_POISON";
+export function assertReady<T>(_v: T | null | undefined, _m: string): T {
+  throw new Error("poison");
+}
+export let mutableCounter = 999;
+`,
+    );
+
+    const res = runDiff([`${cfBase}..${cfClean}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0);
+
+    const unwrap = report.entries.find((e) => e.displayName === "WorkerChannel.unwrap");
+    assert.ok(unwrap, "expected WorkerChannel.unwrap entry");
+    assert.equal(unwrap.verdict, "proven", `expected WorkerChannel.unwrap proven from git ref, got ${JSON.stringify(unwrap)}`);
+    assert.equal(unwrap.proofMethod, "lean");
+    assert.equal(unwrap.customAxioms, 0);
+    assert.equal(unwrap.fuzz.status, "passed");
+
+    // Soundness: super, inherited member, and mutable imported `let` MUST stay unverified (never proven).
+    for (const badName of ["WorkerChannel.withSuper", "WorkerChannel.withInherited", "WorkerChannel.readMutable"]) {
+      const entry = report.entries.find((e) => e.displayName === badName);
+      assert.ok(entry, `expected ${badName} entry`);
+      assert.equal(entry.verdict, "unverified", `expected ${badName} to stay unverified, got ${JSON.stringify(entry)}`);
+    }
+  });
+
+  await test("e2e: behavioral regression in linked relative helper constant is caught as semantic-change (exit 2)", () => {
+    const res = runDiff([`${cfBase}..${cfRegress}`, "--json"]);
+    assert.equal(res.status, 2, `expected exit 2, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    const unwrap = report.entries.find((e) => e.displayName === "WorkerChannel.unwrap");
+    assert.ok(unwrap, "expected WorkerChannel.unwrap entry");
+    assert.equal(unwrap.verdict, "semantic-change", `expected WorkerChannel.unwrap semantic-change, got ${JSON.stringify(unwrap)}`);
+  });
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

@@ -404,6 +404,60 @@ try {
     2,
     "mutated args",
   );
+
+  // 26. Isolated `class extends` method refactored to relative helper passes fuzz
+  writeFileSync(
+    join(tmp, "ready_guard.ts"),
+    `export const NOT_READY = "not ready";
+export function assertReady<T>(v: T | null | undefined, msg: string): T {
+  if (!v) throw new Error(msg);
+  return v;
+}
+`,
+  );
+  check(
+    "isolated-class-extends-unwrap-pass",
+    `abstract class BaseConn { abstract unwrap<T>(): T; }
+    export class SubConn extends BaseConn {
+      private client: any = null;
+      public unwrap<T>(): T {
+        if (!this.client) throw new Error("not ready");
+        return this.client as T;
+      }
+    }`,
+    `import { assertReady, NOT_READY } from "./ready_guard.js";
+    abstract class BaseConn { abstract unwrap<T>(): T; }
+    export class SubConn extends BaseConn {
+      private client: any = null;
+      public unwrap<T>(): T {
+        return assertReady(this.client, NOT_READY);
+      }
+    }`,
+    "SubConn__unwrap",
+    0,
+  );
+
+  // 27. Isolated `class extends` method dropping null guard is caught by fuzz
+  check(
+    "isolated-class-extends-unwrap-catch-bug",
+    `abstract class BaseConn { abstract unwrap<T>(): T; }
+    export class SubConn extends BaseConn {
+      private client: any = null;
+      public unwrap<T>(): T {
+        if (!this.client) throw new Error("not ready");
+        return this.client as T;
+      }
+    }`,
+    `abstract class BaseConn { abstract unwrap<T>(): T; }
+    export class SubConn extends BaseConn {
+      private client: any = null;
+      public unwrap<T>(): T {
+        return this.client as T;
+      }
+    }`,
+    "SubConn__unwrap",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

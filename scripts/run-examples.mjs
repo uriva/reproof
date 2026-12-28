@@ -185,6 +185,14 @@ const cases = [
   { dir: "132-option-bool-range-shift-refute", entry: "pruneWindow", expect: 2 },
   { dir: "133-class-field-shadowing-hygiene", entry: "SessionGuard__isCurrent", expect: 0 },
   { dir: "134-class-field-shadowing-refute", entry: "SessionGuard__isCurrent", expect: 2 },
+  { dir: "135-cross-file-relative-helper", entry: "loadOrFail", expect: 0 },
+  { dir: "136-cross-file-helper-regression-refute", entry: "computeNext", expect: 2 },
+  { dir: "137-isolated-class-extends-unwrap", entry: "WorkerAdapter__unwrap", expect: 0 },
+  { dir: "138-class-extends-super-reject", entry: "SubCalc__compute", expect: 1 },
+  { dir: "139-class-extends-inherited-member-reject", entry: "SubCounter__total", expect: 1 },
+  { dir: "140-nullable-object-truthiness-equiv", entry: "isConnected", expect: 0 },
+  { dir: "141-primitive-ambiguous-truthiness-reject", entry: "unwrapValue", expect: 1 },
+  { dir: "142-any-null-helper-soundness-reject", entry: "check", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

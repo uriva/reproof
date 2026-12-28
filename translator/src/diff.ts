@@ -209,6 +209,8 @@ export async function auditChangedPair(
     leanCwd: opts.leanCwd,
     counterexample: true,
     afterEntry: afterName,
+    beforeReadFile: opts.beforeReadFile,
+    afterReadFile: opts.afterReadFile,
   });
 
   if (proveResult.verdict === "refuted") {
