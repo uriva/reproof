@@ -279,6 +279,55 @@ try {
     "scaled",
     0,
   );
+
+  // 19. Hygienic class field desugaring: param/local shadowing a field passes fuzz without SyntaxError
+  check(
+    "class-field-shadowing-hygiene-pass",
+    `export class Tracker {
+      private runId = 0;
+      bump(next: number): void { const runId = next + 1; this.runId = runId; }
+      isCurrent(runId: number): boolean { return this.runId === runId; }
+    }`,
+    `export class Tracker {
+      private runId = 0;
+      bump(next: number): void { const runId = next + 1; this.runId = runId; }
+      isCurrent(runId: number): boolean { return runId === this.runId; }
+    }`,
+    "Tracker__isCurrent",
+    0,
+  );
+
+  // 20. Hygienic class field desugaring: dropping `this.` on shadowed param is caught by fuzz
+  check(
+    "class-field-shadowing-hygiene-catch-bug",
+    `export class Tracker {
+      private runId = 0;
+      bump(next: number): void { this.runId = next; }
+      isCurrent(runId: number): boolean { return this.runId === runId; }
+    }`,
+    `export class Tracker {
+      private runId = 0;
+      bump(next: number): void { this.runId = next; }
+      isCurrent(runId: number): boolean { return runId === runId; }
+    }`,
+    "Tracker__isCurrent",
+    2,
+  );
+
+  // 21. ESM `import.meta.url` inside TS files runs cleanly in CJS vm sandbox
+  check(
+    "import-meta-url-in-ts-module",
+    `import { createRequire } from "node:module";
+    export const hasUrl = typeof import.meta.url === "string" && import.meta.url.startsWith("file://");
+    export const req = createRequire(import.meta.url);
+    export function addTwo(x: number): number { return x + 2; }`,
+    `import { createRequire } from "node:module";
+    export const hasUrl = typeof import.meta.url === "string" && import.meta.url.startsWith("file://");
+    export const req = createRequire(import.meta.url);
+    export function addTwo(x: number): number { return 2 + x; }`,
+    "addTwo",
+    0,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

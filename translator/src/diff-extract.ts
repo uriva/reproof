@@ -5,8 +5,8 @@
 // working tree against a base ref), handling added, removed, renamed, and
 // transitively affected functions cleanly.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { collectReferencedIds } from "./desugar-classes.js";
 import { erasedJsTokensEqual } from "./prove.js";
@@ -118,6 +118,50 @@ export function resolveDiffSpec(cwd: string, range?: string, base?: string, head
 function gitShow(cwd: string, ref: string, path: string): string | null {
   const res = runGit(cwd, ["show", `${ref}:${path}`]);
   return res.ok ? res.stdout : null;
+}
+
+/** Build a cached virtual file reader backed by `git show <ref>:<repoRelPath>`
+ *  so `reproof diff` resolves relative imports strictly from the commit under
+ *  audit rather than leaking files from the checked-out working tree. */
+export function createGitFileReader(cwd: string, ref: string): (absPath: string) => string | null {
+  const absCwd = resolve(cwd);
+  const topRes = runGit(absCwd, ["rev-parse", "--show-toplevel"]);
+  const gitRoot = resolve(topRes.ok && topRes.stdout.trim() ? topRes.stdout.trim() : absCwd);
+  let realCwd: string | undefined;
+  try {
+    realCwd = realpathSync(absCwd);
+  } catch {
+    realCwd = undefined;
+  }
+  const treeRes = runGit(gitRoot, ["ls-tree", "-r", "--name-only", "-z", ref]);
+  const treeFiles = new Set<string>(
+    treeRes.ok ? treeRes.stdout.split("\0").filter((p) => p.length > 0) : [],
+  );
+  const cache = new Map<string, string | null>();
+
+  const toRepoRel = (abs: string): string | null => {
+    for (const root of [absCwd, gitRoot, realCwd]) {
+      if (!root) continue;
+      const rel = relative(root, abs).split(sep).join("/");
+      if (rel && !rel.startsWith("../") && rel !== ".." && !isAbsolute(rel)) {
+        return rel;
+      }
+    }
+    return null;
+  };
+
+  return (absPath: string): string | null => {
+    const abs = resolve(absPath);
+    if (cache.has(abs)) return cache.get(abs)!;
+    const rel = toRepoRel(abs);
+    if (!rel || !treeFiles.has(rel)) {
+      cache.set(abs, null);
+      return null;
+    }
+    const text = gitShow(gitRoot, ref, rel);
+    cache.set(abs, text);
+    return text;
+  };
 }
 
 function isTargetTsFile(path: string): boolean {

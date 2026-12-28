@@ -9,13 +9,21 @@
 //   - Promises, rejections, plain thenables, mixed sync/async callbacks
 //   - adversarial callback returns/throws (undefined, null, "", 0, false)
 //   - sync throws vs async rejections, and per-probe timeout (catches hangs)
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, resolve } from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
 import { desugarClasses } from "./desugar-classes.js";
-import { loadLibraryExports } from "./libload.js";
+import { loadLibraryExports, makeImportMeta, transpileToCommonJs } from "./libload.js";
+
+/** Virtual file reader returning file contents at `absPath`, or `null` if absent. */
+export type VirtualFileReader = (absPath: string) => string | null;
+
+export interface FuzzSourceOptions {
+  beforeReadFile?: VirtualFileReader;
+  afterReadFile?: VirtualFileReader;
+}
 
 export interface FuzzDiscrepancy {
   label: string;
@@ -72,28 +80,37 @@ function maybeDesugarForEntry(sourceText: string, filePath: string, entryName?: 
   }
 }
 
+function readDiskFile(absPath: string): string | null {
+  try {
+    if (!statSync(absPath).isFile()) return null;
+    return readFileSync(absPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
 /** Transpile and load a TS source string (recursively resolving local `.ts`
- *  imports and installed packages via `libload.ts`) inside a vm context so
- *  synchronous infinite loops can be terminated cleanly via `timeout`. */
+ *  imports via `readFile` and installed packages via `libload.ts`) inside a
+ *  vm context so synchronous infinite loops can be terminated cleanly via
+ *  `timeout`. */
 function loadSourceInVm(
   sourceText: string,
   filePath: string,
   ctx: vm.Context,
-  cache = new Map<string, Record<string, unknown>>(),
+  cache = new Map<string, unknown>(),
   entryName?: string,
   resolveDir?: string,
+  readFile: VirtualFileReader = readDiskFile,
 ): Record<string, unknown> {
   const abs = resolve(filePath);
+  if (abs.endsWith(".json")) {
+    const parsed = JSON.parse(sourceText) as Record<string, unknown>;
+    cache.set(abs, parsed);
+    return parsed;
+  }
   const effectiveSource = maybeDesugarForEntry(sourceText, abs, entryName);
-  const { outputText } = ts.transpileModule(effectiveSource, {
-    fileName: abs,
-    compilerOptions: {
-      module: ts.ModuleKind.CommonJS,
-      target: ts.ScriptTarget.ES2022,
-      esModuleInterop: true,
-    },
-  });
-  const mod: { exports: Record<string, unknown> } = { exports: {} };
+  const outputText = transpileToCommonJs(effectiveSource, abs);
+  const mod: { exports: unknown } = { exports: {} };
   cache.set(abs, mod.exports);
   const dir = resolveDir ? resolve(resolveDir) : dirname(abs);
   const nodeRequire = createRequire(resolve(dir, "__reproof__.js"));
@@ -106,7 +123,6 @@ function loadSourceInVm(
             ? spec.slice(0, -4)
             : undefined;
       const candidates = [
-        resolve(dir, spec),
         ...(stripped
           ? [
               resolve(dir, `${stripped}.ts`),
@@ -115,19 +131,28 @@ function loadSourceInVm(
               resolve(dir, `${stripped}.cts`),
             ]
           : []),
+        resolve(dir, spec),
         resolve(dir, `${spec}.ts`),
         resolve(dir, `${spec}.tsx`),
+        resolve(dir, `${spec}.mts`),
+        resolve(dir, `${spec}.cts`),
         resolve(dir, `${spec}.js`),
+        resolve(dir, `${spec}.mjs`),
+        resolve(dir, `${spec}.cjs`),
         resolve(dir, spec, "index.ts"),
+        resolve(dir, spec, "index.tsx"),
         resolve(dir, spec, "index.js"),
+        resolve(dir, spec, "index.cjs"),
+        resolve(dir, spec, "index.mjs"),
       ];
       for (const c of candidates) {
-        if (existsSync(c)) {
-          const cached = cache.get(c);
-          if (cached) return cached;
-          return loadSourceInVm(readFileSync(c, "utf8"), c, ctx, cache);
+        if (cache.has(c)) return cache.get(c);
+        const text = readFile(c);
+        if (text !== null) {
+          return loadSourceInVm(text, c, ctx, cache, undefined, undefined, readFile);
         }
       }
+      throw new Error(`cannot resolve relative import '${spec}' from '${dir}'`);
     }
     if (spec.startsWith("node:") || isBuiltin(spec)) {
       return nodeRequire(spec);
@@ -138,13 +163,26 @@ function loadSourceInVm(
     entryName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(entryName)
       ? `\nif (typeof exports[${JSON.stringify(entryName)}] === "undefined") { try { if (typeof ${entryName} === "function") exports[${JSON.stringify(entryName)}] = ${entryName}; } catch (_) {} }\n`
       : "";
-  const wrapper = new vm.Script(`(function(exports, require, module) {\n${outputText}${exposeEntry}\n})`, {
-    filename: abs,
-  });
-  const fn = wrapper.runInContext(ctx, { timeout: 2000 }) as (e: unknown, r: unknown, m: unknown) => void;
-  fn(mod.exports, localRequire, mod);
+  const wrapper = new vm.Script(
+    `(function(exports, require, module, __filename, __dirname, __reproof_import_meta) {\n${outputText}${exposeEntry}\n})`,
+    { filename: abs },
+  );
+  const fn = wrapper.runInContext(ctx, { timeout: 2000 }) as (
+    e: unknown,
+    r: unknown,
+    m: unknown,
+    filename: string,
+    dirPath: string,
+    importMeta: { url: string; dirname: string; filename: string },
+  ) => void;
+  try {
+    fn(mod.exports, localRequire, mod, abs, dirname(abs), makeImportMeta(abs));
+  } catch (e) {
+    cache.delete(abs);
+    throw e;
+  }
   cache.set(abs, mod.exports);
-  return mod.exports;
+  return mod.exports as Record<string, unknown>;
 }
 
 function classifyTypeNode(
@@ -314,6 +352,14 @@ interface FnProbe {
   mk: () => (...a: unknown[]) => unknown;
 }
 
+function makeRejectedPromise(reason: unknown): Promise<never> {
+  const p = Promise.reject(reason);
+  // Prevent Node's unhandledRejection hook from aborting the CLI if a non-async
+  // function stores the rejected promise in an array without awaiting it.
+  p.catch(() => {});
+  return p;
+}
+
 const ADVERSARIAL_FN_PROBES: FnProbe[] = [
   { name: "returns undefined", mk: () => () => undefined },
   { name: "returns null", mk: () => () => null },
@@ -327,8 +373,8 @@ const ADVERSARIAL_FN_PROBES: FnProbe[] = [
   { name: "sync throw", mk: () => () => { throw new Error("boom"); } },
   { name: "async returns undefined", mk: () => () => Promise.resolve(undefined) },
   { name: "async returns null", mk: () => () => Promise.resolve(null) },
-  { name: "async reject undefined", mk: () => () => Promise.reject(undefined) },
-  { name: "async reject", mk: () => () => Promise.reject(new Error("boom")) },
+  { name: "async reject undefined", mk: () => () => makeRejectedPromise(undefined) },
+  { name: "async reject", mk: () => () => makeRejectedPromise(new Error("boom")) },
   { name: "sync id", mk: () => (x: unknown) => x },
   { name: "sync gt1", mk: () => (x: unknown) => (x as number) > 1 },
   { name: "sync neg", mk: () => (x: unknown) => -(x as number) },
@@ -603,16 +649,22 @@ async function runOne(
     return { kind: "throw", ...info };
   }
   if (isPromiseLike(res)) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const settled = await Promise.race([
         res.then((v) => ({ ok: true as const, v })),
-        new Promise<{ timeout: true }>((resolve) => setTimeout(() => resolve({ timeout: true }), timeoutMs)),
+        new Promise<{ timeout: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ timeout: true }), timeoutMs);
+          timer.unref?.();
+        }),
       ]);
       if ("timeout" in settled) return { kind: "timeout" };
       return { kind: "promise-ok", value: settled.v };
     } catch (e: unknown) {
       const info = classifyThrown(e);
       return { kind: "promise-err", ...info };
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
   return { kind: "sync", value: res };
@@ -692,11 +744,31 @@ function formatVal(v: unknown): string {
   return String(v);
 }
 
-function makeSandboxContext(): vm.Context {
-  return vm.createContext({
+function makeSandboxContext(): { ctx: vm.Context; cleanup: () => void } {
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const trackedSetTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const t = setTimeout(
+      (...a: unknown[]) => {
+        timers.delete(t);
+        fn(...a);
+      },
+      ms,
+      ...args,
+    );
+    t.unref?.();
+    timers.add(t);
+    return t;
+  }) as typeof setTimeout;
+  const trackedClearTimeout = ((t?: ReturnType<typeof setTimeout>) => {
+    if (t !== undefined) {
+      timers.delete(t);
+      clearTimeout(t);
+    }
+  }) as typeof clearTimeout;
+  const ctx = vm.createContext({
     console,
-    setTimeout,
-    clearTimeout,
+    setTimeout: trackedSetTimeout,
+    clearTimeout: trackedClearTimeout,
     Promise,
     Array,
     Object,
@@ -721,6 +793,13 @@ function makeSandboxContext(): vm.Context {
     Uint8Array,
     ArrayBuffer,
   });
+  return {
+    ctx,
+    cleanup: () => {
+      for (const t of timers) clearTimeout(t);
+      timers.clear();
+    },
+  };
 }
 
 export async function fuzzSourcePair(
@@ -732,44 +811,52 @@ export async function fuzzSourcePair(
   timeoutMs = 150,
   afterEntry = entry,
   resolveDir?: string,
+  options?: FuzzSourceOptions,
 ): Promise<FuzzResult> {
-  const ctxA = makeSandboxContext();
-  const ctxB = makeSandboxContext();
-  let modA: Record<string, unknown>;
-  let modB: Record<string, unknown>;
+  const sandboxA = makeSandboxContext();
+  const sandboxB = makeSandboxContext();
+  const ctxA = sandboxA.ctx;
+  const ctxB = sandboxB.ctx;
   try {
-    modA = loadSourceInVm(beforeText, beforePath, ctxA, new Map(), entry, resolveDir);
-    modB = loadSourceInVm(afterText, afterPath, ctxB, new Map(), afterEntry, resolveDir);
-  } catch (e) {
-    return { ok: false, tried: 0, error: `failed to load modules: ${e instanceof Error ? e.message : String(e)}` };
-  }
-  const fnA = modA[entry];
-  const fnB = modB[afterEntry];
-  if (typeof fnA !== "function") return { ok: false, tried: 0, error: `before file does not expose function '${entry}'` };
-  if (typeof fnB !== "function") return { ok: false, tried: 0, error: `after file does not expose function '${afterEntry}'` };
-
-  const sigHints = inferParamHints(beforeText, beforePath, entry);
-  const probes = buildProbes(sigHints);
-
-  let tried = 0;
-  for (const probe of probes) {
-    tried += 1;
-    const outA = await runOne(ctxA, fnA as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), timeoutMs);
-    const outB = await runOne(ctxB, fnB as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), timeoutMs);
-    if (!outcomesEqual(outA, outB)) {
-      return {
-        ok: false,
-        tried,
-        discrepancy: {
-          label: `${entry}${probe.label}`,
-          before: formatOutcome(outA),
-          after: formatOutcome(outB),
-          tried,
-        },
-      };
+    let modA: Record<string, unknown>;
+    let modB: Record<string, unknown>;
+    try {
+      modA = loadSourceInVm(beforeText, beforePath, ctxA, new Map(), entry, resolveDir, options?.beforeReadFile);
+      modB = loadSourceInVm(afterText, afterPath, ctxB, new Map(), afterEntry, resolveDir, options?.afterReadFile);
+    } catch (e) {
+      return { ok: false, tried: 0, error: `failed to load modules: ${e instanceof Error ? e.message : String(e)}` };
     }
+    const fnA = modA[entry];
+    const fnB = modB[afterEntry];
+    if (typeof fnA !== "function") return { ok: false, tried: 0, error: `before file does not expose function '${entry}'` };
+    if (typeof fnB !== "function") return { ok: false, tried: 0, error: `after file does not expose function '${afterEntry}'` };
+
+    const sigHints = inferParamHints(beforeText, beforePath, entry);
+    const probes = buildProbes(sigHints);
+
+    let tried = 0;
+    for (const probe of probes) {
+      tried += 1;
+      const outA = await runOne(ctxA, fnA as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), timeoutMs);
+      const outB = await runOne(ctxB, fnB as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), timeoutMs);
+      if (!outcomesEqual(outA, outB)) {
+        return {
+          ok: false,
+          tried,
+          discrepancy: {
+            label: `${entry}${probe.label}`,
+            before: formatOutcome(outA),
+            after: formatOutcome(outB),
+            tried,
+          },
+        };
+      }
+    }
+    return { ok: true, tried };
+  } finally {
+    sandboxA.cleanup();
+    sandboxB.cleanup();
   }
-  return { ok: true, tried };
 }
 
 export async function fuzzPair(

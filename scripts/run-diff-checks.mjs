@@ -322,6 +322,73 @@ await test("unit: loadLibraryExports resolves Node built-ins and pnpm-style syml
   }
 });
 
+await test("unit: loadLibraryExports resolves package exports subpaths, wildcards, nested conditions, CJS priority, and import.meta", () => {
+  const pkgRoot = mkdtempSync(join(tmpdir(), "reproof-exports-test-"));
+  try {
+    const pkgDir = join(pkgRoot, "node_modules", "@synth", "dualpkg");
+    mkdirSync(join(pkgDir, "cjs", "utils"), { recursive: true });
+    mkdirSync(join(pkgDir, "esm", "utils"), { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify(
+        {
+          name: "@synth/dualpkg",
+          version: "1.0.0",
+          main: "./cjs/index.cjs",
+          module: "./esm/index.mjs",
+          exports: {
+            ".": {
+              types: "./dist/index.d.ts",
+              import: "./esm/index.mjs",
+              require: "./cjs/index.cjs",
+              default: "./esm/index.mjs",
+            },
+            "./sub": {
+              types: "./dist/sub.d.ts",
+              node: {
+                require: "./cjs/sub.cjs",
+                import: "./esm/sub.mjs",
+              },
+              default: "./esm/sub.mjs",
+            },
+            "./utils/*": {
+              require: "./cjs/utils/*.cjs",
+              default: "./esm/utils/*.mjs",
+            },
+            "./esm-meta": {
+              import: "./esm/meta.mjs",
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    writeFileSync(join(pkgDir, "cjs", "index.cjs"), `exports.flavor = "cjs-root";\n`);
+    writeFileSync(join(pkgDir, "esm", "index.mjs"), `throw new Error("should prefer CJS require over ESM import");\n`);
+    writeFileSync(join(pkgDir, "cjs", "sub.cjs"), `exports.flavor = "cjs-node-sub";\n`);
+    writeFileSync(join(pkgDir, "esm", "sub.mjs"), `throw new Error("should prefer nested node.require");\n`);
+    writeFileSync(join(pkgDir, "cjs", "utils", "math.cjs"), `exports.triple = (n) => n * 3;\n`);
+    writeFileSync(join(pkgDir, "esm", "utils", "math.mjs"), `throw new Error("should prefer CJS wildcard");\n`);
+    writeFileSync(join(pkgDir, "esm", "meta.mjs"), `export const metaUrl = import.meta.url;\n`);
+
+    const rootMod = loadLibraryExports("@synth/dualpkg", pkgRoot);
+    assert.equal(rootMod.flavor, "cjs-root");
+
+    const subMod = loadLibraryExports("@synth/dualpkg/sub", pkgRoot);
+    assert.equal(subMod.flavor, "cjs-node-sub");
+
+    const wildMod = loadLibraryExports("@synth/dualpkg/utils/math", pkgRoot);
+    assert.equal((wildMod.triple)(7), 21);
+
+    const esmMetaMod = loadLibraryExports("@synth/dualpkg/esm-meta", pkgRoot);
+    assert.equal(typeof esmMetaMod.metaUrl, "string");
+    assert.ok(String(esmMetaMod.metaUrl).startsWith("file://"));
+  } finally {
+    rmSync(pkgRoot, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 2. End-to-end Git Diff CLI integration tests
 // ---------------------------------------------------------------------------
@@ -822,6 +889,149 @@ export function pruneChunks(
       assert.equal(e.customAxioms, 0);
       assert.equal(e.fuzz.status, "passed");
     }
+  });
+
+  // Reset to baseSha and test:
+  // (a) Hygienic class field desugaring in `reproof diff` (equivalent proven + bug refuted),
+  // (b) Git-ref virtual loader isolating base..head relative imports from a diverged working tree,
+  // (c) Large >64KB piped JSON output flushing cleanly without truncation.
+  git("checkout", "-q", "--force", baseSha);
+  writeRel("src/factor-v1.ts", `export const FACTOR = 4;\n`);
+  writeRel(
+    "src/loader-hygiene.ts",
+    `import { FACTOR } from "./factor-v1.js";
+
+export function computeScaled(x: number): number {
+  const m = new Map<string, number>();
+  m.set("k", x * FACTOR);
+  return m.get("k") ?? 0;
+}
+
+export class RunGuard {
+  private runId: number = 0;
+  private enabled: boolean = false;
+
+  start(next: number): void {
+    const runId = next + 1;
+    this.runId = runId;
+    this.enabled = true;
+  }
+
+  isActive(runId: number): boolean {
+    return this.runId === runId && this.enabled;
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "loader & hygiene base");
+  const hygieneBase = git("rev-parse", "HEAD");
+
+  // Commit B: replace factor-v1.ts with factor-v2.ts (same value 4) and equivalently refactor RunGuard.isActive
+  rmSync(join(work, "src/factor-v1.ts"));
+  writeRel("src/factor-v2.ts", `export const FACTOR_V2 = 4;\n`);
+  writeRel(
+    "src/loader-hygiene.ts",
+    `import { FACTOR_V2 } from "./factor-v2.js";
+
+export function computeScaled(x: number): number {
+  const m = new Map<string, number>();
+  m.set("k", FACTOR_V2 * x);
+  return m.get("k") ?? 0;
+}
+
+export class RunGuard {
+  private runId: number = 0;
+  private enabled: boolean = false;
+
+  start(next: number): void {
+    const runId = next + 1;
+    this.runId = runId;
+    this.enabled = true;
+  }
+
+  isActive(runId: number): boolean {
+    return this.enabled && runId === this.runId;
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "loader & hygiene head");
+  const hygieneHead = git("rev-parse", "HEAD");
+
+  // Commit C (checked-out working tree): delete factor-v2.ts and put wrong factor-v1.ts on disk!
+  // Also create a large diff with 45 functions to verify >64KB piped stdout JSON never truncates.
+  rmSync(join(work, "src/factor-v2.ts"));
+  writeRel("src/factor-v1.ts", `export const FACTOR = 999;\n`);
+  const largeBeforeLines = [];
+  const largeAfterLines = [];
+  for (let i = 0; i < 45; i++) {
+    largeBeforeLines.push(
+      `export function batchHandler${i}(raw: string, tag: string): number {\n` +
+        `  const m = new Map<string, number>();\n` +
+        `  try {\n` +
+        `    const parsed = JSON.parse(raw);\n` +
+        `    m.set(tag, parsed.v + ${i});\n` +
+        `    return m.get(tag) ?? 0;\n` +
+        `  } catch {\n` +
+        `    return -1;\n` +
+        `  } finally {\n` +
+        `    m.clear();\n` +
+        `  }\n` +
+        `}\n`,
+    );
+    largeAfterLines.push(
+      `export function batchHandler${i}(raw: string, tag: string): number {\n` +
+        `  const cache = new Map<string, number>();\n` +
+        `  try {\n` +
+        `    const data = JSON.parse(raw);\n` +
+        `    cache.set(tag, ${i} + data.v);\n` +
+        `    return cache.get(tag) ?? 0;\n` +
+        `  } catch {\n` +
+        `    return -1;\n` +
+        `  } finally {\n` +
+        `    cache.clear();\n` +
+        `  }\n` +
+        `}\n`,
+    );
+  }
+  writeRel("src/large-batch.ts", largeBeforeLines.join("\n"));
+  git("add", "-A");
+  git("commit", "-q", "-m", "diverge working tree & add large batch base");
+  const largeBase = git("rev-parse", "HEAD");
+
+  writeRel("src/large-batch.ts", largeAfterLines.join("\n"));
+  git("add", "-A");
+  git("commit", "-q", "-m", "large batch head");
+  const largeHead = git("rev-parse", "HEAD");
+
+  await test("e2e: git-ref virtual loader isolates base..head imports from diverged worktree + hygienic class field proves cleanly", () => {
+    // Working tree has factor-v2.ts deleted and factor-v1.ts = 999, yet hygieneBase..hygieneHead must load
+    // factor-v1.ts (4) from hygieneBase and factor-v2.ts (4) from hygieneHead cleanly!
+    const res = runDiff([`${hygieneBase}..${hygieneHead}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    const guard = report.entries.find((e) => e.displayName === "RunGuard.isActive");
+    assert.ok(guard, "expected RunGuard.isActive entry");
+    assert.equal(guard.verdict, "proven");
+    assert.equal(guard.customAxioms, 0);
+    assert.equal(guard.fuzz.status, "passed");
+
+    const scaled = report.entries.find((e) => e.displayName === "computeScaled");
+    assert.ok(scaled, "expected computeScaled entry");
+    assert.equal(scaled.verdict, "unverified");
+    assert.equal(scaled.fuzz.status, "passed", `expected virtual-loaded fuzz pass, got ${JSON.stringify(scaled.fuzz)}`);
+  });
+
+  await test("e2e: >64KB piped JSON output from reproof diff flushes completely without truncation", () => {
+    const res = runDiff([`${largeBase}..${largeHead}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stderr}`);
+    assert.ok(res.stdout.length > 65536, `expected >64KB JSON stdout to exercise pipe flush, got ${res.stdout.length} bytes`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.total, 45);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 45);
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

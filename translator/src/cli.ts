@@ -186,4 +186,35 @@ async function main(): Promise<number> {
   return proveMain(argv);
 }
 
-main().then((code) => process.exit(code));
+function flushStream(stream: NodeJS.WriteStream): Promise<void> {
+  return new Promise((resolve) => {
+    if (stream.writableFinished || stream.destroyed) {
+      resolve();
+      return;
+    }
+    if (stream.writableNeedDrain || stream.writableLength > 0) {
+      const done = (): void => {
+        stream.off("drain", done);
+        stream.off("close", done);
+        stream.off("error", done);
+        resolve();
+      };
+      stream.once("drain", done);
+      stream.once("close", done);
+      stream.once("error", done);
+      return;
+    }
+    resolve();
+  });
+}
+
+main().then(
+  async (code) => {
+    process.exitCode = code;
+    await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+  },
+  (err) => {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  },
+);

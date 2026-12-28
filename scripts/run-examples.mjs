@@ -183,6 +183,8 @@ const cases = [
   { dir: "130-prelude-shadowing-min-max", entry: "clampBounds", expect: 0 },
   { dir: "131-option-bool-range-shift", entry: "pruneWindow", expect: 0 },
   { dir: "132-option-bool-range-shift-refute", entry: "pruneWindow", expect: 2 },
+  { dir: "133-class-field-shadowing-hygiene", entry: "SessionGuard__isCurrent", expect: 0 },
+  { dir: "134-class-field-shadowing-refute", entry: "SessionGuard__isCurrent", expect: 2 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
