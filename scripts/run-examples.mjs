@@ -174,6 +174,12 @@ const cases = [
   { dir: "121-catch-undefined-sentinel-refute", entry: "executeWithGuard", expect: 2 },
   { dir: "122-swallowed-throw-refute", entry: "parsePositive", expect: 2 },
   { dir: "123-unsupported-try-finally-reject", entry: "withCleanup", expect: 1 },
+  { dir: "124-for-of-break-equivalence", entry: "firstAboveThreshold", expect: 0 },
+  { dir: "125-decrementing-for-break-equivalence", entry: "trimBuckets", expect: 0 },
+  { dir: "126-multi-init-for-continue-break-equivalence", entry: "countMatchingBeforeStop", expect: 0 },
+  { dir: "127-bounded-while-equivalence", entry: "sumPrefixWhilePositive", expect: 0 },
+  { dir: "128-loop-break-off-by-one-refute", entry: "lastIndexMatching", expect: 2 },
+  { dir: "129-unbounded-while-reject", entry: "findStep", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

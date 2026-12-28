@@ -197,6 +197,40 @@ try {
     "checkPos",
     2,
   );
+
+  // 14. Bounded while -> for + break refactor passes fuzz (incl. NaN / untyped caller probes)
+  check(
+    "bounded-while-to-for-break",
+    `export function sumPrefix(xs: number[], limit: number): number {
+      let i = 0; let total = 0;
+      while (i < limit && (xs[i] ?? 0) > 0) { total += xs[i] ?? 0; i++; }
+      return total;
+    }`,
+    `export function sumPrefix(xs: number[], limit: number): number {
+      let total = 0;
+      for (let i = 0; i < limit; i++) { const v = xs[i] ?? 0; if (!(v > 0)) break; total += v; }
+      return total;
+    }`,
+    "sumPrefix",
+    0,
+  );
+
+  // 15. Catches off-by-one > vs >= in decrementing loop with break
+  check(
+    "decrementing-loop-break-off-by-one",
+    `export function lastPositive(xs: number[]): number {
+      let found = -1;
+      for (let i = xs.length - 1; i >= 0; i--) { if (xs[i] > 0) { found = i; break; } }
+      return found;
+    }`,
+    `export function lastPositive(xs: number[]): number {
+      let found = -1;
+      for (let i = xs.length - 1; i > 0; i--) { if (xs[i] > 0) { found = i; break; } }
+      return found;
+    }`,
+    "lastPositive",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

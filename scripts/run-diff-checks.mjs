@@ -53,7 +53,7 @@ export function syncPayload(raw: string, store: RemoteStore): number {
   const cache = new Map<string, number>();
   let retries = 0;
   while (retries < 2) {
-    retries += 1;
+    retries = cache.size;
   }
   try {
     const parsed = JSON.parse(raw);
@@ -110,6 +110,59 @@ export class SyncWorker {
   assert.ok(constructs.some((c) => c === "try/finally"));
   assert.ok(constructs.some((c) => c === "JSON.parse()"));
   assert.ok(constructs.some((c) => c.includes("RemoteRepo.save")), `got ${JSON.stringify(constructs)}`);
+});
+
+await test("unit: AST collector allows supported loop break/decrementing/multi-init/bounded-while and flags unsupported loops", () => {
+  const supported = `
+export function scanAll(text: string, xs: number[]): number {
+  let acc = 0;
+  for (const x of xs) {
+    if (x < 0) break;
+    acc += x;
+  }
+  for (let i = xs.length - 1; i >= 0; i--) {
+    if (xs[i] === 0) break;
+    acc += 1;
+  }
+  for (let i = 0, len = text.length; i < len; i++) {
+    if (text.charCodeAt(i) === 59) break;
+    acc += 1;
+  }
+  let pos = 0;
+  while (pos < text.length) {
+    if (text.charCodeAt(pos) === 32) break;
+    pos++;
+  }
+  return acc + pos;
+}
+`;
+  const okReasons = collectUnverifiedDiagnostics(supported, supported, "src/scan.ts", "src/scan.ts", "scanAll");
+  assert.equal(okReasons.length, 0, `expected 0 blockers for supported loops, got ${JSON.stringify(okReasons)}`);
+
+  const unsupported = `
+export function badLoops(limit: number, step: number): number {
+  let i = 0;
+  while (i < limit) {
+    i += step;
+  }
+  do {
+    i++;
+  } while (i < 5);
+  outer: for (let k = 0; k < limit; k++) {
+    if (k === 1) break outer;
+  }
+  for (let j = 0; j < limit; j++) {
+    j--;
+  }
+  return i;
+}
+`;
+  const badReasons = collectUnverifiedDiagnostics(unsupported, unsupported, "src/bad.ts", "src/bad.ts", "badLoops");
+  const badConstructs = badReasons.map((r) => r.construct);
+  assert.ok(badConstructs.includes("while loop"), `expected while loop in ${JSON.stringify(badConstructs)}`);
+  assert.ok(badConstructs.includes("do-while loop"), `expected do-while loop in ${JSON.stringify(badConstructs)}`);
+  assert.ok(badConstructs.includes("labeled break"), `expected labeled break in ${JSON.stringify(badConstructs)}`);
+  assert.ok(badConstructs.includes("unstructured for loop"), `expected unstructured for loop in ${JSON.stringify(badConstructs)}`);
 });
 
 await test("unit: extractChangedCallables handles extract-function, class methods, renames, and const tables", () => {
