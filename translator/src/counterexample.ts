@@ -9,6 +9,7 @@
 // same code the inference engine executes — never to reproof-side shims.
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
+import { desugarClasses } from "./desugar-classes.js";
 import { loadLibraryExports } from "./libload.js";
 import type { ParamMeta } from "./translate.js";
 import { isExceptType, isOptionType, sameLeanType, type LeanType } from "./types.js";
@@ -36,8 +37,16 @@ function tagFn<F extends (...args: unknown[]) => unknown>(label: string, fn: F):
 
 type AnyFn = (...args: unknown[]) => unknown;
 
-function loadFunctions(sourceText: string, fileName: string, names: string[]): Record<string, AnyFn> {
-  const { outputText } = ts.transpileModule(sourceText, {
+function loadFunctions(sourceText: string, fileName: string, names: string[], entry: string): Record<string, AnyFn> {
+  let effectiveSource = sourceText;
+  try {
+    effectiveSource = desugarClasses(sourceText, fileName, entry, (_node, msg) => {
+      throw new Error(msg);
+    }).source;
+  } catch {
+    effectiveSource = sourceText;
+  }
+  const { outputText } = ts.transpileModule(effectiveSource, {
     fileName,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
@@ -219,8 +228,8 @@ export function findCounterexample(
   intBounds?: ({ lo: number; hi: number } | undefined)[],
   afterEntry = entry,
 ): Counterexample | null {
-  const oldFns = loadFunctions(beforeText, beforeFile, beforeNames);
-  const newFns = loadFunctions(afterText, afterFile, afterNames);
+  const oldFns = loadFunctions(beforeText, beforeFile, beforeNames, entry);
+  const newFns = loadFunctions(afterText, afterFile, afterNames, afterEntry);
   const oldFn = oldFns[entry];
   const newFn = newFns[afterEntry];
   if (!oldFn || !newFn) return null;

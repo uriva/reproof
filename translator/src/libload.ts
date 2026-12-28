@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 
 export class LibraryLoadError extends Error {}
@@ -34,31 +34,141 @@ const isDir = (p: string): boolean => {
     return false;
   }
 };
+const isDeclFile = (p: string): boolean => /\.d\.[cm]?ts$/i.test(p);
 
-function entryFromPackageJson(pkgDir: string): string | undefined {
-  const pjPath = join(pkgDir, "package.json");
-  if (!isFile(pjPath)) return undefined;
-  let pj: any;
-  try {
-    pj = JSON.parse(readFileSync(pjPath, "utf8"));
-  } catch {
-    return undefined;
+/** Prefer CommonJS conditions over ESM because `libload` and `fuzz` execute
+ *  transpiled modules inside CJS function wrappers. */
+const EXPORT_CONDITION_PRIORITY = ["require", "node", "default", "import", "module"] as const;
+
+function resolveFileCandidate(base: string): string | undefined {
+  const stripped =
+    base.endsWith(".js")
+      ? base.slice(0, -3)
+      : base.endsWith(".mjs") || base.endsWith(".cjs")
+        ? base.slice(0, -4)
+        : undefined;
+  const candidates = [
+    base,
+    ...(stripped ? [`${stripped}.ts`, `${stripped}.tsx`, `${stripped}.mts`, `${stripped}.cts`] : []),
+    `${base}.js`,
+    `${base}.cjs`,
+    `${base}.mjs`,
+    `${base}.ts`,
+    `${base}.tsx`,
+    `${base}.mts`,
+    `${base}.cts`,
+    join(base, "index.js"),
+    join(base, "index.cjs"),
+    join(base, "index.mjs"),
+    join(base, "index.ts"),
+    join(base, "index.tsx"),
+  ];
+  for (const cand of candidates) {
+    if (isFile(cand) && !isDeclFile(cand)) return cand;
   }
-  const pick = (v: unknown): string | undefined => {
-    if (typeof v === "string") return v;
-    if (v && typeof v === "object") {
-      const o = v as Record<string, unknown>;
-      return pick(o.import ?? o.module ?? o.require ?? o.default ?? o.types);
+  return undefined;
+}
+
+function pickExportTarget(value: unknown, pkgDir: string, wildcardMatch?: string): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value === "string") {
+    const rel = wildcardMatch !== undefined ? value.replace(/\*/g, wildcardMatch) : value;
+    if (!rel || isDeclFile(rel)) return undefined;
+    return resolveFileCandidate(resolve(pkgDir, rel));
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = pickExportTarget(item, pkgDir, wildcardMatch);
+      if (hit) return hit;
     }
     return undefined;
-  };
-  const fromExports = pj.exports ? pick(typeof pj.exports === "object" && "." in pj.exports ? pj.exports["."] : undefined) : undefined;
-  const cand = fromExports ?? pick(pj.module) ?? pick(pj.main);
-  if (!cand || cand.endsWith(".d.ts")) return undefined;
-  const abs = resolve(pkgDir, cand);
-  if (isFile(abs)) return abs;
-  if (isDir(abs) && isFile(join(abs, "index.js"))) return join(abs, "index.js");
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    for (const cond of EXPORT_CONDITION_PRIORITY) {
+      if (Object.prototype.hasOwnProperty.call(obj, cond)) {
+        const hit = pickExportTarget(obj[cond], pkgDir, wildcardMatch);
+        if (hit) return hit;
+      }
+    }
+  }
   return undefined;
+}
+
+function resolveFromExports(exportsField: unknown, subpath: string, pkgDir: string): string | undefined {
+  const key = subpath ? `./${subpath}` : ".";
+  if (typeof exportsField === "string" || Array.isArray(exportsField)) {
+    return key === "." ? pickExportTarget(exportsField, pkgDir) : undefined;
+  }
+  if (!exportsField || typeof exportsField !== "object") return undefined;
+
+  const map = exportsField as Record<string, unknown>;
+  const keys = Object.keys(map);
+  const isSubpathMap = keys.some((k) => k.startsWith("."));
+  if (!isSubpathMap) {
+    return key === "." ? pickExportTarget(map, pkgDir) : undefined;
+  }
+
+  if (Object.prototype.hasOwnProperty.call(map, key)) {
+    return pickExportTarget(map[key], pkgDir);
+  }
+
+  // Match wildcard patterns like `./*`, `./*.js`, `./internal/*` ordered by
+  // Node.js specificity: longest prefix first, then longest suffix.
+  const patternMatches: Array<{ prefixLen: number; suffixLen: number; target: unknown; matched: string }> = [];
+  for (const pattern of keys) {
+    const star = pattern.indexOf("*");
+    if (star < 0 || pattern.indexOf("*", star + 1) >= 0) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (key.length >= prefix.length + suffix.length && key.startsWith(prefix) && key.endsWith(suffix)) {
+      const matched = key.slice(prefix.length, key.length - suffix.length);
+      patternMatches.push({ prefixLen: prefix.length, suffixLen: suffix.length, target: map[pattern], matched });
+    }
+  }
+  patternMatches.sort((a, b) => b.prefixLen - a.prefixLen || b.suffixLen - a.suffixLen);
+  for (const m of patternMatches) {
+    const hit = pickExportTarget(m.target, pkgDir, m.matched);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function entryFromPackageJson(pkgDir: string, subpath = ""): string | undefined {
+  const pjPath = join(pkgDir, "package.json");
+  let pj: Record<string, unknown> | undefined;
+  if (isFile(pjPath)) {
+    try {
+      pj = JSON.parse(readFileSync(pjPath, "utf8")) as Record<string, unknown>;
+    } catch {
+      pj = undefined;
+    }
+  }
+
+  if (pj && pj.exports !== undefined) {
+    const fromExports = resolveFromExports(pj.exports, subpath, pkgDir);
+    if (fromExports) return fromExports;
+  }
+
+  if (!subpath) {
+    if (pj) {
+      // Prefer CJS `main` over ESM `module`.
+      for (const field of [pj.main, pj.module]) {
+        if (typeof field === "string" && field && !isDeclFile(field)) {
+          const hit = resolveFileCandidate(resolve(pkgDir, field));
+          if (hit) return hit;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  const subDir = join(pkgDir, subpath);
+  if (isDir(subDir) && isFile(join(subDir, "package.json"))) {
+    const nested = entryFromPackageJson(subDir);
+    if (nested) return nested;
+  }
+  return resolveFileCandidate(subDir);
 }
 
 function compareVersions(a: string, b: string): number {
@@ -71,7 +181,7 @@ function compareVersions(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
-function denoCachePackage(name: string, version?: string): ResolvedPackage | undefined {
+function denoCachePackage(name: string, version?: string, subpath = ""): ResolvedPackage | undefined {
   const base = join(homedir(), ".cache", "deno", "npm", "registry.npmjs.org", ...name.split("/"));
   if (!isDir(base)) return undefined;
   const versions = readdirSync(base)
@@ -81,13 +191,16 @@ function denoCachePackage(name: string, version?: string): ResolvedPackage | und
   for (const v of wanted) {
     const pkgDir = join(base, v);
     const entry =
-      entryFromPackageJson(pkgDir) ??
-      [
-        join(pkgDir, "esm", "src", "index.js"),
-        join(pkgDir, "esm", "index.js"),
-        join(pkgDir, "src", "index.ts"),
-        join(pkgDir, "index.js"),
-      ].find(isFile);
+      entryFromPackageJson(pkgDir, subpath) ??
+      (!subpath
+        ? [
+            join(pkgDir, "script", "src", "index.js"),
+            join(pkgDir, "esm", "src", "index.js"),
+            join(pkgDir, "esm", "index.js"),
+            join(pkgDir, "src", "index.ts"),
+            join(pkgDir, "index.js"),
+          ].find(isFile)
+        : undefined);
     if (entry) return { pkgDir, entryFile: entry };
   }
   return undefined;
@@ -99,7 +212,7 @@ function splitSpecifier(spec: string): { name: string; subpath: string } {
   return { name: parts[0]!, subpath: parts.slice(1).join("/") };
 }
 
-function nodeModulesPackage(name: string, fromDir: string): ResolvedPackage | undefined {
+function nodeModulesPackage(name: string, fromDir: string, subpath = ""): ResolvedPackage | undefined {
   const starts = new Set<string>();
   const addAncestors = (p: string): void => {
     let dir = resolve(p);
@@ -123,8 +236,8 @@ function nodeModulesPackage(name: string, fromDir: string): ResolvedPackage | un
   for (const start of starts) {
     const pkgDir = join(start, "node_modules", ...name.split("/"));
     if (isDir(pkgDir)) {
-      const entry = entryFromPackageJson(pkgDir) ?? join(pkgDir, "index.js");
-      if (isFile(entry)) return { pkgDir, entryFile: entry };
+      const entry = entryFromPackageJson(pkgDir, subpath) ?? (!subpath ? resolveFileCandidate(join(pkgDir, "index.js")) : undefined);
+      if (entry) return { pkgDir, entryFile: entry };
     }
   }
   return undefined;
@@ -144,37 +257,60 @@ export function resolveLibrary(spec: string, fromDir: string): ResolvedPackage {
     return denoCachePackage(name, version) ?? nodeModulesPackage(name, fromDir) ?? fail("package is not installed; run your package manager's install first");
   }
   const { name, subpath } = splitSpecifier(spec);
-  const nm = nodeModulesPackage(name, fromDir);
-  if (subpath) {
-    if (nm) {
-      for (const cand of [join(nm.pkgDir, subpath), join(nm.pkgDir, subpath) + ".js", join(nm.pkgDir, subpath) + ".ts"]) {
-        if (isFile(cand)) return { pkgDir: nm.pkgDir, entryFile: cand };
-      }
-    }
-    const dc = denoCachePackage(name);
-    if (dc) {
-      for (const cand of [join(dc.pkgDir, subpath), join(dc.pkgDir, subpath) + ".js", join(dc.pkgDir, subpath) + ".ts"]) {
-        if (isFile(cand)) return { pkgDir: dc.pkgDir, entryFile: cand };
-      }
-    }
-    return fail(`subpath '${subpath}' not found in package '${name}'`);
-  }
-  return nm ?? denoCachePackage(name) ?? fail("package is not installed; run your package manager's install first");
+  const found = nodeModulesPackage(name, fromDir, subpath) ?? denoCachePackage(name, undefined, subpath);
+  if (found) return found;
+  if (subpath) return fail(`subpath '${subpath}' not found in package '${name}'`);
+  return fail("package is not installed; run your package manager's install first");
 }
 
 // ---------------------------------------------------------------------------
-// Synchronous CommonJS-style loader over the package's ESM/TS files.
+// Synchronous CommonJS-style loader over the package's CJS/ESM/TS files.
 // Relative imports are loaded recursively; bare specifiers resolve like
 // resolveLibrary; node builtins delegate to the real require.
 // ---------------------------------------------------------------------------
 
-const moduleCache = new Map<string, Record<string, unknown>>();
+const rewriteImportMetaTransformer: ts.TransformerFactory<ts.SourceFile> = (context) => (sf) => {
+  const visit = (node: ts.Node): ts.Node => {
+    if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === "meta") {
+      return context.factory.createIdentifier("__reproof_import_meta");
+    }
+    return ts.visitEachChild(node, visit, context);
+  };
+  return ts.visitNode(sf, visit) as ts.SourceFile;
+};
+
+/** Transpile TS/ESM/CJS source to CommonJS while rewriting `import.meta` to
+ *  the injected `__reproof_import_meta` binding so ESM modules can run inside
+ *  CJS wrappers without SyntaxError. */
+export function transpileToCommonJs(source: string, absPath: string): string {
+  const { outputText } = ts.transpileModule(source, {
+    fileName: absPath.replace(/\.[cm]js$/, ".js"),
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      esModuleInterop: true,
+    },
+    transformers: { before: [rewriteImportMetaTransformer] },
+  });
+  return outputText;
+}
+
+export function makeImportMeta(absPath: string): { url: string; dirname: string; filename: string } {
+  return {
+    url: pathToFileURL(absPath).href,
+    dirname: dirname(absPath),
+    filename: absPath,
+  };
+}
+
+const moduleCache = new Map<string, unknown>();
 
 function tryFile(base: string): string | undefined {
-  for (const cand of [base, base + ".js", base + ".ts", base + ".mjs", join(base, "index.js"), join(base, "index.ts")]) {
-    if (isFile(cand) && !cand.endsWith(".d.ts")) return cand;
+  if (isDir(base) && isFile(join(base, "package.json"))) {
+    const nested = entryFromPackageJson(base);
+    if (nested) return nested;
   }
-  return undefined;
+  return resolveFileCandidate(base);
 }
 
 function makeRequire(dir: string): (spec: string) => unknown {
@@ -192,18 +328,33 @@ function makeRequire(dir: string): (spec: string) => unknown {
 }
 
 export function loadModuleFile(absPath: string): Record<string, unknown> {
-  const cached = moduleCache.get(absPath);
-  if (cached) return cached;
+  if (moduleCache.has(absPath)) return moduleCache.get(absPath) as Record<string, unknown>;
   const source = readFileSync(absPath, "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    fileName: absPath.replace(/\.mjs$/, ".js"),
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
-  });
-  const mod: { exports: Record<string, unknown> } = { exports: {} };
+  if (absPath.endsWith(".json")) {
+    const parsed = JSON.parse(source) as Record<string, unknown>;
+    moduleCache.set(absPath, parsed);
+    return parsed;
+  }
+  const outputText = transpileToCommonJs(source, absPath);
+  const mod: { exports: unknown } = { exports: {} };
   moduleCache.set(absPath, mod.exports);
-  const fn = new Function("module", "exports", "require", "__dirname", "__filename", outputText);
-  fn(mod, mod.exports, makeRequire(dirname(absPath)), dirname(absPath), absPath);
-  return mod.exports;
+  try {
+    const fn = new Function(
+      "module",
+      "exports",
+      "require",
+      "__dirname",
+      "__filename",
+      "__reproof_import_meta",
+      outputText,
+    );
+    fn(mod, mod.exports, makeRequire(dirname(absPath)), dirname(absPath), absPath, makeImportMeta(absPath));
+  } catch (e) {
+    moduleCache.delete(absPath);
+    throw e;
+  }
+  moduleCache.set(absPath, mod.exports);
+  return mod.exports as Record<string, unknown>;
 }
 
 export function loadLibraryExports(spec: string, fromDir: string): Record<string, unknown> {

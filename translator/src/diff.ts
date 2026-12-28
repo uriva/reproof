@@ -17,16 +17,17 @@
 //   3 = no semantic changes, but --strict was set and unverified entries exist
 //   1 = usage, git, or runtime error
 import { writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
 import { formatValue } from "./counterexample.js";
 import { collectUnverifiedDiagnostics, type UnverifiedReason } from "./diagnostics.js";
 import {
+  createGitFileReader,
   extractChangedCallables,
   getChangedTsFiles,
   resolveDiffSpec,
   type ChangedCallablePair,
 } from "./diff-extract.js";
-import { fuzzSourcePair, type FuzzResult } from "./fuzz.js";
+import { fuzzSourcePair, type FuzzResult, type VirtualFileReader } from "./fuzz.js";
 import { findLeanCwd, provePair } from "./prove.js";
 
 export type AssuranceVerdict = "proven" | "semantic-change" | "unverified";
@@ -82,6 +83,8 @@ export interface AuditPairOptions {
   timeoutMs: number;
   fuzzTimeoutMs: number;
   noFuzz: boolean;
+  beforeReadFile?: VirtualFileReader;
+  afterReadFile?: VirtualFileReader;
 }
 
 export interface DiffAuditOptions {
@@ -265,7 +268,11 @@ export async function auditChangedPair(
       beforeName,
       opts.fuzzTimeoutMs,
       afterName,
-      dirname(afterAbs),
+      undefined,
+      {
+        beforeReadFile: opts.beforeReadFile,
+        afterReadFile: opts.afterReadFile,
+      },
     );
     if (fuzzRes.discrepancy) {
       const d = fuzzRes.discrepancy;
@@ -416,6 +423,8 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
     timeoutMs: (opts.timeoutSec ?? 20) * 1000,
     fuzzTimeoutMs: opts.fuzzTimeoutMs ?? 150,
     noFuzz: opts.noFuzz ?? false,
+    beforeReadFile: createGitFileReader(spec.cwd, spec.base),
+    afterReadFile: spec.head ? createGitFileReader(spec.cwd, spec.head) : undefined,
   };
 
   const entries: DiffFunctionReport[] = [];

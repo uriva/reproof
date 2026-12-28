@@ -114,6 +114,35 @@ function collectThisMutations(body: ts.Block | ts.Expression, fieldNames: Set<st
   return { mutatesField, calledThisMethods };
 }
 
+const fieldVar = (name: string): string => `__field_${name}`;
+
+function rewriteCtorStmt(stmt: ts.Statement, sf: ts.SourceFile, fieldNames: ReadonlySet<string>): string {
+  const start = stmt.getStart(sf);
+  const raw = sf.text.slice(start, stmt.getEnd());
+  const replacements: { from: number; to: number; text: string }[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ThisKeyword) {
+      const prop = memberNameText(node.name) ?? node.name.text;
+      if (fieldNames.has(prop)) {
+        replacements.push({ from: node.getStart(sf) - start, to: node.getEnd() - start, text: fieldVar(prop) });
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(stmt);
+  if (replacements.length === 0) return raw;
+  replacements.sort((a, b) => a.from - b.from);
+  let out = "";
+  let cursor = 0;
+  for (const r of replacements) {
+    if (r.from < cursor) continue;
+    out += raw.slice(cursor, r.from) + r.text;
+    cursor = r.to;
+  }
+  return out + raw.slice(cursor);
+}
+
 function rewriteMethodBody(
   body: ts.Block | ts.Expression,
   sf: ts.SourceFile,
@@ -121,8 +150,9 @@ function rewriteMethodBody(
   method: MethodInfo,
 ): string {
   const inlineMap = new Map(cls.inlineConstFields.map((f) => [f.name, f.initText!]));
-  const statePackExpr = `{ ${cls.fields.map((f) => f.name).join(", ")} }`;
-  const ctorFieldArgs = cls.fields.map((f) => f.name).join(", ");
+  const fieldNameSet = new Set(cls.fields.map((f) => f.name));
+  const statePackExpr = `{ ${cls.fields.map((f) => `${f.name}: ${fieldVar(f.name)}`).join(", ")} }`;
+  const ctorFieldArgs = cls.fields.map((f) => fieldVar(f.name)).join(", ");
   let tmpCounter = 0;
 
   const rewriteExpr = (node: ts.Node): string => {
@@ -166,7 +196,8 @@ function rewriteMethodBody(
         if (cls.isStateful) return `${cls.name}__${prop}(${statePackExpr})`;
         return `${cls.name}__${prop}(${ctorFieldArgs})`;
       }
-      return prop;
+      if (fieldNameSet.has(prop)) return fieldVar(prop);
+      return cls.isStateful ? `__self.${prop}` : prop;
     }
     // Reconstruct node preserving structure by replacing rewritten child spans
     return rewriteSpan(node);
@@ -196,7 +227,7 @@ function rewriteMethodBody(
         const argList = stmt.expression.arguments.map((a) => rewriteExpr(a)).join(", ");
         const allArgs = argList ? `${statePackExpr}, ${argList}` : statePackExpr;
         const tmp = `__st${++tmpCounter}`;
-        const assigns = cls.fields.map((f) => `${f.name} = ${tmp}.${f.name};`).join(" ");
+        const assigns = cls.fields.map((f) => `${fieldVar(f.name)} = ${tmp}.${f.name};`).join(" ");
         return `{ const ${tmp} = ${cls.name}__${mName}(${allArgs}); ${assigns} }`;
       }
     }
@@ -778,15 +809,20 @@ export function desugarClasses(
           return f.name;
         });
         if ((cls.ctorBody && cls.ctorBody.statements.length > 0) || cls.ctorPrelude.length > 0) {
+          const ctorFieldNames = new Set(cls.fields.map((f) => f.name));
           const decls = cls.fields
-            .filter((f) => !f.fromCtorParam)
-            .map((f) => `  let ${f.name}: ${f.typeText} = ${f.initText ?? "0"};`)
+            .map((f) =>
+              f.fromCtorParam
+                ? `  let ${fieldVar(f.name)}: ${f.typeText} = ${f.name};`
+                : `  let ${fieldVar(f.name)}: ${f.typeText} = ${f.initText ?? "0"};`,
+            )
             .join("\n");
           const bodyText = (cls.ctorBody?.statements ?? [])
-            .map((s) => `  ${s.getText(sf).replace(/\bthis\./g, "")}`)
+            .map((s) => `  ${rewriteCtorStmt(s, sf, ctorFieldNames)}`)
             .join("\n");
           const preludeText = cls.ctorPrelude.join("\n");
-          lines.push(`function ${cls.name}__new(${ctorSig}): ${cls.name}__State {\n${preludeText}\n${decls}\n${bodyText}\n  return { ${cls.fields.map((f) => f.name).join(", ")} };\n}`);
+          const packFields = cls.fields.map((f) => `${f.name}: ${fieldVar(f.name)}`).join(", ");
+          lines.push(`function ${cls.name}__new(${ctorSig}): ${cls.name}__State {\n${preludeText}\n${decls}\n${bodyText}\n  return { ${packFields} };\n}`);
         } else {
           lines.push(`function ${cls.name}__new(${ctorSig}): ${cls.name}__State {\n  return { ${initProps.join(", ")} };\n}`);
         }
@@ -800,10 +836,10 @@ export function desugarClasses(
         const retAnn = g.returnTypeText ? `: ${g.returnTypeText}` : "";
         const body = rewriteMethodBody(g.body, sf, cls, g);
         if (cls.isStateful) {
-          const unpack = cls.fields.map((f) => `  const ${f.name}: ${f.typeText} = __self.${f.name};`).join("\n");
+          const unpack = cls.fields.map((f) => `  const ${fieldVar(f.name)}: ${f.typeText} = __self.${f.name};`).join("\n");
           lines.push(`function ${cls.name}__${g.name}(__self: ${cls.name}__State)${retAnn} {\n${unpack}\n${body}\n}`);
         } else {
-          const fParams = cls.fields.map((f) => `${f.name}: ${f.typeText}`).join(", ");
+          const fParams = cls.fields.map((f) => `${fieldVar(f.name)}: ${f.typeText}`).join(", ");
           lines.push(`function ${cls.name}__${g.name}(${fParams})${retAnn} {\n${body}\n}`);
         }
       }
@@ -823,13 +859,13 @@ export function desugarClasses(
         if (cls.isStateful) {
           const sigParams = m.paramsText ? `__self: ${cls.name}__State, ${m.paramsText}` : `__self: ${cls.name}__State`;
           const kw = m.mutates ? "let" : "const";
-          const unpack = cls.fields.map((f) => `  ${kw} ${f.name}: ${f.typeText} = __self.${f.name};`).join("\n");
+          const unpack = cls.fields.map((f) => `  ${kw} ${fieldVar(f.name)}: ${f.typeText} = __self.${f.name};`).join("\n");
           const retType = m.mutates
             ? (m.isVoid ? `${cls.name}__State` : `[${cls.name}__State, ${m.returnTypeText}]`)
             : m.returnTypeText;
           lines.push(`${asyncKw}function ${cls.name}__${m.name}(${sigParams}): ${retType} {\n${unpack}\n${body}\n}`);
         } else {
-          const fParams = cls.fields.map((f) => `${f.name}: ${f.typeText}`).join(", ");
+          const fParams = cls.fields.map((f) => `${fieldVar(f.name)}: ${f.typeText}`).join(", ");
           const sigParams = fParams ? (m.paramsText ? `${fParams}, ${m.paramsText}` : fParams) : m.paramsText;
           const retAnn = m.returnTypeText ? `: ${m.returnTypeText}` : "";
           lines.push(`${asyncKw}function ${cls.name}__${m.name}(${sigParams})${retAnn} {\n${body}\n}`);
@@ -842,8 +878,8 @@ export function desugarClasses(
         if (target && !cls.isStateful) {
           const body = rewriteMethodBody(target.body, sf, cls, target);
           // Only include constructor fields actually referenced by the desugared body (dead-field elimination).
-          const usedFields = cls.fields.filter((f) => new RegExp(`\\b${f.name}\\b`).test(body));
-          const fParams = usedFields.map((f) => `${f.name}: ${f.typeText}`).join(", ");
+          const usedFields = cls.fields.filter((f) => new RegExp(`\\b${fieldVar(f.name)}\\b`).test(body));
+          const fParams = usedFields.map((f) => `${fieldVar(f.name)}: ${f.typeText}`).join(", ");
           const sigParams = fParams ? (target.paramsText ? `${fParams}, ${target.paramsText}` : fParams) : target.paramsText;
           const retAnn = target.returnTypeText && target.returnTypeText !== "void" ? `: ${target.returnTypeText}` : "";
           lines.push(`export function ${entryName}(${sigParams})${retAnn} {\n${body}\n}`);
