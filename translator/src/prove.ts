@@ -9,6 +9,7 @@ import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
 import { checkUntypedCallers, formatUntypedCallerRefutation } from "./export-check.js";
 import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
+import type { VirtualFileReader } from "./resolve-types.js";
 import { TranslateError, leanTypeCode, sameLeanType, sourceHasTryOrThrow, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
 
 export type Verdict = "proven" | "refuted" | "inconclusive" | "unsupported";
@@ -41,6 +42,9 @@ export interface ProveOptions {
   /** Bounded-domain hypotheses by before-file parameter name, e.g.
    *  { day: { lo: 1, hi: 31 } } proves ∀ day, 1 ≤ day ≤ 31 → old = new. */
   bounds?: Record<string, { lo: number; hi: number }>;
+  /** Optional virtual file readers for before/after git revisions (e.g. `reproof diff`). */
+  beforeReadFile?: VirtualFileReader;
+  afterReadFile?: VirtualFileReader;
   onStart?: (info: { totalAttempts: number; oldLeanName: string; newLeanName: string }) => void;
   onAttemptFailed?: (info: { attempt: number; totalAttempts: number; proofBody: string }) => void;
 }
@@ -112,21 +116,28 @@ export function provePair(
   const beforeDir = dirname(resolve(beforeName));
   const afterDir = dirname(resolve(afterName));
   const enableExceptions =
-    sourceHasTryOrThrow(beforeText, beforeName, entry) ||
-    sourceHasTryOrThrow(afterText, afterName, afterEntry);
-  const translateOpts = enableExceptions ? { enableExceptions: true } : {};
+    sourceHasTryOrThrow(beforeText, beforeName, entry, [beforeDir, afterDir], opts.beforeReadFile) ||
+    sourceHasTryOrThrow(afterText, afterName, afterEntry, [afterDir, beforeDir], opts.afterReadFile);
+  const beforeTranslateOpts = {
+    ...(enableExceptions ? { enableExceptions: true } : {}),
+    ...(opts.beforeReadFile ? { readFile: opts.beforeReadFile } : {}),
+  };
+  const afterTranslateOpts = {
+    ...(enableExceptions ? { enableExceptions: true } : {}),
+    ...(opts.afterReadFile ? { readFile: opts.afterReadFile } : {}),
+  };
   let oldUnit: TranslatedUnit | undefined;
   let newUnit: TranslatedUnit | undefined;
   let beforeTranslateError: string | undefined;
   let afterTranslateError: string | undefined;
   try {
-    oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir], translateOpts);
+    oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir], beforeTranslateOpts);
   } catch (e) {
     if (e instanceof TranslateError) beforeTranslateError = e.message;
     else throw e;
   }
   try {
-    newUnit = translateSource(afterText, afterName, "new_", afterEntry, [afterDir, beforeDir], translateOpts);
+    newUnit = translateSource(afterText, afterName, "new_", afterEntry, [afterDir, beforeDir], afterTranslateOpts);
   } catch (e) {
     if (e instanceof TranslateError) afterTranslateError = e.message;
     else throw e;
@@ -163,6 +174,23 @@ export function provePair(
       verdict: "refuted",
       detail:
         `the signature of '${entry}' changed\n  before: ${sigOf(o.params, o.returnType)}\n  after:  ${sigOf(n.params, n.returnType)}`,
+      oldUnit,
+      newUnit,
+    };
+  }
+
+  const oAbs = o.abstractParams ?? [];
+  const nAbs = n.abstractParams ?? [];
+  const sameAbstracts =
+    oAbs.length === nAbs.length &&
+    oAbs.every((p, i) => p.leanName === nAbs[i]!.leanName && sameLeanType(p.type, nAbs[i]!.type));
+  if (!sameAbstracts) {
+    const oNames = oAbs.map((p) => p.leanName).join(", ") || "none";
+    const nNames = nAbs.map((p) => p.leanName).join(", ") || "none";
+    return {
+      verdict: "unsupported",
+      detail:
+        `opaque truthiness/cast assumptions differ between before (${oNames}) and after (${nNames}); cannot soundly compare without knowing the runtime type`,
       oldUnit,
       newUnit,
     };
@@ -227,6 +255,8 @@ export function provePair(
         entry, o.params, undefined,
         o.params.map((p) => opts.bounds?.[p.tsName]),
         afterEntry,
+        opts.beforeReadFile,
+        opts.afterReadFile,
       );
       if (cx) {
         return { verdict: "refuted", detail: "counterexample found", counterexample: cx, totalAttempts: candidates.length, oldUnit, newUnit };

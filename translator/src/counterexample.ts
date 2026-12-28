@@ -11,6 +11,7 @@ import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { desugarClasses } from "./desugar-classes.js";
 import { loadLibraryExports } from "./libload.js";
+import { isRelativeSpecifier, resolveRelativeTsFile, type VirtualFileReader } from "./resolve-types.js";
 import type { ParamMeta } from "./translate.js";
 import { isExceptType, isOptionType, sameLeanType, type LeanType } from "./types.js";
 
@@ -37,35 +38,70 @@ function tagFn<F extends (...args: unknown[]) => unknown>(label: string, fn: F):
 
 type AnyFn = (...args: unknown[]) => unknown;
 
-function loadFunctions(sourceText: string, fileName: string, names: string[], entry: string): Record<string, AnyFn> {
+function loadModuleExports(
+  sourceText: string,
+  fileName: string,
+  entry: string | undefined,
+  readFile: VirtualFileReader | undefined,
+  cache: Map<string, Record<string, unknown>>,
+): Record<string, unknown> {
+  const abs = resolve(fileName);
   let effectiveSource = sourceText;
-  try {
-    effectiveSource = desugarClasses(sourceText, fileName, entry, (_node, msg) => {
-      throw new Error(msg);
-    }).source;
-  } catch {
-    effectiveSource = sourceText;
+  if (entry) {
+    try {
+      effectiveSource = desugarClasses(sourceText, abs, entry, (_node, msg) => {
+        throw new Error(msg);
+      }).source;
+    } catch {
+      effectiveSource = sourceText;
+    }
   }
   const { outputText } = ts.transpileModule(effectiveSource, {
-    fileName,
+    fileName: abs,
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   });
-  const mod: { exports: Record<string, AnyFn> } = { exports: {} };
-  const fromDir = dirname(resolve(fileName));
-  const requireStub = (spec: string): unknown => loadLibraryExports(spec, fromDir);
+  const mod: { exports: Record<string, unknown> } = { exports: {} };
+  cache.set(abs, mod.exports);
+  const fromDir = dirname(abs);
+  const requireStub = (spec: string): unknown => {
+    if (isRelativeSpecifier(spec)) {
+      const hit = resolveRelativeTsFile([fromDir], spec, readFile);
+      if (hit) {
+        const cached = cache.get(hit.filePath);
+        if (cached) return cached;
+        return loadModuleExports(hit.text, hit.filePath, undefined, readFile, cache);
+      }
+    }
+    return loadLibraryExports(spec, fromDir);
+  };
   const defaultIsPromise = (x: unknown): boolean =>
     x != null && typeof (x as { then?: unknown }).then === "function" &&
     typeof (x as { catch?: unknown }).catch === "function" &&
     typeof (x as { finally?: unknown }).finally === "function";
+  const exposeEntry =
+    entry && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(entry)
+      ? `\nif (typeof exports[${JSON.stringify(entry)}] === "undefined") { try { if (typeof ${entry} === "function") exports[${JSON.stringify(entry)}] = ${entry}; } catch (_) {} }\n`
+      : "";
   const fn = new Function(
     "module",
     "exports",
     "require",
     "isPromise",
-    `${outputText}\nmodule.exports = { ${names.join(", ")} };`,
+    `${outputText}${exposeEntry}`,
   );
   fn(mod, mod.exports, requireStub, defaultIsPromise);
+  cache.set(abs, mod.exports);
   return mod.exports;
+}
+
+function loadFunctions(
+  sourceText: string,
+  fileName: string,
+  _names: string[],
+  entry: string,
+  readFile?: VirtualFileReader,
+): Record<string, AnyFn> {
+  return loadModuleExports(sourceText, fileName, entry, readFile, new Map()) as Record<string, AnyFn>;
 }
 
 const INT_DOMAIN = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10];
@@ -165,6 +201,9 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
     return out;
   }
   if (t.kind === "opaque") {
+    if (t.name === "any" || t.name === "unknown") {
+      return [null, undefined, 0, "", false, { __opaque: t.name, id: 1 }, { __opaque: t.name, id: 2 }];
+    }
     return [{ __opaque: t.name, id: 1 }, { __opaque: t.name, id: 2 }];
   }
   return [];
@@ -227,9 +266,11 @@ export function findCounterexample(
   maxCombos = 20000,
   intBounds?: ({ lo: number; hi: number } | undefined)[],
   afterEntry = entry,
+  beforeReadFile?: VirtualFileReader,
+  afterReadFile?: VirtualFileReader,
 ): Counterexample | null {
-  const oldFns = loadFunctions(beforeText, beforeFile, beforeNames, entry);
-  const newFns = loadFunctions(afterText, afterFile, afterNames, afterEntry);
+  const oldFns = loadFunctions(beforeText, beforeFile, beforeNames, entry, beforeReadFile);
+  const newFns = loadFunctions(afterText, afterFile, afterNames, afterEntry, afterReadFile);
   const oldFn = oldFns[entry];
   const newFn = newFns[afterEntry];
   if (!oldFn || !newFn) return null;

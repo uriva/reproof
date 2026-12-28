@@ -109,12 +109,14 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
   const n = newUnit.entry;
   const opaqueNames = new Set<string>();
   for (const fn of [...oldUnit.functions, ...newUnit.functions]) {
+    for (const p of fn.abstractParams ?? []) collectOpaqueTypes(p.type, opaqueNames);
     for (const p of fn.params) collectOpaqueTypes(p.type, opaqueNames);
     collectOpaqueTypes(fn.returnType, opaqueNames);
   }
   const opaqueDecls = [...opaqueNames].sort().map((name) => `opaque TsOpaque_${name} : Type`).join("\n");
-  const binders = o.params.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
-  const vars = o.params.map((p) => p.leanName).join(" ");
+  const allParams = [...(o.abstractParams ?? []), ...o.params];
+  const binders = allParams.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
+  const vars = allParams.map((p) => p.leanName).join(" ");
   const theoremName = `${o.leanName}_equiv_${n.leanName}`;
   const hyps = bounds.map((b) => `${b.lo} ≤ ${b.leanName} → ${b.leanName} ≤ ${b.hi} →`).join(" ");
   const stmt = binders
@@ -922,7 +924,8 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
 
 export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, bounds: ParamBound[] = []): string[] {
   const hypNames = bounds.flatMap((b) => [`${b.leanName}_lo`, `${b.leanName}_hi`]);
-  const intros = [...oldUnit.entry.params.map((p) => p.leanName), ...hypNames].join(" ");
+  const allEntryParams = [...(oldUnit.entry.abstractParams ?? []), ...oldUnit.entry.params];
+  const intros = [...allEntryParams.map((p) => p.leanName), ...hypNames].join(" ");
   const intro = intros ? `intro ${intros}; ` : "";
   const defsList = [
     ...oldUnit.functions.map((f) => f.leanName),
