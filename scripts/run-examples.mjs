@@ -115,6 +115,12 @@ const cases = [
   { dir: "104-charcode-predicates", entry: "isValidIdentifier", expect: 0 },
   { dir: "105-partition-juxt-complement", entry: "partitionItems", expect: 0 },
   { dir: "106-charcode-map-every", entry: "isValidIdentifier", expect: 0 },
+  { dir: "107-option-int-truthiness-refute", entry: "formatId", expect: 2 },
+  { dir: "108-option-string-truthiness-refute", entry: "displayLabel", expect: 2 },
+  { dir: "109-option-bool-truthiness-refute", entry: "isEnabled", expect: 2 },
+  { dir: "110-option-filter-boolean-refute", entry: "keepTruthy", expect: 2 },
+  { dir: "111-option-truthiness-equivalence", entry: "classifyOptions", expect: 0 },
+  { dir: "112-option-opaque-truthiness-reject", entry: "hasToken", expect: 1 },
 ];
 
 let failures = 0;
