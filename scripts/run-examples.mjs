@@ -121,6 +121,8 @@ const cases = [
   { dir: "110-option-filter-boolean-refute", entry: "keepTruthy", expect: 2 },
   { dir: "111-option-truthiness-equivalence", entry: "classifyOptions", expect: 0 },
   { dir: "112-option-opaque-truthiness-reject", entry: "hasToken", expect: 1 },
+  { dir: "113-switch-to-record-find-table", entry: "statusLabel", expect: 0 },
+  { dir: "114-tuple-find-truthy-narrowing", entry: "resolveTierLabel", expect: 0 },
 ];
 
 let failures = 0;
