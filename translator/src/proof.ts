@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { leanTypeCode, type TranslatedUnit } from "./translate.js";
-import { collectOpaqueTypes, isAsyncType, isListType, isOptionType } from "./types.js";
+import { collectOpaqueTypes, isAsyncType, isListType, isOptionType, isTaggedUnionType } from "./types.js";
 
 /** A bounded-domain hypothesis for one entry parameter (by Lean name):
  *  the theorem becomes ∀ …, lo ≤ p → p ≤ hi → old … = new …. */
@@ -93,6 +93,11 @@ const ASYNC_DEFS = [
   "tsPromiseAll2",
   "tsAnyPromise",
   "tsUnwrapSyncList",
+];
+
+const EXCEPT_DEFS = [
+  "Except.bind",
+  "tsErrTruthy",
 ];
 
 export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, proofBody: string, bounds: ParamBound[] = []): string {
@@ -324,6 +329,31 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "",
     "def tsAnyPromise {α : Type} (xs : List (TsAsync α)) : Bool :=",
     "  xs.any tsIsPromise",
+    "",
+    "inductive TsErr where",
+    "  | undef",
+    "  | nullVal",
+    "  | boolVal (b : Bool)",
+    "  | intVal (n : Int)",
+    "  | strVal (s : String)",
+    "  | errObj (name : String) (message : String)",
+    "  | opaqueVal (id : Int) (truthy : Bool)",
+    "deriving DecidableEq, Repr",
+    "",
+    "def tsErrTruthy : TsErr → Bool",
+    "  | .undef => false",
+    "  | .nullVal => false",
+    "  | .boolVal b => b",
+    "  | .intVal n => decide (n ≠ 0)",
+    "  | .strVal s => decide (s ≠ \"\")",
+    "  | .errObj _ _ => true",
+    "  | .opaqueVal _ t => t",
+    "",
+    "inductive TsOutcome (σ ρ : Type) where",
+    "  | fall (state : σ)",
+    "  | ret (val : ρ)",
+    "  | err (state : σ) (e : TsErr)",
+    "deriving DecidableEq, Repr",
     "",
     "theorem tsFlatten_map_singleton {α β : Type} (f : α → β) (xs : List α) :",
     "    (List.map (fun x => [f x]) xs).flatten = List.map f xs := by",
@@ -822,10 +852,10 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     "Option.orElse",
   ];
   const defs = defsList.join(", ");
-  const richDefs = [...defsList, ...LOOP_LEMMAS, ...ASYNC_DEFS].join(", ");
+  const richDefs = [...defsList, ...LOOP_LEMMAS, ...ASYNC_DEFS, ...EXCEPT_DEFS].join(", ");
   const boolParams = oldUnit.entry.params.filter((p) => p.type === "Bool").map((p) => p.leanName);
   const caseParams = oldUnit.entry.params
-    .filter((p) => isOptionType(p.type) || isAsyncType(p.type))
+    .filter((p) => isOptionType(p.type) || isAsyncType(p.type) || p.type === "TsErr" || isTaggedUnionType(p.type))
     .map((p) => p.leanName);
 
   // Bounded-domain candidates (single bounded Int parameter): enumerate the
@@ -940,6 +970,22 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     );
   }
 
+  const exceptCandidates: string[] = [];
+  const usesExcept =
+    oldUnit.defsCode.includes("Except.") ||
+    newUnit.defsCode.includes("Except.") ||
+    oldUnit.defsCode.includes("TsOutcome") ||
+    newUnit.defsCode.includes("TsOutcome") ||
+    oldUnit.defsCode.includes("TsErr") ||
+    newUnit.defsCode.includes("TsErr");
+  if (usesExcept) {
+    const exDefs = [...defsList, ...EXCEPT_DEFS].join(", ");
+    exceptCandidates.push(
+      `by ${intro}simp [${exDefs}]; grind`,
+      `by ${intro}simp [${exDefs}]; repeat (split <;> simp_all [${exDefs}]) <;> grind`,
+    );
+  }
+
   const candidates = [
     ...bounded,
     // Definitional equality: rename / extract-variable / extract-function /
@@ -947,6 +993,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}rfl`,
     `by ${intro}cases ${boolParams[0] ?? ""} <;> simp [${defs}]`,
     `by ${intro}simp [${defs}]`,
+    ...exceptCandidates,
     ...charCodeAtCandidates,
     ...findCandidates,
     `by ${intro}simp [${richDefs}]`,

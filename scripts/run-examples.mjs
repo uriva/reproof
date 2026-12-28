@@ -127,6 +127,11 @@ const cases = [
   { dir: "116-for-of-array-destructuring", entry: "formatPairs", expect: 0 },
   { dir: "117-in-operator-lookup-table", entry: "lookupPriority", expect: 0 },
   { dir: "118-unsupported-in-proto-key", entry: "lookupLabel", expect: 1 },
+  { dir: "119-try-catch-extract-helper", entry: "loadOrFallback", expect: 0 },
+  { dir: "120-nested-try-throw-propagation", entry: "runPipeline", expect: 0 },
+  { dir: "121-catch-undefined-sentinel-refute", entry: "executeWithGuard", expect: 2 },
+  { dir: "122-swallowed-throw-refute", entry: "parsePositive", expect: 2 },
+  { dir: "123-unsupported-try-finally-reject", entry: "withCleanup", expect: 1 },
 ];
 
 let failures = 0;

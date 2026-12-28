@@ -100,16 +100,14 @@ const UNSUPPORTED_GLOBAL_FNS = new Set([
   "structuredClone",
 ]);
 
+const SUPPORTED_ERROR_CTORS = new Set(["Error", "TypeError", "RangeError", "SyntaxError"]);
+
 const UNSUPPORTED_CTORS = new Set([
   "Map",
   "WeakMap",
   "WeakSet",
   "Date",
   "RegExp",
-  "Error",
-  "TypeError",
-  "RangeError",
-  "SyntaxError",
   "URL",
   "URLSearchParams",
   "Promise",
@@ -274,11 +272,47 @@ function isSupportedObjectCall(prop: string, node: ts.CallExpression): boolean {
   return false;
 }
 
+function isDiscriminatedUnion(nonNull: readonly ts.TypeNode[]): boolean {
+  if (nonNull.length < 2) return false;
+  if (!nonNull.every((p) => ts.isTypeLiteralNode(p))) return false;
+  const literals = nonNull as ts.TypeLiteralNode[];
+  const getPropName = (m: ts.PropertySignature): string | undefined =>
+    ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : undefined;
+  const getTag = (t: ts.TypeNode | undefined): { kind: "Bool" | "String"; key: string } | undefined => {
+    if (!t || !ts.isLiteralTypeNode(t)) return undefined;
+    if (t.literal.kind === ts.SyntaxKind.TrueKeyword) return { kind: "Bool", key: "true" };
+    if (t.literal.kind === ts.SyntaxKind.FalseKeyword) return { kind: "Bool", key: "false" };
+    if (ts.isStringLiteral(t.literal)) return { kind: "String", key: t.literal.text };
+    return undefined;
+  };
+  for (const m of literals[0]!.members) {
+    if (!ts.isPropertySignature(m) || m.questionToken) continue;
+    const name = getPropName(m);
+    const firstTag = getTag(m.type);
+    if (!name || !firstTag) continue;
+    const keys = new Set([firstTag.key]);
+    let allMatch = true;
+    for (let i = 1; i < literals.length; i++) {
+      const prop = literals[i]!.members.find(
+        (bm) => ts.isPropertySignature(bm) && !bm.questionToken && getPropName(bm) === name,
+      ) as ts.PropertySignature | undefined;
+      const tag = prop ? getTag(prop.type) : undefined;
+      if (!tag || tag.kind !== firstTag.kind || keys.has(tag.key)) {
+        allMatch = false;
+        break;
+      }
+      keys.add(tag.key);
+    }
+    if (allMatch && (firstTag.kind === "String" || literals.length === 2)) return true;
+  }
+  return false;
+}
 function inspectTypeNode(
   t: ts.TypeNode,
   sf: ts.SourceFile,
   fileName: string,
   add: (d: RawDiagnostic) => void,
+  allowUnknown = false,
 ): void {
   const walkType = (n: ts.TypeNode): void => {
     if (n.kind === ts.SyntaxKind.AnyKeyword) {
@@ -291,12 +325,14 @@ function inspectTypeNode(
       return;
     }
     if (n.kind === ts.SyntaxKind.UnknownKeyword) {
-      add({
-        category: "type-boundary",
-        construct: "unknown type",
-        message: "uses `unknown` type, which cannot be mapped to a concrete Lean type",
-        location: locOf(sf, fileName, n),
-      });
+      if (!allowUnknown) {
+        add({
+          category: "type-boundary",
+          construct: "unknown type",
+          message: "uses `unknown` type, which cannot be mapped to a concrete Lean type",
+          location: locOf(sf, fileName, n),
+        });
+      }
       return;
     }
     if (ts.isIntersectionTypeNode(n)) {
@@ -346,11 +382,11 @@ function inspectTypeNode(
       const isSyncAsync =
         nonNull.length === 2 &&
         nonNull.some((p) => ts.isTypeReferenceNode(p) && ts.isIdentifier(p.typeName) && p.typeName.text === "Promise");
-      if (nonNull.length > 1 && !allLiterals && !isSyncAsync) {
+      if (nonNull.length > 1 && !allLiterals && !isSyncAsync && !isDiscriminatedUnion(nonNull)) {
         add({
           category: "type-boundary",
           construct: `union type (${n.getText(sf)})`,
-          message: `multi-branch union \`${n.getText(sf)}\` is not supported (only nullable T | null | undefined, literal unions, and T | Promise<T>)`,
+          message: `multi-branch union \`${n.getText(sf)}\` is not supported (only nullable T | null | undefined, literal unions, discriminated unions, and T | Promise<T>)`,
           location: locOf(sf, fileName, n),
         });
       }
@@ -544,30 +580,89 @@ export function collectSingleSideDiagnostics(
     if (!color.has(fnName)) detectCycle(fnName, [fnName]);
   }
 
+  const hasReachableTryOrThrow = (() => {
+    let found = false;
+    const scan = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isTryStatement(n) || ts.isThrowStatement(n)) { found = true; return; }
+      n.forEachChild(scan);
+    };
+    for (const n of nodesToWalk) scan(n);
+    return found;
+  })();
+
   // Track variable types & freshly-allocated local arrays per scope (best-effort).
   const walkNode = (
     node: ts.Node,
     inLoop: boolean,
     inClass: boolean,
+    inAsync: boolean,
     paramNames: ReadonlySet<string>,
     localArrays: ReadonlySet<string>,
     varTypeNames: ReadonlyMap<string, string>,
   ): void => {
     // 1. Statements
     if (ts.isTryStatement(node)) {
-      add({
-        category: "syntax",
-        construct: "try/catch",
-        message: "`try/catch/finally` exception handling is not modelled in the Lean subset",
-        location: locOf(sf, fileName, node),
-      });
+      if (node.finallyBlock) {
+        add({
+          category: "syntax",
+          construct: "try/finally",
+          message: "`finally` cleanup blocks are not modelled in the Lean subset",
+          location: locOf(sf, fileName, node.finallyBlock),
+        });
+      }
+      if (!node.catchClause) {
+        add({
+          category: "syntax",
+          construct: "try without catch",
+          message: "`try` without `catch` is not supported in the Lean subset",
+          location: locOf(sf, fileName, node),
+        });
+      }
+      if (inAsync) {
+        add({
+          category: "syntax",
+          construct: "async try/catch",
+          message: "`try/catch` inside `async` functions is not yet modelled in the Lean subset",
+          location: locOf(sf, fileName, node),
+        });
+      }
+      if (inLoop) {
+        add({
+          category: "syntax",
+          construct: "try/catch in loop",
+          message: "`try/catch` inside loops is not yet modelled in the Lean subset",
+          location: locOf(sf, fileName, node),
+        });
+      }
+      if (node.catchClause?.variableDeclaration && !ts.isIdentifier(node.catchClause.variableDeclaration.name)) {
+        add({
+          category: "syntax",
+          construct: "catch destructuring",
+          message: "destructured `catch` bindings are not supported in the Lean subset",
+          location: locOf(sf, fileName, node.catchClause.variableDeclaration),
+        });
+      }
+      if (node.catchClause?.variableDeclaration?.type) {
+        inspectTypeNode(node.catchClause.variableDeclaration.type, sf, fileName, add, true);
+      }
     } else if (ts.isThrowStatement(node)) {
-      add({
-        category: "syntax",
-        construct: "throw",
-        message: "`throw` exception control flow is not modelled in the Lean subset",
-        location: locOf(sf, fileName, node),
-      });
+      if (inAsync) {
+        add({
+          category: "syntax",
+          construct: "async throw",
+          message: "`throw` inside `async` functions is not yet modelled in the Lean subset",
+          location: locOf(sf, fileName, node),
+        });
+      }
+      if (inLoop) {
+        add({
+          category: "syntax",
+          construct: "throw in loop",
+          message: "`throw` inside loops is not yet modelled in the Lean subset",
+          location: locOf(sf, fileName, node),
+        });
+      }
     } else if (ts.isWhileStatement(node)) {
       add({
         category: "syntax",
@@ -669,7 +764,7 @@ export function collectSingleSideDiagnostics(
           }
         }
         if (p.type) {
-          inspectTypeNode(p.type, sf, fileName, add);
+          inspectTypeNode(p.type, sf, fileName, add, hasReachableTryOrThrow);
         } else if (isTopOrMethod) {
           add({
             category: "type-boundary",
@@ -679,7 +774,7 @@ export function collectSingleSideDiagnostics(
           });
         }
       }
-      if (node.type) inspectTypeNode(node.type, sf, fileName, add);
+      if (node.type) inspectTypeNode(node.type, sf, fileName, add, hasReachableTryOrThrow);
 
       // Scan local variable declarations in this function body for array/type tracking.
       if (node.body) {
@@ -704,7 +799,7 @@ export function collectSingleSideDiagnostics(
               nextLocalArrays.add(inner.name.text);
             }
             if (inner.type) {
-              inspectTypeNode(inner.type, sf, fileName, add);
+              inspectTypeNode(inner.type, sf, fileName, add, hasReachableTryOrThrow);
               if (ts.isTypeReferenceNode(inner.type) && ts.isIdentifier(inner.type.typeName)) {
                 nextVarTypes.set(inner.name.text, inner.type.typeName.text);
               }
@@ -720,7 +815,8 @@ export function collectSingleSideDiagnostics(
           ts.forEachChild(inner, collectLocalDecls);
         };
         collectLocalDecls(node.body);
-        walkNode(node.body, false, inClass || ts.isMethodDeclaration(node), nextParams, nextLocalArrays, nextVarTypes);
+        const fnIsAsync = Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+        walkNode(node.body, false, inClass || ts.isMethodDeclaration(node), fnIsAsync, nextParams, nextLocalArrays, nextVarTypes);
       }
       return;
     }
@@ -763,7 +859,7 @@ export function collectSingleSideDiagnostics(
           }
         }
       }
-      ts.forEachChild(node, (c) => walkNode(c, false, true, paramNames, localArrays, clsVarTypes));
+      ts.forEachChild(node, (c) => walkNode(c, false, true, false, paramNames, localArrays, clsVarTypes));
       return;
     }
 
@@ -837,12 +933,14 @@ export function collectSingleSideDiagnostics(
     } else if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
       if (op === ts.SyntaxKind.InstanceOfKeyword) {
-        add({
-          category: "syntax",
-          construct: "instanceof",
-          message: "runtime `instanceof` prototype check is not modelled in the Lean subset",
-          location: locOf(sf, fileName, node),
-        });
+        if (!(ts.isIdentifier(node.right) && node.right.text === "Error")) {
+          add({
+            category: "syntax",
+            construct: "instanceof",
+            message: "runtime `instanceof` prototype check is not modelled in the Lean subset (only `instanceof Error`)",
+            location: locOf(sf, fileName, node),
+          });
+        }
       } else if (op === ts.SyntaxKind.AsteriskAsteriskToken) {
         add({
           category: "syntax",
@@ -898,6 +996,15 @@ export function collectSingleSideDiagnostics(
       const ctorName = ts.isIdentifier(node.expression) ? node.expression.text : node.expression.getText(sf);
       if (ctorName === "Set") {
         // Supported when translating `new Set(arr)`
+      } else if (SUPPORTED_ERROR_CTORS.has(ctorName)) {
+        if ((node.arguments?.length ?? 0) > 1) {
+          add({
+            category: "builtin",
+            construct: `new ${ctorName}(..., options)`,
+            message: `\`new ${ctorName}(...)\` with options/cause arguments is not modelled in the Lean subset`,
+            location: locOf(sf, fileName, node),
+          });
+        }
       } else if (UNSUPPORTED_CTORS.has(ctorName)) {
         add({
           category: "builtin",
@@ -1106,7 +1213,7 @@ export function collectSingleSideDiagnostics(
       ts.isDoStatement(node);
     // Switch resets `break` context so `break` inside switch is not flagged as a loop break.
     const nextInLoop = ts.isSwitchStatement(node) ? false : childInLoop;
-    ts.forEachChild(node, (c) => walkNode(c, nextInLoop, inClass, paramNames, localArrays, varTypeNames));
+    ts.forEachChild(node, (c) => walkNode(c, nextInLoop, inClass, inAsync, paramNames, localArrays, varTypeNames));
   };
 
   const initialVarTypes = new Map<string, string>();
@@ -1125,7 +1232,7 @@ export function collectSingleSideDiagnostics(
     }
   }
   for (const n of nodesToWalk) {
-    walkNode(n, false, targetMethod !== null, new Set(), new Set(), initialVarTypes);
+    walkNode(n, false, targetMethod !== null, false, new Set(), new Set(), initialVarTypes);
   }
 
   return diagnostics;
@@ -1197,7 +1304,7 @@ export function collectUnverifiedDiagnostics(
       const c = r.construct.toLowerCase();
       const m = r.message.toLowerCase();
       if (norm.includes(c) || m.includes(norm)) return true;
-      if (c === "try/catch" && norm.includes("try")) return true;
+      if ((c === "try/catch" || c === "try/finally" || c === "async try/catch" || c === "try/catch in loop") && (norm.includes("try") || norm.includes("finally"))) return true;
       if (c.startsWith("new ") && norm.includes("new")) return true;
       if (c.includes("json.") && norm.includes("json")) return true;
       if (c.includes("map") && norm.includes("map")) return true;

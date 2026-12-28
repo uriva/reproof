@@ -63,6 +63,8 @@ export function syncPayload(raw: string, store: RemoteStore): number {
     return cache.get("k") ?? 0;
   } catch (e) {
     throw e;
+  } finally {
+    cache.clear();
   }
 }
 `;
@@ -75,14 +77,13 @@ export function syncPayload(raw: string, store: RemoteStore): number {
     "syncPayload",
   );
   const constructs = reasons.map((r) => r.construct);
-  assert.ok(constructs.some((c) => c === "try/catch"), `expected try/catch in ${JSON.stringify(constructs)}`);
+  assert.ok(constructs.some((c) => c === "try/finally"), `expected try/finally in ${JSON.stringify(constructs)}`);
   assert.ok(constructs.some((c) => c === "JSON.parse()"), `expected JSON.parse() in ${JSON.stringify(constructs)}`);
   assert.ok(constructs.some((c) => c === "new Map()"), `expected new Map() in ${JSON.stringify(constructs)}`);
   assert.ok(constructs.some((c) => c.includes("RemoteStore.persist")), `expected external class method RemoteStore.persist() in ${JSON.stringify(constructs)}`);
   assert.ok(constructs.some((c) => c === "while loop"), `expected while loop in ${JSON.stringify(constructs)}`);
-  assert.ok(constructs.some((c) => c === "throw"), `expected throw in ${JSON.stringify(constructs)}`);
   assert.ok(constructs.some((c) => c.includes("float literal")), `expected float literal in ${JSON.stringify(constructs)}`);
-  assert.ok(reasons.length >= 7, `expected >= 7 itemized blockers, got ${reasons.length}`);
+  assert.ok(reasons.length >= 6, `expected >= 6 itemized blockers, got ${reasons.length}`);
 });
 
 await test("unit: AST collector detects external class method via this.<field> inside a class", () => {
@@ -98,13 +99,15 @@ export class SyncWorker {
       return 1;
     } catch {
       return 0;
+    } finally {
+      this.repo.save(raw);
     }
   }
 }
 `;
   const reasons = collectUnverifiedDiagnostics(src, src, "src/worker.ts", "src/worker.ts", "SyncWorker__run");
   const constructs = reasons.map((r) => r.construct);
-  assert.ok(constructs.some((c) => c === "try/catch"));
+  assert.ok(constructs.some((c) => c === "try/finally"));
   assert.ok(constructs.some((c) => c === "JSON.parse()"));
   assert.ok(constructs.some((c) => c.includes("RemoteRepo.save")), `got ${JSON.stringify(constructs)}`);
 });
@@ -279,6 +282,19 @@ export function discount(amount: number): number {
   return amount - 5;
 }
 
+export function safeDouble(n: number): number {
+  let out = 0;
+  try {
+    if (n < 0) {
+      throw new RangeError("negative");
+    }
+    out = n * 2;
+  } catch {
+    out = -1;
+  }
+  return out;
+}
+
 export class Scaler {
   constructor(private readonly factor: number) {}
   apply(x: number): number {
@@ -319,7 +335,21 @@ export function syncPayload(raw: string, store: RemoteStore): number {
     return cache.get("k") ?? 0;
   } catch {
     return -1;
+  } finally {
+    cache.clear();
   }
+}
+`,
+  );
+  writeRel(
+    "src/dispatch.ts",
+    `export function dispatchOrFallback(
+  handler: (input: string) => unknown,
+  input: string,
+  fallback: string,
+): unknown {
+  const outcome = handler(input);
+  return outcome === null ? fallback : outcome;
 }
 `,
   );
@@ -338,11 +368,18 @@ export function syncPayload(raw: string, store: RemoteStore): number {
   git("commit", "-q", "-m", "base");
   const baseSha = git("rev-parse", "HEAD");
 
-  // Commit 1: Pure refactors ONLY (extract helper + arithmetic commute + class method)
+  // Commit 1: Pure refactors ONLY (extract helper + arithmetic commute + try/catch refactor + class method)
   writeRel(
     "src/math.ts",
     `function subtotal(qty: number): number {
   return qty * 3;
+}
+
+function requireNonNeg(n: number): number {
+  if (n < 0) {
+    throw new RangeError("negative");
+  }
+  return n;
 }
 
 export function totalPrice(qty: number): number {
@@ -351,6 +388,14 @@ export function totalPrice(qty: number): number {
 
 export function discount(amount: number): number {
   return amount - 5;
+}
+
+export function safeDouble(n: number): number {
+  try {
+    return requireNonNeg(n) * 2;
+  } catch {
+    return -1;
+  }
 }
 
 export class Scaler {
@@ -366,12 +411,12 @@ export class Scaler {
   git("commit", "-q", "-m", "pure refactors");
   const pureRefactorSha = git("rev-parse", "HEAD");
 
-  await test("e2e: pure refactor diff -> all proven (0 custom axioms + fuzz clean), exit 0", () => {
+  await test("e2e: pure refactor diff (incl. try/catch/throw) -> all proven (0 custom axioms + fuzz clean), exit 0", () => {
     const res = runDiff([`${baseSha}..${pureRefactorSha}`, "--json"]);
     assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
     const report = JSON.parse(res.stdout);
-    assert.equal(report.counts.total, 2);
-    assert.equal(report.counts.proven, 2);
+    assert.equal(report.counts.total, 3);
+    assert.equal(report.counts.proven, 3);
     assert.equal(report.counts.semanticChange, 0);
     assert.equal(report.counts.unverified, 0);
     for (const e of report.entries) {
@@ -395,6 +440,8 @@ export function syncPayload(raw: string, store: RemoteStore): number {
     return cache.get("k") ?? 0;
   } catch {
     return -1;
+  } finally {
+    cache.clear();
   }
 }
 `,
@@ -407,13 +454,13 @@ export function syncPayload(raw: string, store: RemoteStore): number {
     const defRes = runDiff(["--base", baseSha, "--head", provenPlusUnverifiedSha, "--json"]);
     assert.equal(defRes.status, 0, `expected exit 0, got ${defRes.status}\n${defRes.stdout}\n${defRes.stderr}`);
     const report = JSON.parse(defRes.stdout);
-    assert.equal(report.counts.proven, 2);
+    assert.equal(report.counts.proven, 3);
     assert.equal(report.counts.semanticChange, 0);
     assert.equal(report.counts.unverified, 1);
     const unv = report.entries.find((e) => e.displayName === "syncPayload");
     assert.ok(unv, "expected syncPayload entry");
     const constructs = unv.reasons.map((r) => r.construct);
-    assert.ok(constructs.includes("try/catch"), `missing try/catch in ${JSON.stringify(constructs)}`);
+    assert.ok(constructs.includes("try/finally"), `missing try/finally in ${JSON.stringify(constructs)}`);
     assert.ok(constructs.includes("JSON.parse()"), `missing JSON.parse() in ${JSON.stringify(constructs)}`);
     assert.ok(constructs.includes("new Map()"), `missing new Map() in ${JSON.stringify(constructs)}`);
     assert.ok(
@@ -425,11 +472,18 @@ export function syncPayload(raw: string, store: RemoteStore): number {
     assert.equal(strictRes.status, 3, `expected exit 3 in --strict mode, got ${strictRes.status}`);
   });
 
-  // Commit 3: Add BOTH a Lean-refuted semantic bug AND a JS-fuzzer-caught undefined error-sentinel bug!
+  // Commit 3: Add Lean-refuted bugs (discount + try/catch undefined sentinel) AND a JS-fuzzer-caught bug!
   writeRel(
     "src/math.ts",
     `function subtotal(qty: number): number {
   return qty * 3;
+}
+
+function requireNonNeg(n: number): number {
+  if (n < 0) {
+    throw new RangeError("negative");
+  }
+  return n;
 }
 
 export function totalPrice(qty: number): number {
@@ -438,6 +492,14 @@ export function totalPrice(qty: number): number {
 
 export function discount(amount: number): number {
   return amount - 6;
+}
+
+export function safeDouble(n: number): number {
+  try {
+    return requireNonNeg(n) * 2;
+  } catch {
+    return -1;
+  }
 }
 
 export class Scaler {
@@ -466,16 +528,27 @@ export class Scaler {
 }
 `,
   );
+  writeRel(
+    "src/dispatch.ts",
+    `export function dispatchOrFallback(
+  handler: (input: string) => unknown,
+  input: string,
+  fallback: string,
+): unknown {
+  return handler(input) ?? fallback;
+}
+`,
+  );
   git("add", "-A");
   git("commit", "-q", "-m", "introduce semantic regressions");
   const mixedSha = git("rev-parse", "HEAD");
 
-  await test("e2e: mixed diff catches Lean + JS fuzz semantic changes (exit 2) + Markdown PR table", () => {
+  await test("e2e: mixed diff catches Lean (incl. try/catch) + JS fuzz semantic changes (exit 2) + Markdown PR table", () => {
     const jsonRes = runDiff(["--base", baseSha, "--head", mixedSha, "--json"]);
     assert.equal(jsonRes.status, 2, `expected exit 2, got ${jsonRes.status}\n${jsonRes.stdout}\n${jsonRes.stderr}`);
     const report = JSON.parse(jsonRes.stdout);
-    assert.equal(report.counts.proven, 2);
-    assert.equal(report.counts.semanticChange, 2);
+    assert.equal(report.counts.proven, 3);
+    assert.equal(report.counts.semanticChange, 3);
     assert.equal(report.counts.unverified, 1);
 
     const disc = report.entries.find((e) => e.displayName === "discount");
@@ -484,8 +557,13 @@ export class Scaler {
 
     const guard = report.entries.find((e) => e.displayName === "executeWithGuard");
     assert.equal(guard.verdict, "semantic-change");
-    assert.equal(guard.counterexample.source, "fuzz");
-    assert.ok(guard.counterexample.input.includes("throws undefined"));
+    assert.equal(guard.counterexample.source, "lean");
+    assert.ok(guard.counterexample.input.includes("throw undefined"), `got input: ${guard.counterexample.input}`);
+
+    const disp = report.entries.find((e) => e.displayName === "dispatchOrFallback");
+    assert.equal(disp.verdict, "semantic-change");
+    assert.equal(disp.counterexample.source, "fuzz");
+    assert.ok(disp.counterexample.input.includes("returns undefined"), `got input: ${disp.counterexample.input}`);
 
     const mdRes = runDiff([`${baseSha}..${mixedSha}`, "--markdown"]);
     assert.equal(mdRes.status, 2);
@@ -494,9 +572,9 @@ export class Scaler {
     assert.ok(mdRes.stdout.includes("`proven`"));
     assert.ok(mdRes.stdout.includes("`semantic-change`"));
     assert.ok(mdRes.stdout.includes("`unverified`"));
-    assert.ok(mdRes.stdout.includes("throws undefined"));
+    assert.ok(mdRes.stdout.includes("throw undefined"));
     assert.ok(mdRes.stdout.includes("JSON.parse()"));
-    assert.ok(mdRes.stdout.includes("try/catch"));
+    assert.ok(mdRes.stdout.includes("try/finally"));
     assert.ok(mdRes.stdout.includes("new Map()"));
     assert.ok(mdRes.stdout.includes("RemoteStore.persist"));
   });

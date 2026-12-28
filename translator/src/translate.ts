@@ -34,29 +34,43 @@ import {
 import {
   asyncType,
   charCodeType,
+  exceptType,
   flattenProd,
   funType,
   funTypeOfSig,
   isAsyncType,
   isCharCodeType,
+  isExceptType,
   isFunType,
   isListType,
+  isNeverType,
   isOptionType,
+  isOutcomeType,
   isProdType,
   isRecordType,
+  isTaggedUnionType,
+  isTryExceptType,
   leanTypeCode,
   listType,
+  neverType,
   optionType,
   opaqueType,
+  outcomeType,
   prodType,
   recordType,
   sameLeanType,
+  taggedUnionInj,
+  taggedUnionPat,
+  taggedUnionType,
+  tryExceptType,
   tupleExpr,
   tupleProj,
   type FunLeanType,
   type LeanType,
   type RecordField,
   type RecordLeanType,
+  type TaggedBranch,
+  type TaggedUnionLeanType,
 } from "./types.js";
 
 export { leanTypeCode, sameLeanType, type LeanType } from "./types.js";
@@ -152,6 +166,19 @@ interface FnLike {
   node: ts.Node;
 }
 
+interface TryTargetCtx {
+  mode: "direct" | "fallOnly" | "outcome";
+  stateVars: string[];
+  stateType: LeanType;
+  retType: LeanType;
+}
+
+interface NarrowedUnionInfo {
+  unionType: TaggedUnionLeanType;
+  branchIdx: number;
+  payloadVar: string;
+}
+
 interface StmtCtx {
   /** Local `let` variables that may be reassigned via =, +=, ++, etc. */
   mutVars: Set<string>;
@@ -161,6 +188,12 @@ interface StmtCtx {
   inAsync: boolean;
   /** Inside a `void`-returning function body (threads opaque TsWorld through void calls). */
   inVoidEffect?: boolean;
+  /** Inside a function or block that evaluates in `Except TsErr` exception mode. */
+  inExcept?: boolean;
+  /** Inside a `try { ... }` block; directs `return`, `throw`, and fallthrough lowering. */
+  tryTarget?: TryTargetCtx;
+  /** Active discriminated-union branch narrowings by variable name. */
+  narrowedUnion?: Map<string, NarrowedUnionInfo>;
   /** Expected return type of the enclosing function/lambda, if annotated. */
   expectedReturn?: LeanType;
   /** When translating a loop body, `xs[i]` replacement: { arrName, idxName, elemVar, elemType }. */
@@ -175,8 +208,74 @@ interface StmtCtx {
   protoFreeStrings?: Set<string>;
 }
 
+export interface TranslateOptions {
+  /** Force exception-monad (`Except TsErr`) modeling for the entry and function parameters,
+   *  used when comparing a pair where either `before` or `after` contains `try`/`throw`. */
+  enableExceptions?: boolean;
+}
+
 function hasAsyncModifier(node: ts.HasModifiers): boolean {
   return Boolean(ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+}
+
+function nodeContainsTryOrThrow(node: ts.Node): boolean {
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isTryStatement(n) || ts.isThrowStatement(n)) {
+      found = true;
+      return;
+    }
+    n.forEachChild(walk);
+  };
+  walk(node);
+  return found;
+}
+
+/** Fast AST check: does `entryName` (or any transitively reachable in-file declaration)
+ *  contain a `try` or `throw` statement? Used by `provePair` so both sides share exception mode. */
+export function sourceHasTryOrThrow(sourceText: string, fileName: string, entryName: string): boolean {
+  let effectiveSource = sourceText;
+  if (entryName.includes("__")) {
+    try {
+      effectiveSource = desugarClasses(sourceText, fileName, entryName, () => {
+        throw new Error("skip");
+      }).source;
+    } catch {
+      effectiveSource = sourceText;
+    }
+  }
+  const sf = ts.createSourceFile(fileName, effectiveSource, ts.ScriptTarget.Latest, true);
+  const declsByName = new Map<string, ts.Node[]>();
+  const addDecl = (name: string, n: ts.Node) => {
+    const arr = declsByName.get(name);
+    if (arr) arr.push(n);
+    else declsByName.set(name, [n]);
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) addDecl(stmt.name.text, stmt);
+    else if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name)) addDecl(d.name.text, d);
+      }
+    }
+  }
+  const roots = declsByName.get(entryName) ?? [];
+  const visited = new Set<string>([entryName]);
+  const queue: ts.Node[] = [...roots];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    if (nodeContainsTryOrThrow(cur)) return true;
+    for (const ref of collectReferencedIds(cur)) {
+      if (visited.has(ref)) continue;
+      const decls = declsByName.get(ref);
+      if (decls) {
+        visited.add(ref);
+        queue.push(...decls);
+      }
+    }
+  }
+  return false;
 }
 
 export function translateSource(
@@ -185,6 +284,7 @@ export function translateSource(
   prefix: "old_" | "new_",
   entryName: string,
   resolveDirs: readonly string[] = [],
+  opts: TranslateOptions = {},
 ): TranslatedUnit {
   const preSf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const preFail = (node: ts.Node, msg: string): never => {
@@ -340,6 +440,7 @@ export function translateSource(
   const WORLD_VAR = "tsWorld_st";
   const isWorldTransformer = (t: LeanType): boolean =>
     isFunType(t) && sameLeanType(t.dom, WORLD_TYPE) && sameLeanType(t.cod, WORLD_TYPE);
+  let useExceptions = Boolean(opts.enableExceptions);
 
   const inferLiteralParamType = (init: ts.Expression): LeanType | undefined => {
     if (ts.isNumericLiteral(init)) return "Int";
@@ -370,8 +471,9 @@ export function translateSource(
     if (ret === "Unit") {
       return pTypes.length === 0 ? funType(WORLD_TYPE, WORLD_TYPE) : funTypeOfSig([...pTypes, WORLD_TYPE], WORLD_TYPE);
     }
-    if (pTypes.length === 0) return funType("Unit", ret);
-    return funTypeOfSig(pTypes, ret);
+    const effRet = useExceptions && !isAsyncType(ret) ? exceptType(ret) : ret;
+    if (pTypes.length === 0) return funType("Unit", effRet);
+    return funTypeOfSig(pTypes, effRet);
   };
 
   const parseClassPickedMembers = (
@@ -490,10 +592,108 @@ export function translateSource(
       seen.add(pname);
       const ft = annotationType(m.type, `${what} field '${pname}'`, m, resolving, typeEnv);
       if (!ft) return fail(m, `${what} field '${pname}' needs an explicit type`);
-      fields.push({ name: pname, type: m.questionToken && !isOptionType(ft) ? optionType(ft) : ft });
+      fields.push({ name: pname, type: m.questionToken && !isOptionType(ft) && ft !== "TsErr" ? optionType(ft) : ft });
     }
     if (fields.length === 0) return fail(at, `${what}: empty record types are not supported`);
     return recordType(fields);
+  };
+
+  /** Parse a discriminated union of object-literal/interface branches, e.g.
+   *  `{ ok: true; value: T } | { ok: false; error: E }` or `{ kind: "a"; x: number } | { kind: "b" }`. */
+  const tryParseTaggedUnion = (
+    branches: readonly ts.TypeNode[],
+    what: string,
+    at: ts.Node,
+    resolving: Set<string>,
+    typeEnv: ModuleTypeEnv,
+  ): TaggedUnionLeanType | undefined => {
+    if (branches.length < 2) return undefined;
+    const extractMembers = (
+      n: ts.TypeNode,
+      seen: Set<string>,
+    ): { members: readonly ts.TypeElement[]; env: ModuleTypeEnv } | undefined => {
+      if (ts.isParenthesizedTypeNode(n)) return extractMembers(n.type, seen);
+      if (ts.isTypeLiteralNode(n)) return { members: n.members, env: typeEnv };
+      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && !n.typeArguments?.length) {
+        const refName = n.typeName.text;
+        if (seen.has(refName)) return undefined;
+        const nextSeen = new Set([...seen, refName]);
+        const iface = typeEnv.interfaces.get(refName) ?? interfaces.get(refName);
+        if (iface && !iface.typeParameters?.length) return { members: iface.members, env: typeEnv };
+        const alias = typeEnv.typeAliases.get(refName) ?? typeAliases.get(refName);
+        if (alias) return extractMembers(alias, nextSeen);
+      }
+      return undefined;
+    };
+
+    const branchInfos = branches.map((b) => extractMembers(b, resolving));
+    if (branchInfos.some((bi) => bi === undefined)) return undefined;
+
+    type LiteralTag = { tagType: "Bool" | "String"; tagKey: string; tagCode: string };
+    const getPropName = (m: ts.PropertySignature): string | undefined =>
+      ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : undefined;
+    const getLiteralTag = (t: ts.TypeNode | undefined): LiteralTag | undefined => {
+      if (!t) return undefined;
+      if (ts.isParenthesizedTypeNode(t)) return getLiteralTag(t.type);
+      if (!ts.isLiteralTypeNode(t)) return undefined;
+      if (t.literal.kind === ts.SyntaxKind.TrueKeyword) return { tagType: "Bool", tagKey: "true", tagCode: "true" };
+      if (t.literal.kind === ts.SyntaxKind.FalseKeyword) return { tagType: "Bool", tagKey: "false", tagCode: "false" };
+      if (ts.isStringLiteral(t.literal)) {
+        return { tagType: "String", tagKey: t.literal.text, tagCode: JSON.stringify(t.literal.text) };
+      }
+      return undefined;
+    };
+
+    // Collect candidate discriminant property names from the first branch.
+    const firstMembers = branchInfos[0]!.members;
+    let chosenTagField: string | undefined;
+    let chosenTagType: "Bool" | "String" | undefined;
+    let chosenTags: LiteralTag[] | undefined;
+
+    for (const m of firstMembers) {
+      if (!ts.isPropertySignature(m) || m.questionToken) continue;
+      const pname = getPropName(m);
+      if (!pname) continue;
+      const firstTag = getLiteralTag(m.type);
+      if (!firstTag) continue;
+      const tags: LiteralTag[] = [firstTag];
+      const seenKeys = new Set<string>([firstTag.tagKey]);
+      let ok = true;
+      for (let i = 1; i < branchInfos.length; i++) {
+        const matchProp = branchInfos[i]!.members.find(
+          (bm) => ts.isPropertySignature(bm) && !bm.questionToken && getPropName(bm) === pname,
+        ) as ts.PropertySignature | undefined;
+        if (!matchProp) { ok = false; break; }
+        const tag = getLiteralTag(matchProp.type);
+        if (!tag || tag.tagType !== firstTag.tagType || seenKeys.has(tag.tagKey)) {
+          ok = false;
+          break;
+        }
+        seenKeys.add(tag.tagKey);
+        tags.push(tag);
+      }
+      if (!ok) continue;
+      if (firstTag.tagType === "Bool" && tags.length !== 2) continue;
+      chosenTagField = pname;
+      chosenTagType = firstTag.tagType;
+      chosenTags = tags;
+      break;
+    }
+    if (!chosenTagField || !chosenTagType || !chosenTags) return undefined;
+
+    const parsedBranches: TaggedBranch[] = [];
+    for (let i = 0; i < branchInfos.length; i++) {
+      const bi = branchInfos[i]!;
+      const tag = chosenTags[i]!;
+      const restMembers = bi.members.filter(
+        (m) => !(ts.isPropertySignature(m) && getPropName(m) === chosenTagField),
+      );
+      const payload = restMembers.length === 0
+        ? recordType([])
+        : parseRecordMembers(restMembers, `${what} (${chosenTagField}=${tag.tagKey})`, at, resolving, bi.env);
+      parsedBranches.push({ tagKey: tag.tagKey, tagCode: tag.tagCode, payload });
+    }
+    return taggedUnionType(chosenTagField, chosenTagType, parsedBranches);
   };
 
   const isNullishTypeNode = (n: ts.TypeNode): boolean =>
@@ -619,6 +819,9 @@ export function translateSource(
         }
       }
     }
+    if (useExceptions && refName === "Error" && !typeArguments?.length) {
+      return "TsError";
+    }
     if (typeEnv === rootTypeEnv && skippedDecls.has(refName)) {
       return fail(at, `cannot use unsupported declaration '${refName}': ${skippedDecls.get(refName)}`);
     }
@@ -647,7 +850,7 @@ export function translateSource(
     if (node.kind === ts.SyntaxKind.BooleanKeyword) return "Bool";
     if (node.kind === ts.SyntaxKind.StringKeyword) return "String";
     if (node.kind === ts.SyntaxKind.VoidKeyword) return "Unit";
-    if (node.kind === ts.SyntaxKind.UnknownKeyword) return opaqueType("unknown");
+    if (node.kind === ts.SyntaxKind.UnknownKeyword) return useExceptions ? "TsErr" : opaqueType("unknown");
     if (ts.isIndexedAccessTypeNode(node)) {
       if (node.indexType.kind === ts.SyntaxKind.NumberKeyword) {
         const obj = ts.isParenthesizedTypeNode(node.objectType) ? node.objectType.type : node.objectType;
@@ -710,7 +913,8 @@ export function translateSource(
       if (ret === "Unit") {
         return paramTypes.length === 0 ? funType(WORLD_TYPE, WORLD_TYPE) : funTypeOfSig([...paramTypes, WORLD_TYPE], WORLD_TYPE);
       }
-      return paramTypes.length === 0 ? funType("Unit", ret) : funTypeOfSig(paramTypes, ret);
+      const effRet = useExceptions && !isAsyncType(ret) ? exceptType(ret) : ret;
+      return paramTypes.length === 0 ? funType("Unit", effRet) : funTypeOfSig(paramTypes, effRet);
     }
     if (ts.isArrayTypeNode(node)) {
       const el = annotationType(node.elementType, `${what} array element`, at, resolving, typeEnv);
@@ -746,6 +950,10 @@ export function translateSource(
           return nonNullish.length < node.types.length ? optionType("Bool") : "Bool";
         }
       }
+      const tagged = tryParseTaggedUnion(nonNullish, what, at, resolving, typeEnv);
+      if (tagged) {
+        return nonNullish.length < node.types.length ? optionType(tagged) : tagged;
+      }
       if (node.types.length === 2) {
         const t0 = annotationType(node.types[0], `${what} union member 1`, at, resolving, typeEnv);
         const t1 = annotationType(node.types[1], `${what} union member 2`, at, resolving, typeEnv);
@@ -754,7 +962,7 @@ export function translateSource(
           if (isAsyncType(t1) && sameLeanType(t1.elem, t0)) return t1;
         }
       }
-      return fail(at, `${what}: only nullable unions (T | null | undefined), literal unions, and sync-or-async unions (T | Promise<T>) are supported (got ${node.getText(typeEnv.sf)})`);
+      return fail(at, `${what}: only nullable unions (T | null | undefined), literal unions, discriminated unions, and sync-or-async unions (T | Promise<T>) are supported (got ${node.getText(typeEnv.sf)})`);
     }
     if (ts.isTypeReferenceNode(node)) {
       const refName = node.typeName.getText(typeEnv.sf);
@@ -959,6 +1167,56 @@ export function translateSource(
   };
   visit(entryName, []);
 
+  // Activate exception-monad mode if either the caller requested it (for pair alignment)
+  // or any reachable function in this file contains `try` or `throw`.
+  if (!useExceptions && order.some((name) => nodeContainsTryOrThrow(fnLikes.get(name)!.body))) {
+    useExceptions = true;
+  }
+
+  const typeContainsExcept = (t: LeanType): boolean => {
+    if (typeof t === "string") return false;
+    switch (t.kind) {
+      case "except":
+        return true;
+      case "fun":
+        return typeContainsExcept(t.dom) || typeContainsExcept(t.cod);
+      case "prod":
+        return typeContainsExcept(t.fst) || typeContainsExcept(t.snd);
+      case "list":
+      case "option":
+      case "async":
+        return typeContainsExcept(t.elem);
+      case "record":
+        return t.fields.some((f) => typeContainsExcept(f.type));
+      case "taggedUnion":
+        return t.branches.some((b) => typeContainsExcept(b.payload));
+      default:
+        return false;
+    }
+  };
+
+  const typeContainsWorld = (t: LeanType): boolean => {
+    if (typeof t === "string") return false;
+    if (sameLeanType(t, WORLD_TYPE)) return true;
+    switch (t.kind) {
+      case "fun":
+        return typeContainsWorld(t.dom) || typeContainsWorld(t.cod);
+      case "prod":
+        return typeContainsWorld(t.fst) || typeContainsWorld(t.snd);
+      case "list":
+      case "option":
+      case "async":
+      case "except":
+        return typeContainsWorld(t.elem);
+      case "record":
+        return t.fields.some((f) => typeContainsWorld(f.type));
+      case "taggedUnion":
+        return t.branches.some((b) => typeContainsWorld(b.payload));
+      default:
+        return false;
+    }
+  };
+
   interface Sig {
     params: ParamMeta[];
     paramNodes: readonly ts.ParameterDeclaration[];
@@ -966,8 +1224,10 @@ export function translateSource(
     protoFreeStringParams: Set<string>;
     annotatedReturn: LeanType | undefined;
     isVoidEffect: boolean;
+    inExcept: boolean;
     returnType?: LeanType;
   }
+  const canThrowFns = new Set<string>();
   const sigs = new Map<string, Sig>();
   for (const name of order) {
     const fn = fnLikes.get(name)!;
@@ -981,7 +1241,7 @@ export function translateSource(
           ?? (p.initializer ? inferLiteralParamType(p.initializer) : undefined);
         if (!baseT) return fail(p, `parameter '${pName.text}' of '${name}' needs an explicit type annotation`);
         defaultInits.push(p.initializer);
-        const paramT = (p.initializer || p.questionToken) && !isOptionType(baseT) ? optionType(baseT) : baseT;
+        const paramT = (p.initializer || p.questionToken) && !isOptionType(baseT) && baseT !== "TsErr" ? optionType(baseT) : baseT;
         if (baseT === "String" && isProtoFreeStringType(p.type)) {
           protoFreeStringParams.add(pName.text);
         }
@@ -1007,7 +1267,19 @@ export function translateSource(
       seen.add(p.tsName);
     }
     const rawRet = annotationType(fn.returnTypeNode, `return type of '${name}'`, fn.node);
-    const isVoidEffect = !fn.isAsync && rawRet === "Unit";
+    const hasTryOrThrow = nodeContainsTryOrThrow(fn.body);
+    const callsThrowing = calleesOf(fn).some((c) => canThrowFns.has(c));
+    const hasThrowingParam = params.some((p) => typeContainsExcept(p.type));
+    const inExcept = useExceptions && (name === entryName || hasTryOrThrow || callsThrowing || hasThrowingParam);
+    if (inExcept && fn.isAsync) {
+      fail(fn.node, "'try'/'catch'/'throw' inside async functions is not yet modelled in the Lean subset");
+    }
+    const isVoidThrower = inExcept && !fn.isAsync && rawRet === "Unit" && !params.some((p) => typeContainsWorld(p.type));
+    const isVoidEffect = !fn.isAsync && rawRet === "Unit" && !isVoidThrower;
+    if (inExcept && (isVoidEffect || params.some((p) => typeContainsWorld(p.type)))) {
+      fail(fn.node, "'try'/'catch'/'throw' combined with void-effect functions/callbacks is not yet modelled in the Lean subset");
+    }
+    if (inExcept) canThrowFns.add(name);
     if (isVoidEffect) {
       params.push({ tsName: WORLD_VAR, leanName: WORLD_VAR, type: WORLD_TYPE });
     }
@@ -1016,8 +1288,9 @@ export function translateSource(
       paramNodes: fn.params,
       defaultInits,
       protoFreeStringParams,
-      annotatedReturn: isVoidEffect ? WORLD_TYPE : rawRet,
+      annotatedReturn: isVoidEffect ? WORLD_TYPE : inExcept && rawRet ? exceptType(rawRet) : rawRet,
       isVoidEffect,
+      inExcept,
     });
   }
 
@@ -1057,20 +1330,136 @@ export function translateSource(
     return undefined;
   };
 
+  const liftToTsErr = (code: string, type: LeanType, at: ts.Node): string => {
+    if (type === "TsErr") return code;
+    if (type === "TsError") return `(TsErr.errObj ${code}.1 ${code}.2)`;
+    if (type === "String") return `(TsErr.strVal ${code})`;
+    if (type === "Int") return `(TsErr.intVal ${code})`;
+    if (type === "Bool") return `(TsErr.boolVal ${code})`;
+    if (isOptionType(type)) {
+      return fail(at, `cannot convert nullable value of type ${leanTypeCode(type)} to unknown/thrown error because Option does not distinguish null from undefined`);
+    }
+    return fail(at, `cannot convert value of type ${leanTypeCode(type)} to TsErr / unknown`);
+  };
+
+  const liftToExceptExpr = (e: TypedExpr): TypedExpr =>
+    isExceptType(e.type) ? e : { code: `(Except.ok ${e.code})`, type: exceptType(e.type) };
+
+  /** Sequence a potentially throwing expression `e` before `body` (preserving pure fast-path). */
+  const bindExcept = (
+    e: TypedExpr,
+    env: Map<string, LeanType>,
+    body: (code: string, type: LeanType) => TypedExpr,
+  ): TypedExpr => {
+    if (!isExceptType(e.type)) return body(e.code, e.type);
+    const v = freshVar("exV", env);
+    const inner = liftToExceptExpr(body(v, e.type.elem));
+    if (inner.code === `(Except.ok ${v})` && sameLeanType(inner.type, e.type)) {
+      return e;
+    }
+    return {
+      code: `(Except.bind ${e.code} (fun (${v} : ${leanTypeCode(e.type.elem)}) => ${inner.code}))`,
+      type: inner.type,
+    };
+  };
+
+  /** Sequence a list of expressions in exact left-to-right JS evaluation order. */
+  const bindExceptList = (
+    exprs: TypedExpr[],
+    env: Map<string, LeanType>,
+    body: (codes: string[], types: LeanType[]) => TypedExpr,
+  ): TypedExpr => {
+    const go = (idx: number, codes: string[], types: LeanType[]): TypedExpr => {
+      if (idx >= exprs.length) return body(codes, types);
+      const cur = exprs[idx]!;
+      return bindExcept(cur, env, (c, t) => go(idx + 1, [...codes, c], [...types, t]));
+    };
+    return go(0, [], []);
+  };
+
   const coerceExpr = (expr: TypedExpr, target: LeanType, at: ts.Node, context: string): TypedExpr => {
     if (sameLeanType(expr.type, target)) return expr;
+    if (isNeverType(expr.type)) return { code: expr.code, type: target };
+    if (isExceptType(expr.type) && isNeverType(expr.type.elem) && isExceptType(target)) {
+      return { code: expr.code, type: target };
+    }
+    if (isTryExceptType(expr.type) && isNeverType(expr.type.ok) && isTryExceptType(target) && sameLeanType(expr.type.state, target.state)) {
+      return { code: expr.code, type: target };
+    }
+    if (isOutcomeType(expr.type) && isNeverType(expr.type.ret) && isOutcomeType(target) && sameLeanType(expr.type.state, target.state)) {
+      return { code: expr.code, type: target };
+    }
+    if (target === "TsErr" && (expr.type === "TsError" || expr.type === "String" || expr.type === "Int" || expr.type === "Bool")) {
+      return { code: liftToTsErr(expr.code, expr.type, at), type: "TsErr" };
+    }
     if (isOptionType(target) && sameLeanType(expr.type, target.elem)) {
       return { code: `(some ${expr.code})`, type: target };
     }
     if (isAsyncType(target) && sameLeanType(expr.type, target.elem)) {
       return { code: `(TsAsync.sync ${expr.code})`, type: target };
     }
+    if (isFunType(target) && isFunType(expr.type) && sameLeanType(expr.type.dom, target.dom) && isExceptType(target.cod) && !isExceptType(expr.type.cod)) {
+      const p = freshVar("fnP", new Map());
+      const inner = coerceExpr({ code: `(${expr.code} ${p})`, type: expr.type.cod }, target.cod, at, context);
+      return { code: `(fun (${p} : ${leanTypeCode(target.dom)}) => ${inner.code})`, type: target };
+    }
+    if (isExceptType(target)) {
+      if (isExceptType(expr.type)) {
+        const v = freshVar("exC", new Map());
+        const coercedInner = coerceExpr({ code: v, type: expr.type.elem }, target.elem, at, context);
+        if (coercedInner.code === v) return { code: expr.code, type: target };
+        return {
+          code: `(Except.bind ${expr.code} (fun (${v} : ${leanTypeCode(expr.type.elem)}) => (Except.ok ${coercedInner.code})))`,
+          type: target,
+        };
+      }
+      const coerced = coerceExpr(expr, target.elem, at, context);
+      return { code: `(Except.ok ${coerced.code})`, type: target };
+    }
     return fail(at, `${context}: expected ${leanTypeCode(target)}, got ${leanTypeCode(expr.type)}`);
   };
 
-  /** Unify two branch types (e.g. T and Option T, or T and TsAsync T). */
+  /** Unify two branch types (e.g. T and Option T, T and TsAsync T, T and Except TsErr T, or never). */
   const unifyBranches = (a: TypedExpr, b: TypedExpr, at: ts.Node, what: string): [TypedExpr, TypedExpr] => {
     if (sameLeanType(a.type, b.type)) return [a, b];
+    if (isNeverType(a.type)) return [{ code: a.code, type: b.type }, b];
+    if (isNeverType(b.type)) return [a, { code: b.code, type: a.type }];
+    if (isExceptType(a.type) && isNeverType(a.type.elem) && isExceptType(b.type)) {
+      return [{ code: a.code, type: b.type }, b];
+    }
+    if (isExceptType(b.type) && isNeverType(b.type.elem) && isExceptType(a.type)) {
+      return [a, { code: b.code, type: a.type }];
+    }
+    if (isTryExceptType(a.type) && isTryExceptType(b.type) && sameLeanType(a.type.state, b.type.state)) {
+      if (isNeverType(a.type.ok)) return [{ code: a.code, type: b.type }, b];
+      if (isNeverType(b.type.ok)) return [a, { code: b.code, type: a.type }];
+    }
+    if (isOutcomeType(a.type) && isOutcomeType(b.type) && sameLeanType(a.type.state, b.type.state)) {
+      if (isNeverType(a.type.ret)) return [{ code: a.code, type: b.type }, b];
+      if (isNeverType(b.type.ret)) return [a, { code: b.code, type: a.type }];
+    }
+    if (isExceptType(a.type) && !isExceptType(b.type)) {
+      if (isNeverType(a.type.elem)) {
+        const target = exceptType(b.type);
+        return [{ code: a.code, type: target }, { code: `(Except.ok ${b.code})`, type: target }];
+      }
+      return unifyBranches(a, { code: `(Except.ok ${b.code})`, type: exceptType(b.type) }, at, what);
+    }
+    if (isExceptType(b.type) && !isExceptType(a.type)) {
+      if (isNeverType(b.type.elem)) {
+        const target = exceptType(a.type);
+        return [{ code: `(Except.ok ${a.code})`, type: target }, { code: b.code, type: target }];
+      }
+      return unifyBranches({ code: `(Except.ok ${a.code})`, type: exceptType(a.type) }, b, at, what);
+    }
+    if (isExceptType(a.type) && isExceptType(b.type)) {
+      if (isOptionType(a.type.elem) && sameLeanType(b.type.elem, a.type.elem.elem)) {
+        return [a, coerceExpr(b, a.type, at, what)];
+      }
+      if (isOptionType(b.type.elem) && sameLeanType(a.type.elem, b.type.elem.elem)) {
+        return [coerceExpr(a, b.type, at, what), b];
+      }
+    }
     if (isOptionType(a.type) && sameLeanType(b.type, a.type.elem)) {
       return [a, { code: `(some ${b.code})`, type: a.type }];
     }
@@ -1405,10 +1794,17 @@ export function translateSource(
       }
     }
     const retAnn = annotationType(node.type, "lambda return type", node) ?? expectedRet;
+    const lambdaInExcept = Boolean(
+      (retAnn && isExceptType(retAnn)) || nodeContainsTryOrThrow(node.body),
+    );
+    if (lambdaInExcept && isAsync) {
+      fail(node, "'try'/'catch'/'throw' inside async lambdas is not yet modelled in the Lean subset");
+    }
     const bodyCtx: StmtCtx = {
       mutVars: new Set(),
       mutArrays: new Set(),
       inAsync: isAsync,
+      inExcept: lambdaInExcept,
       expectedReturn: retAnn,
       localStaticMaps: lambdaStaticMaps,
       localStaticRecords: lambdaStaticRecords,
@@ -1417,8 +1813,15 @@ export function translateSource(
     const rawBody = ts.isBlock(node.body)
       ? transStmts(node.body.statements, env2, bodyCtx)
       : (() => {
-        const expInner = isAsync && retAnn && isAsyncType(retAnn) ? retAnn.elem : retAnn;
+        const expInner = isAsync && retAnn && isAsyncType(retAnn)
+          ? retAnn.elem
+          : lambdaInExcept && retAnn && isExceptType(retAnn)
+          ? retAnn.elem
+          : retAnn;
         const e = transExpr(node.body, env2, expInner, bodyCtx);
+        if (lambdaInExcept) {
+          return retAnn ? coerceExpr(e, isExceptType(retAnn) ? retAnn : exceptType(retAnn), node.body, "lambda return") : liftToExceptExpr(e);
+        }
         if (!isAsync) return retAnn ? coerceExpr(e, retAnn, node.body, "lambda return") : e;
         if (isAsyncType(e.type)) return { code: `(tsWrapPromise ${e.code})`, type: e.type };
         return { code: `(TsAsync.ok ${e.code})`, type: asyncType(e.type) };
@@ -1566,7 +1969,11 @@ export function translateSource(
       if (ts.isIdentifier(p0.name)) overrides.set(p0.name.text, elem);
       else overrides.set("__param0__", elem);
       const cb = transLambda(cbNode, env, overrides, expectedCod, sctx);
-      return { code: cb.code, cod: (cb.type as FunLeanType).cod };
+      const cod = (cb.type as FunLeanType).cod;
+      if (isExceptType(cod)) {
+        return fail(cbNode, `throwing callbacks inside .${methodName}() are not yet modelled in the Lean subset`);
+      }
+      return { code: cb.code, cod };
     }
     let unwrapped = cbNode;
     while (ts.isParenthesizedExpression(unwrapped)) unwrapped = unwrapped.expression;
@@ -1590,6 +1997,9 @@ export function translateSource(
     const cb = transExpr(cbNode, env, undefined, sctx);
     if (!isFunType(cb.type)) return fail(cbNode, `.${methodName}() callback must be a function (got ${leanTypeCode(cb.type)})`);
     if (!sameLeanType(cb.type.dom, elem)) return fail(cbNode, `.${methodName}() callback must accept ${leanTypeCode(elem)} (got ${leanTypeCode(cb.type.dom)})`);
+    if (isExceptType(cb.type.cod)) {
+      return fail(cbNode, `throwing callbacks inside .${methodName}() are not yet modelled in the Lean subset`);
+    }
     return { code: cb.code, cod: cb.type.cod };
   };
 
@@ -1598,9 +2008,19 @@ export function translateSource(
     return u.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(u) && u.text === "undefined");
   };
 
+  const isUndefinedExpr = (e: ts.Expression): boolean => {
+    const u = ts.isParenthesizedExpression(e) ? e.expression : e;
+    return ts.isIdentifier(u) && u.text === "undefined";
+  };
+
+  const isNullExpr = (e: ts.Expression): boolean => {
+    const u = ts.isParenthesizedExpression(e) ? e.expression : e;
+    return u.kind === ts.SyntaxKind.NullKeyword;
+  };
+
   /** Types whose JS runtime values (objects, arrays, tuples, functions) are always truthy. */
   const isAlwaysTruthyType = (t: LeanType): boolean =>
-    isFunType(t) || isRecordType(t) || isProdType(t) || isListType(t);
+    isFunType(t) || isRecordType(t) || isProdType(t) || isListType(t) || isTaggedUnionType(t) || t === "TsError";
 
   /** Convert a translated expression to its exact JavaScript truthiness (`Boolean(x)`),
    *  or negated falsiness (`!x`) when `negate` is true. Fails loudly on types whose
@@ -1616,6 +2036,7 @@ export function translateSource(
     if (type === "Bool") return negate ? `(!${code})` : code;
     if (type === "Int") return negate ? `(decide (${code} = 0))` : `(decide (${code} ≠ 0))`;
     if (type === "String") return negate ? `(decide (${code} = ""))` : `(decide (${code} ≠ ""))`;
+    if (type === "TsErr") return negate ? `(!(tsErrTruthy ${code}))` : `(tsErrTruthy ${code})`;
     if (isAlwaysTruthyType(type)) return negate ? "false" : "true";
     if (isCharCodeType(type)) {
       const v = freshVar("ccVal", env);
@@ -1685,6 +2106,99 @@ export function translateSource(
     };
   };
 
+  /** Detect discriminated-union tag checks like `res.ok`, `!res.ok`, `res.ok === true`,
+   *  `res.ok === false`, `res.kind === "ok"`, `res.kind !== "err"`. */
+  const parseTaggedUnionCheck = (
+    cond: ts.Expression,
+    env: Map<string, LeanType>,
+    mutVars: ReadonlySet<string>,
+  ): { varName: string; unionType: TaggedUnionLeanType; matchIdx: number; negated: boolean } | undefined => {
+    let c = cond;
+    while (ts.isParenthesizedExpression(c)) c = c.expression;
+    let negated = false;
+    if (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken) {
+      negated = true;
+      c = c.operand;
+      while (ts.isParenthesizedExpression(c)) c = c.expression;
+    }
+    const checkPropAccess = (e: ts.Expression): { varName: string; unionType: TaggedUnionLeanType } | undefined => {
+      let u = e;
+      while (ts.isParenthesizedExpression(u)) u = u.expression;
+      if (!ts.isPropertyAccessExpression(u) || !ts.isIdentifier(u.expression)) return undefined;
+      const varName = u.expression.text;
+      if (mutVars.has(varName)) return undefined;
+      const t = env.get(varName);
+      if (!t || !isTaggedUnionType(t) || u.name.text !== t.tagField) return undefined;
+      return { varName, unionType: t };
+    };
+    // Direct `res.ok` or `!res.ok`
+    const direct = checkPropAccess(c);
+    if (direct && direct.unionType.tagType === "Bool") {
+      const trueIdx = direct.unionType.branches.findIndex((b) => b.tagKey === "true");
+      if (trueIdx === -1) return undefined;
+      return { varName: direct.varName, unionType: direct.unionType, matchIdx: trueIdx, negated };
+    }
+    // Comparison `res.tag === lit` / `res.tag !== lit`
+    if (ts.isBinaryExpression(c)) {
+      const op = c.operatorToken.kind;
+      const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+      const isNeq = op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+      if (!isEq && !isNeq) return undefined;
+      const leftInfo = checkPropAccess(c.left);
+      const rightInfo = checkPropAccess(c.right);
+      const info = leftInfo ?? rightInfo;
+      const litNode = leftInfo ? c.right : c.left;
+      if (!info) return undefined;
+      let lit = litNode;
+      while (ts.isParenthesizedExpression(lit)) lit = lit.expression;
+      let tagKey: string | undefined;
+      if (info.unionType.tagType === "Bool") {
+        if (lit.kind === ts.SyntaxKind.TrueKeyword) tagKey = "true";
+        else if (lit.kind === ts.SyntaxKind.FalseKeyword) tagKey = "false";
+      } else if (info.unionType.tagType === "String" && ts.isStringLiteral(lit)) {
+        tagKey = lit.text;
+      }
+      if (tagKey === undefined) return undefined;
+      const matchIdx = info.unionType.branches.findIndex((b) => b.tagKey === tagKey);
+      if (matchIdx === -1) return undefined;
+      return {
+        varName: info.varName,
+        unionType: info.unionType,
+        matchIdx,
+        negated: negated ? isEq : isNeq,
+      };
+    }
+    return undefined;
+  };
+
+  /** Detect `err instanceof Error` or `!(err instanceof Error)` on an immutable `TsErr` variable. */
+  const parseInstanceOfErrorCheck = (
+    cond: ts.Expression,
+    env: Map<string, LeanType>,
+    mutVars: ReadonlySet<string>,
+  ): { varName: string; negated: boolean } | undefined => {
+    let c = cond;
+    while (ts.isParenthesizedExpression(c)) c = c.expression;
+    let negated = false;
+    if (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken) {
+      negated = true;
+      c = c.operand;
+      while (ts.isParenthesizedExpression(c)) c = c.expression;
+    }
+    if (
+      ts.isBinaryExpression(c) &&
+      c.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword &&
+      ts.isIdentifier(c.left) &&
+      ts.isIdentifier(c.right) &&
+      c.right.text === "Error" &&
+      !mutVars.has(c.left.text) &&
+      env.get(c.left.text) === "TsErr"
+    ) {
+      return { varName: c.left.text, negated };
+    }
+    return undefined;
+  };
+
   const transExpr = (
     expr: ts.Expression,
     env: Map<string, LeanType>,
@@ -1695,7 +2209,11 @@ export function translateSource(
       return fail(expr, "inline 'await' inside subexpressions is not supported; extract to 'const x = await ...;' or 'return await ...;'");
     }
     if (expr.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(expr) && expr.text === "undefined" && !env.has("undefined"))) {
-      if (expected && isOptionType(expected)) return { code: "none", type: expected };
+      const expInner = expected && isExceptType(expected) ? expected.elem : expected;
+      if (expInner === "TsErr") {
+        return { code: expr.kind === ts.SyntaxKind.NullKeyword ? "TsErr.nullVal" : "TsErr.undef", type: "TsErr" };
+      }
+      if (expInner && isOptionType(expInner)) return { code: "none", type: expInner };
       return fail(expr, "'null'/'undefined' requires an expected nullable type (e.g. ': number | null')");
     }
     if (ts.isBigIntLiteral(expr)) {
@@ -1773,21 +2291,74 @@ export function translateSource(
     }
     if (ts.isPrefixUnaryExpression(expr)) {
       const operand = transExpr(expr.operand, env, undefined, sctx);
-      switch (expr.operator) {
-        case ts.SyntaxKind.MinusToken:
-          if (operand.type !== "Int") fail(expr, "unary '-' needs an Int operand");
-          return { code: `(- ${operand.code})`, type: "Int" };
-        case ts.SyntaxKind.PlusToken:
-          if (operand.type !== "Int") fail(expr, "unary '+' needs an Int operand");
-          return operand;
-        case ts.SyntaxKind.ExclamationToken:
-          return { code: toJsBool(operand.code, operand.type, env, expr, "'!'", true), type: "Bool" };
-        default:
-          return fail(expr, `unsupported prefix operator '${ts.SyntaxKind[expr.operator]}'`);
-      }
+      return bindExcept(operand, env, (opCode, opType) => {
+        switch (expr.operator) {
+          case ts.SyntaxKind.MinusToken:
+            if (opType !== "Int") fail(expr, "unary '-' needs an Int operand");
+            return { code: `(- ${opCode})`, type: "Int" };
+          case ts.SyntaxKind.PlusToken:
+            if (opType !== "Int") fail(expr, "unary '+' needs an Int operand");
+            return { code: opCode, type: "Int" };
+          case ts.SyntaxKind.ExclamationToken:
+            return { code: toJsBool(opCode, opType, env, expr, "'!'", true), type: "Bool" };
+          default:
+            return fail(expr, `unsupported prefix operator '${ts.SyntaxKind[expr.operator]}'`);
+        }
+      });
     }
     if (ts.isBinaryExpression(expr)) return transBinary(expr, env, expected, sctx);
     if (ts.isConditionalExpression(expr)) {
+      // Narrow discriminated union: `res.ok ? res.value : fallback`
+      const tuCheck = parseTaggedUnionCheck(expr.condition, env, sctx.mutVars);
+      if (tuCheck) {
+        const { varName, unionType, matchIdx, negated } = tuCheck;
+        const vLean = leanIdent(varName);
+        const len = unionType.branches.length;
+        const armResults: { pat: string; expr: TypedExpr }[] = [];
+        for (let bi = 0; bi < len; bi++) {
+          const pVar = freshVar(`${varName}_p`, env);
+          const nextNarrow = new Map(sctx.narrowedUnion ?? []);
+          nextNarrow.set(varName, { unionType, branchIdx: bi, payloadVar: pVar });
+          const brCtx: StmtCtx = { ...sctx, narrowedUnion: nextNarrow };
+          const takeThen = negated ? bi !== matchIdx : bi === matchIdx;
+          const armExpr = transExpr(takeThen ? expr.whenTrue : expr.whenFalse, env, expected, brCtx);
+          armResults.push({ pat: taggedUnionPat(bi, len, pVar), expr: armExpr });
+        }
+        let unifiedType = armResults[0]!.expr.type;
+        const unifiedArms = armResults.map((a) => a.expr);
+        for (let i = 1; i < unifiedArms.length; i++) {
+          const [u0, ui] = unifyBranches(unifiedArms[0]!, unifiedArms[i]!, expr, "ternary");
+          unifiedArms[0] = u0;
+          unifiedArms[i] = ui;
+          unifiedType = u0.type;
+        }
+        for (let i = 0; i < unifiedArms.length; i++) {
+          if (!sameLeanType(unifiedArms[i]!.type, unifiedType)) {
+            unifiedArms[i] = coerceExpr(unifiedArms[i]!, unifiedType, expr, "ternary");
+          }
+        }
+        const armsCode = armResults.map((a, i) => `| ${a.pat} => ${unifiedArms[i]!.code}`).join(" ");
+        return { code: `(match ${vLean} with ${armsCode})`, type: unifiedType };
+      }
+      // Narrow `err instanceof Error ? err.message : "unknown"`
+      const iofCheck = parseInstanceOfErrorCheck(expr.condition, env, sctx.mutVars);
+      if (iofCheck) {
+        const { varName, negated } = iofCheck;
+        const vLean = leanIdent(varName);
+        const nVar = freshVar(`${varName}_name`, env);
+        const mVar = freshVar(`${varName}_msg`, env);
+        const errEnv = new Map(env);
+        errEnv.set(varName, "TsError");
+        const thenRaw = transExpr(expr.whenTrue, negated ? env : errEnv, expected, sctx);
+        const elseRaw = transExpr(expr.whenFalse, negated ? errEnv : env, expected ?? thenRaw.type, sctx);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
+        const errCode = negated ? elseT.code : thenT.code;
+        const otherCode = negated ? thenT.code : elseT.code;
+        return {
+          code: `(match ${vLean} with | .errObj ${nVar} ${mVar} => (let ${vLean} : (String × String) := (${nVar}, ${mVar}); ${errCode}) | _ => ${otherCode})`,
+          type: thenT.type,
+        };
+      }
       // Narrow `isPromise(x) ? promiseBranch : syncBranch` when x : TsAsync T
       const isProm = parseIsPromiseCheck(expr.condition, env);
       if (isProm) {
@@ -1878,11 +2449,13 @@ export function translateSource(
         );
       }
       const condRaw = transExpr(expr.condition, env, "Bool", sctx);
-      const condCode = toJsBool(condRaw.code, condRaw.type, env, expr.condition, "ternary condition", false);
-      const thenRaw = transExpr(expr.whenTrue, env, expected, sctx);
-      const elseRaw = transExpr(expr.whenFalse, env, expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) ? thenRaw.type : undefined), sctx);
-      const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
-      return { code: `(if ${condCode} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
+      return bindExcept(condRaw, env, (cCode, cType) => {
+        const condCode = toJsBool(cCode, cType, env, expr.condition, "ternary condition", false);
+        const thenRaw = transExpr(expr.whenTrue, env, expected, sctx);
+        const elseRaw = transExpr(expr.whenFalse, env, expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) ? thenRaw.type : undefined), sctx);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
+        return { code: `(if ${condCode} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
+      });
     }
     if (ts.isCallExpression(expr)) {
       // Optional call `fn?.(args)` on Option (A -> ... -> TsWorld -> TsWorld) inside void-effect functions
@@ -1923,16 +2496,20 @@ export function translateSource(
         if (ts.isIdentifier(objNode) && objNode.text === "Math" && !env.has("Math")) {
           if (prop === "min" || prop === "max") {
             if (expr.arguments.length < 2) fail(expr, `Math.${prop} requires at least 2 arguments`);
-            const args = expr.arguments.map((a) => transExpr(a, env, "Int", sctx));
-            for (const a of args) if (a.type !== "Int") fail(expr, `Math.${prop} arguments must be Int (got ${leanTypeCode(a.type)})`);
-            const code = args.map((a) => a.code).reduce((acc, x) => `(${prop} ${acc} ${x})`);
-            return { code, type: "Int" };
+            const rawArgs = expr.arguments.map((a) => transExpr(a, env, "Int", sctx));
+            return bindExceptList(rawArgs, env, (codes, types) => {
+              for (const t of types) if (t !== "Int") fail(expr, `Math.${prop} arguments must be Int (got ${leanTypeCode(t)})`);
+              const code = codes.reduce((acc, x) => `(${prop} ${acc} ${x})`);
+              return { code, type: "Int" };
+            });
           }
           if (prop === "abs") {
             if (expr.arguments.length !== 1) fail(expr, "Math.abs requires exactly 1 argument");
             const arg = transExpr(expr.arguments[0]!, env, "Int", sctx);
-            if (arg.type !== "Int") fail(expr, `Math.abs argument must be Int (got ${leanTypeCode(arg.type)})`);
-            return { code: `(Int.ofNat (Int.natAbs ${arg.code}))`, type: "Int" };
+            return bindExcept(arg, env, (c, t) => {
+              if (t !== "Int") fail(expr, `Math.abs argument must be Int (got ${leanTypeCode(t)})`);
+              return { code: `(Int.ofNat (Int.natAbs ${c}))`, type: "Int" };
+            });
           }
           if (prop === "floor" || prop === "ceil" || prop === "trunc" || prop === "round") {
             if (expr.arguments.length !== 1) fail(expr, `Math.${prop} requires exactly 1 argument`);
@@ -1942,15 +2519,19 @@ export function translateSource(
               if (prop === "round") fail(expr, "Math.round(a / b) is not supported in the Int subset");
               const l = transExpr(inner.left, env, "Int", sctx);
               const r = transExpr(inner.right, env, "Int", sctx);
-              if (l.type !== "Int" || r.type !== "Int") {
-                fail(inner, `Math.${prop}(a / b) requires Int operands (got ${leanTypeCode(l.type)}, ${leanTypeCode(r.type)})`);
-              }
-              const fn = prop === "floor" ? "tsFloorDiv" : prop === "ceil" ? "tsCeilDiv" : "tsDiv";
-              return { code: `(${fn} ${l.code} ${r.code})`, type: "Int" };
+              return bindExceptList([l, r], env, ([lc, rc], [lt, rt]) => {
+                if (lt !== "Int" || rt !== "Int") {
+                  fail(inner, `Math.${prop}(a / b) requires Int operands (got ${leanTypeCode(lt!)}, ${leanTypeCode(rt!)})`);
+                }
+                const fn = prop === "floor" ? "tsFloorDiv" : prop === "ceil" ? "tsCeilDiv" : "tsDiv";
+                return { code: `(${fn} ${lc} ${rc})`, type: "Int" };
+              });
             }
             const arg = transExpr(inner, env, "Int", sctx);
-            if (arg.type !== "Int") fail(expr, `Math.${prop} argument must be Int (got ${leanTypeCode(arg.type)})`);
-            return arg;
+            return bindExcept(arg, env, (c, t) => {
+              if (t !== "Int") fail(expr, `Math.${prop} argument must be Int (got ${leanTypeCode(t)})`);
+              return { code: c, type: "Int" };
+            });
           }
           return fail(expr, `Math.${prop}() is not supported in the Int subset`);
         }
@@ -1958,9 +2539,11 @@ export function translateSource(
         if (ts.isIdentifier(objNode) && objNode.text === "Number" && !env.has("Number") && prop === "isNaN") {
           if (expr.arguments.length !== 1) fail(expr, "Number.isNaN requires exactly 1 argument");
           const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
-          if (isCharCodeType(arg.type)) return { code: `(${arg.code}.isNone)`, type: "Bool" };
-          if (arg.type === "Int") return { code: "false", type: "Bool" };
-          return fail(expr.arguments[0]!, `Number.isNaN argument must be a number (got ${leanTypeCode(arg.type)})`);
+          return bindExcept(arg, env, (c, t) => {
+            if (isCharCodeType(t)) return { code: `(${c}.isNone)`, type: "Bool" };
+            if (t === "Int") return { code: "false", type: "Bool" };
+            return fail(expr.arguments[0]!, `Number.isNaN argument must be a number (got ${leanTypeCode(t)})`);
+          });
         }
 
         if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "freeze") {
@@ -2037,9 +2620,11 @@ export function translateSource(
         if (prop === "toString") {
           if (expr.arguments.length !== 0) fail(expr, "toString() takes no arguments");
           const obj = transExpr(objNode, env, undefined, sctx);
-          if (obj.type === "String") return obj;
-          if (obj.type === "Int" || obj.type === "Bool") return { code: `(toString ${obj.code})`, type: "String" };
-          return fail(expr, `toString() is supported on number/boolean/string, got ${leanTypeCode(obj.type)}`);
+          return bindExcept(obj, env, (c, t) => {
+            if (t === "String") return { code: c, type: "String" };
+            if (t === "Int" || t === "Bool") return { code: `(toString ${c})`, type: "String" };
+            return fail(expr, `toString() is supported on number/boolean/string, got ${leanTypeCode(t)}`);
+          });
         }
         if (prop === "padStart") {
           if (expr.arguments.length < 1 || expr.arguments.length > 2) fail(expr, `padStart takes 1 or 2 arguments (targetLength[, padString]), got ${expr.arguments.length}`);
@@ -2301,9 +2886,11 @@ export function translateSource(
         if (prop === "trim" || prop === "toLowerCase") {
           if (expr.arguments.length !== 0) fail(expr, `.${prop}() takes 0 arguments`);
           const recv = transExpr(objNode, env, "String", sctx);
-          if (recv.type !== "String") return fail(objNode, `.${prop}() needs a string receiver (got ${leanTypeCode(recv.type)})`);
-          const fn = prop === "trim" ? "String.trim" : "String.toLower";
-          return { code: `(${fn} ${recv.code})`, type: "String" };
+          return bindExcept(recv, env, (c, t) => {
+            if (t !== "String") return fail(objNode, `.${prop}() needs a string receiver (got ${leanTypeCode(t)})`);
+            const fn = prop === "trim" ? "String.trim" : "String.toLower";
+            return { code: `(${fn} ${c})`, type: "String" };
+          });
         }
         if (prop === "forEach" && sctx?.inVoidEffect) {
           if (expr.arguments.length !== 1) fail(expr, `.forEach() takes 1 argument`);
@@ -2363,32 +2950,42 @@ export function translateSource(
             return undefined;
           }
         })();
-        if (maybeRecv && isRecordType(maybeRecv.type)) {
-          const idx = maybeRecv.type.fields.findIndex((f) => f.name === prop);
+        const maybeRecvRecType = maybeRecv
+          ? (isExceptType(maybeRecv.type) ? maybeRecv.type.elem : maybeRecv.type)
+          : undefined;
+        if (maybeRecv && maybeRecvRecType && isRecordType(maybeRecvRecType)) {
+          const idx = maybeRecvRecType.fields.findIndex((f) => f.name === prop);
           if (idx >= 0) {
-            const fieldType = maybeRecv.type.fields[idx]!.type;
+            const fieldType = maybeRecvRecType.fields[idx]!.type;
             if (isFunType(fieldType)) {
-              const fnCode = tupleProj(maybeRecv.code, idx, maybeRecv.type.fields.length);
-              if (expr.arguments.length === 0 && fieldType.dom === "Unit") {
-                return { code: `(${fnCode} ())`, type: fieldType.cod };
-              }
-              if (expr.arguments.length === 0 && isWorldTransformer(fieldType)) {
-                return { code: fnCode, type: fieldType };
-              }
-              let curType: LeanType = fieldType;
-              const argCodes: string[] = [];
-              for (const [i, a] of expr.arguments.entries()) {
-                if (!isFunType(curType)) return fail(expr, `call to '.${prop}()' has too many arguments (argument ${i + 1})`);
-                const atRaw = transExpr(a, env, curType.dom, sctx);
-                const at = coerceExpr(atRaw, curType.dom, a, `argument ${i + 1} to '.${prop}()'`);
-                argCodes.push(at.code);
-                curType = curType.cod;
-              }
-              while (isFunType(curType) && isOptionType(curType.dom)) {
-                argCodes.push("none");
-                curType = curType.cod;
-              }
-              return { code: argCodes.length ? `(${fnCode} ${argCodes.join(" ")})` : fnCode, type: curType };
+              return bindExcept(maybeRecv, env, (recvCode) => {
+                const fnCode = tupleProj(recvCode, idx, maybeRecvRecType.fields.length);
+                if (expr.arguments.length === 0 && fieldType.dom === "Unit") {
+                  return { code: `(${fnCode} ())`, type: fieldType.cod };
+                }
+                if (expr.arguments.length === 0 && isWorldTransformer(fieldType)) {
+                  return { code: fnCode, type: fieldType };
+                }
+                let curType: LeanType = fieldType;
+                const argDoms: LeanType[] = [];
+                for (const [i] of expr.arguments.entries()) {
+                  if (!isFunType(curType)) return fail(expr, `call to '.${prop}()' has too many arguments (argument ${i + 1})`);
+                  argDoms.push(curType.dom);
+                  curType = curType.cod;
+                }
+                const rawArgs = expr.arguments.map((a, i) => transExpr(a, env, argDoms[i], sctx));
+                return bindExceptList(rawArgs, env, (codes, types) => {
+                  const argCodes = codes.map((c, i) =>
+                    coerceExpr({ code: c, type: types[i]! }, argDoms[i]!, expr.arguments[i]!, `argument ${i + 1} to '.${prop}()'`).code,
+                  );
+                  let remType = curType;
+                  while (isFunType(remType) && isOptionType(remType.dom)) {
+                    argCodes.push("none");
+                    remType = remType.cod;
+                  }
+                  return { code: argCodes.length ? `(${fnCode} ${argCodes.join(" ")})` : fnCode, type: remType };
+                });
+              });
             }
           }
         }
@@ -2406,21 +3003,28 @@ export function translateSource(
       if (calleeName === "BigInt" && !env.has("BigInt") && !fnLikes.has("BigInt") && !imports.has("BigInt")) {
         if (expr.arguments.length !== 1) fail(expr, "BigInt() takes exactly 1 argument");
         const arg = transExpr(expr.arguments[0]!, env, "Int", sctx);
-        if (arg.type !== "Int") fail(expr.arguments[0]!, `BigInt() expects a number/bigint argument (got ${leanTypeCode(arg.type)})`);
-        return arg;
+        return bindExcept(arg, env, (c, t) => {
+          if (t !== "Int") fail(expr.arguments[0]!, `BigInt() expects a number/bigint argument (got ${leanTypeCode(t)})`);
+          return { code: c, type: "Int" };
+        });
       }
       if (calleeName === "String" && !env.has("String") && !fnLikes.has("String") && !imports.has("String")) {
         if (expr.arguments.length !== 1) fail(expr, "String() takes exactly 1 argument");
         const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
-        if (arg.type === "String") return arg;
-        if (arg.type === "Int") return { code: `(toString ${arg.code})`, type: "String" };
-        if (arg.type === "Bool") return { code: `(if ${arg.code} then "true" else "false")`, type: "String" };
-        return fail(expr, `String() is only supported on string, number, or boolean (got ${leanTypeCode(arg.type)})`);
+        return bindExcept(arg, env, (c, t) => {
+          if (t === "String") return { code: c, type: "String" };
+          if (t === "Int") return { code: `(toString ${c})`, type: "String" };
+          if (t === "Bool") return { code: `(if ${c} then "true" else "false")`, type: "String" };
+          return fail(expr, `String() is only supported on string, number, or boolean (got ${leanTypeCode(t)})`);
+        });
       }
       if (calleeName === "Boolean" && !env.has("Boolean") && !fnLikes.has("Boolean") && !imports.has("Boolean")) {
         if (expr.arguments.length !== 1) fail(expr, "Boolean() takes exactly 1 argument");
         const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
-        return { code: toJsBool(arg.code, arg.type, env, expr.arguments[0]!, "Boolean()", false), type: "Bool" };
+        return bindExcept(arg, env, (c, t) => ({
+          code: toJsBool(c, t, env, expr.arguments[0]!, "Boolean()", false),
+          type: "Bool",
+        }));
       }
       // Imported library functions (not shadowed locally)
       if (calleeName && imports.has(calleeName) && !env.has(calleeName) && !fnLikes.has(calleeName)) {
@@ -2445,7 +3049,7 @@ export function translateSource(
         if (expr.arguments.length === sig.params.length) {
           const argTs = expr.arguments.map((a, i) => transExpr(a, env, sig.params[i]!.type, sctx));
           const ccMask = argTs.map((at, i) => isCharCodeParamCandidate(sig, i, at.type));
-          if (ccMask.some(Boolean)) {
+          if (ccMask.some(Boolean) && argTs.every((at) => !isExceptType(at.type))) {
             const spec = specializeCharCodeHelper(calleeName, ccMask, expr);
             const argCodes = argTs.map((at, i) =>
               ccMask[i]
@@ -2455,10 +3059,16 @@ export function translateSource(
             return { code: `(${spec.leanName} ${argCodes.join(" ")})`, type: spec.returnType };
           }
           if (sig.returnType === undefined) return fail(expr, `function '${calleeName}' used as a value before it is translated`);
-          const argCodes = argTs.map((at, i) =>
-            coerceExpr(at, sig.params[i]!.type, expr.arguments[i]!, `argument ${i + 1} of '${calleeName}'`).code,
-          );
-          return { code: argCodes.length ? `(${prefix}${leanIdent(calleeName)} ${argCodes.join(" ")})` : `${prefix}${leanIdent(calleeName)}`, type: sig.returnType };
+          const retType = sig.returnType;
+          return bindExceptList(argTs, env, (codes, types) => {
+            const argCodes = codes.map((c, i) =>
+              coerceExpr({ code: c, type: types[i]! }, sig.params[i]!.type, expr.arguments[i]!, `argument ${i + 1} of '${calleeName}'`).code,
+            );
+            return {
+              code: argCodes.length ? `(${prefix}${leanIdent(calleeName)} ${argCodes.join(" ")})` : `${prefix}${leanIdent(calleeName)}`,
+              type: retType,
+            };
+          });
         }
       }
       // General application (propagate expected return type into curried library calls).
@@ -2480,43 +3090,54 @@ export function translateSource(
             expected,
           )
           : transExpr(expr.expression, env, undefined, sctx);
-      let curType: LeanType = calleeT.type;
-      const argCodes: string[] = [];
-      for (const [i, a] of expr.arguments.entries()) {
-        if (!isFunType(curType)) {
-          return fail(expr, calleeName
-            ? `call to '${calleeName}' has too many arguments (argument ${i + 1} has no parameter to bind to)`
-            : `too many arguments in call (argument ${i + 1} has no parameter to bind to)`);
+      return bindExcept(calleeT, env, (fnCode, fnType) => {
+        let curType: LeanType = fnType;
+        const argDoms: LeanType[] = [];
+        for (const [i] of expr.arguments.entries()) {
+          if (!isFunType(curType)) {
+            return fail(expr, calleeName
+              ? `call to '${calleeName}' has too many arguments (argument ${i + 1} has no parameter to bind to)`
+              : `too many arguments in call (argument ${i + 1} has no parameter to bind to)`);
+          }
+          argDoms.push(curType.dom);
+          curType = curType.cod;
         }
-        const atRaw = transExpr(a, env, curType.dom, sctx);
-        const at = coerceExpr(
-          atRaw,
-          curType.dom,
-          a,
-          calleeName ? `argument ${i + 1} of '${calleeName}'` : `call argument ${i + 1}`,
-        );
-        argCodes.push(at.code);
-        curType = curType.cod;
-      }
-      if (expr.arguments.length === 0 && isFunType(curType) && curType.dom === "Unit") {
-        return { code: `(${calleeT.code} ())`, type: curType.cod };
-      }
-      return { code: argCodes.length ? `(${calleeT.code} ${argCodes.join(" ")})` : calleeT.code, type: curType };
+        const rawArgs = expr.arguments.map((a, i) => transExpr(a, env, argDoms[i], sctx));
+        return bindExceptList(rawArgs, env, (codes, types) => {
+          const argCodes = codes.map((c, i) =>
+            coerceExpr(
+              { code: c, type: types[i]! },
+              argDoms[i]!,
+              expr.arguments[i]!,
+              calleeName ? `argument ${i + 1} of '${calleeName}'` : `call argument ${i + 1}`,
+            ).code,
+          );
+          if (expr.arguments.length === 0 && isFunType(curType) && curType.dom === "Unit") {
+            return { code: `(${fnCode} ())`, type: curType.cod };
+          }
+          return { code: argCodes.length ? `(${fnCode} ${argCodes.join(" ")})` : fnCode, type: curType };
+        });
+      });
     }
     if (ts.isStringLiteral(expr)) return { code: JSON.stringify(expr.text), type: "String" };
     if (ts.isNoSubstitutionTemplateLiteral(expr)) return { code: JSON.stringify(expr.text), type: "String" };
     if (ts.isTemplateExpression(expr)) {
-      const terms: string[] = [];
-      if (expr.head.text) terms.push(JSON.stringify(expr.head.text));
-      for (const span of expr.templateSpans) {
-        const e = transExpr(span.expression, env, undefined, sctx);
-        if (e.type === "String") terms.push(e.code);
-        else if (e.type === "Int" || e.type === "Bool") terms.push(`(toString ${e.code})`);
-        else return fail(span.expression, `template interpolation must be number/boolean/string (got ${leanTypeCode(e.type)})`);
-        if (span.literal.text) terms.push(JSON.stringify(span.literal.text));
-      }
-      if (terms.length === 0) return { code: `""`, type: "String" };
-      return { code: terms.reduce((acc, t) => `(${acc} ++ ${t})`), type: "String" };
+      const spanExprs = expr.templateSpans.map((sp) => transExpr(sp.expression, env, undefined, sctx));
+      return bindExceptList(spanExprs, env, (codes, types) => {
+        const terms: string[] = [];
+        if (expr.head.text) terms.push(JSON.stringify(expr.head.text));
+        for (let i = 0; i < expr.templateSpans.length; i++) {
+          const span = expr.templateSpans[i]!;
+          const c = codes[i]!;
+          const t = types[i]!;
+          if (t === "String") terms.push(c);
+          else if (t === "Int" || t === "Bool") terms.push(`(toString ${c})`);
+          else return fail(span.expression, `template interpolation must be number/boolean/string (got ${leanTypeCode(t)})`);
+          if (span.literal.text) terms.push(JSON.stringify(span.literal.text));
+        }
+        if (terms.length === 0) return { code: `""`, type: "String" };
+        return { code: terms.reduce((acc, t) => `(${acc} ++ ${t})`), type: "String" };
+      });
     }
     if (ts.isNewExpression(expr)) {
       if (ts.isIdentifier(expr.expression) && expr.expression.text === "Set" && !env.has("Set")) {
@@ -2529,6 +3150,26 @@ export function translateSource(
         if (!isListType(arg.type)) return fail(expr.arguments[0]!, `new Set() argument must be an array/list (got ${leanTypeCode(arg.type)})`);
         return arg;
       }
+      const ERROR_CTORS = new Set(["Error", "TypeError", "RangeError", "SyntaxError"]);
+      if (ts.isIdentifier(expr.expression) && ERROR_CTORS.has(expr.expression.text) && !env.has(expr.expression.text)) {
+        const ctorName = expr.expression.text;
+        const args = expr.arguments ?? [];
+        if (args.length === 0) {
+          const expInner = expected && isExceptType(expected) ? expected.elem : expected;
+          if (expInner === "TsErr") return { code: `(TsErr.errObj ${JSON.stringify(ctorName)} "")`, type: "TsErr" };
+          return { code: `(${JSON.stringify(ctorName)}, "")`, type: "TsError" };
+        }
+        if (args.length === 1) {
+          const msgRaw = transExpr(args[0]!, env, "String", sctx);
+          return bindExcept(msgRaw, env, (mCode, mType) => {
+            if (mType !== "String") return fail(args[0]!, `new ${ctorName}(message) requires a string message (got ${leanTypeCode(mType)})`);
+            const expInner = expected && isExceptType(expected) ? expected.elem : expected;
+            if (expInner === "TsErr") return { code: `(TsErr.errObj ${JSON.stringify(ctorName)} ${mCode})`, type: "TsErr" };
+            return { code: `(${JSON.stringify(ctorName)}, ${mCode})`, type: "TsError" };
+          });
+        }
+        return fail(expr, `new ${ctorName}(...) with ${args.length} arguments (e.g. options/cause) is not supported in the Lean subset`);
+      }
       return fail(expr, `unsupported 'new' expression in reproof subset`);
     }
     if (ts.isObjectLiteralExpression(expr)) {
@@ -2536,67 +3177,81 @@ export function translateSource(
     }
     if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return transLambda(expr, env, undefined, undefined, sctx);
     if (ts.isArrayLiteralExpression(expr)) {
+      const expUnwrapped = expected && isExceptType(expected) ? expected.elem : expected;
       if (expr.elements.length === 0) {
-        if (expected && isListType(expected)) return { code: "[]", type: expected };
+        if (expUnwrapped && isListType(expUnwrapped)) return { code: "[]", type: expUnwrapped };
         return fail(expr, "empty array literal '[]' needs a contextual or explicit array type annotation (e.g. 'const out: number[] = []')");
       }
-      if (expected && isProdType(expected)) {
-        const comps = flattenProd(expected)!;
+      if (expUnwrapped && isProdType(expUnwrapped)) {
+        const comps = flattenProd(expUnwrapped)!;
         if (expr.elements.length === comps.length) {
-          const els = expr.elements.map((el, i) => coerceExpr(transExpr(el, env, comps[i], sctx), comps[i]!, el, `tuple element ${i + 1}`));
-          return { code: tupleExpr(els.map((e) => e.code)), type: expected };
+          const rawEls = expr.elements.map((el, i) => transExpr(el, env, comps[i], sctx));
+          return bindExceptList(rawEls, env, (codes, types) => {
+            const coerced = codes.map((c, i) => coerceExpr({ code: c, type: types[i]! }, comps[i]!, expr.elements[i]!, `tuple element ${i + 1}`).code);
+            return { code: tupleExpr(coerced), type: expUnwrapped };
+          });
         }
       }
-      const elemExp = expected && isListType(expected) ? expected.elem : undefined;
+      const elemExp = expUnwrapped && isListType(expUnwrapped) ? expUnwrapped.elem : undefined;
       if (expr.elements.some(ts.isSpreadElement)) {
-        let inferredElem: LeanType | undefined = elemExp;
-        const chunks: string[] = [];
-        let pending: string[] = [];
-        const flush = () => {
-          if (pending.length > 0) {
-            chunks.push(`[${pending.join(", ")}]`);
-            pending = [];
-          }
-        };
-        for (const el of expr.elements) {
-          if (ts.isSpreadElement(el)) {
-            flush();
-            const sp = transExpr(el.expression, env, inferredElem ? listType(inferredElem) : undefined, sctx);
-            if (!isListType(sp.type)) return fail(el, `array spread requires a list (got ${leanTypeCode(sp.type)})`);
-            if (!inferredElem) inferredElem = sp.type.elem;
-            else if (!sameLeanType(inferredElem, sp.type.elem)) {
-              return fail(el, `array spread element type ${leanTypeCode(sp.type.elem)} does not match ${leanTypeCode(inferredElem)}`);
+        const rawSteps = expr.elements.map((el) =>
+          ts.isSpreadElement(el)
+            ? { spread: true as const, el, expr: transExpr(el.expression, env, elemExp ? listType(elemExp) : undefined, sctx) }
+            : { spread: false as const, el, expr: transExpr(el, env, elemExp, sctx) },
+        );
+        return bindExceptList(rawSteps.map((s) => s.expr), env, (codes, types) => {
+          let inferredElem: LeanType | undefined = elemExp;
+          const chunks: string[] = [];
+          let pending: string[] = [];
+          const flush = () => {
+            if (pending.length > 0) {
+              chunks.push(`[${pending.join(", ")}]`);
+              pending = [];
             }
-            chunks.push(sp.code);
-          } else {
-            const raw = transExpr(el, env, inferredElem, sctx);
-            const item = inferredElem ? coerceExpr(raw, inferredElem, el, "array element") : raw;
-            if (!inferredElem) inferredElem = item.type;
-            else if (!sameLeanType(inferredElem, item.type)) {
-              return fail(el, `array element type ${leanTypeCode(item.type)} does not match ${leanTypeCode(inferredElem)}`);
+          };
+          for (let i = 0; i < rawSteps.length; i++) {
+            const st = rawSteps[i]!;
+            const c = codes[i]!;
+            const t = types[i]!;
+            if (st.spread) {
+              flush();
+              if (!isListType(t)) return fail(st.el, `array spread requires a list (got ${leanTypeCode(t)})`);
+              if (!inferredElem) inferredElem = t.elem;
+              else if (!sameLeanType(inferredElem, t.elem)) {
+                return fail(st.el, `array spread element type ${leanTypeCode(t.elem)} does not match ${leanTypeCode(inferredElem)}`);
+              }
+              chunks.push(c);
+            } else {
+              const item = inferredElem ? coerceExpr({ code: c, type: t }, inferredElem, st.el, "array element") : { code: c, type: t };
+              if (!inferredElem) inferredElem = item.type;
+              else if (!sameLeanType(inferredElem, item.type)) {
+                return fail(st.el, `array element type ${leanTypeCode(item.type)} does not match ${leanTypeCode(inferredElem)}`);
+              }
+              pending.push(item.code);
             }
-            pending.push(item.code);
           }
+          flush();
+          if (!inferredElem) return fail(expr, "cannot infer element type of empty array spread");
+          const code = chunks.length === 0 ? "[]" : chunks.reduce((acc, ch) => `(${acc} ++ ${ch})`);
+          return { code, type: listType(inferredElem) };
+        });
+      }
+      const rawEls = expr.elements.map((el) => transExpr(el, env, elemExp, sctx));
+      return bindExceptList(rawEls, env, (codes, types) => {
+        const els = codes.map((c, i) =>
+          elemExp ? coerceExpr({ code: c, type: types[i]! }, elemExp, expr.elements[i]!, "array element") : { code: c, type: types[i]! },
+        );
+        if (els.every((e) => sameLeanType(e.type, els[0]!.type))) {
+          return { code: `[${els.map((e) => e.code).join(", ")}]`, type: listType(els[0]!.type) };
         }
-        flush();
-        if (!inferredElem) return fail(expr, "cannot infer element type of empty array spread");
-        const code = chunks.length === 0 ? "[]" : chunks.reduce((acc, c) => `(${acc} ++ ${c})`);
-        return { code, type: listType(inferredElem) };
-      }
-      const els = expr.elements.map((el) => {
-        const raw = transExpr(el, env, elemExp, sctx);
-        return elemExp ? coerceExpr(raw, elemExp, el, "array element") : raw;
+        let t: LeanType = els[els.length - 1]!.type;
+        let code = els[els.length - 1]!.code;
+        for (let i = els.length - 2; i >= 0; i--) {
+          code = `(${els[i]!.code}, ${code})`;
+          t = prodType(els[i]!.type, t);
+        }
+        return { code, type: t };
       });
-      if (els.every((e) => sameLeanType(e.type, els[0]!.type))) {
-        return { code: `[${els.map((e) => e.code).join(", ")}]`, type: listType(els[0]!.type) };
-      }
-      let t: LeanType = els[els.length - 1]!.type;
-      let code = els[els.length - 1]!.code;
-      for (let i = els.length - 2; i >= 0; i--) {
-        code = `(${els[i]!.code}, ${code})`;
-        t = prodType(els[i]!.type, t);
-      }
-      return { code, type: t };
     }
     if (ts.isElementAccessExpression(expr)) {
       // Check indexed loop substitution: xs[i] -> elemVar
@@ -2607,124 +3262,174 @@ export function translateSource(
       ) {
         return { code: sctx.indexSub.elemVar, type: sctx.indexSub.elemType };
       }
-      const obj = transExpr(expr.expression, env, undefined, sctx);
-      if (expr.questionDotToken && isOptionType(obj.type)) {
-        const inner = obj.type.elem;
-        const v = freshVar("optVal", env);
-        if (isProdType(inner)) {
-          if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "optional tuple indexing needs a numeric literal index like d?.[0]");
+      const objRaw = transExpr(expr.expression, env, undefined, sctx);
+      return bindExcept(objRaw, env, (objCode, objType) => {
+        if (expr.questionDotToken && isOptionType(objType)) {
+          const inner = objType.elem;
+          const v = freshVar("optVal", env);
+          if (isProdType(inner)) {
+            if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "optional tuple indexing needs a numeric literal index like d?.[0]");
+            const idx = Number(expr.argumentExpression.text);
+            if (!Number.isInteger(idx) || idx < 0) return fail(expr, `tuple index must be a non-negative integer (got ${expr.argumentExpression.getText(sf)})`);
+            const comps = flattenProd(inner)!;
+            if (idx >= comps.length) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(inner)}`);
+            const elemType = comps[idx]!;
+            const proj = tupleProj(v, idx, comps.length);
+            if (isOptionType(elemType)) {
+              return { code: `(Option.bind ${objCode} (fun (${v} : ${leanTypeCode(inner)}) => ${proj}))`, type: elemType };
+            }
+            return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => ${proj}) ${objCode})`, type: optionType(elemType) };
+          }
+          if (isListType(inner)) {
+            const idxRaw = transExpr(expr.argumentExpression, env, "Int", sctx);
+            return bindExcept(idxRaw, env, (idxCode, idxType) => {
+              if (idxType !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxType)})`);
+              if (isOptionType(inner.elem)) {
+                return {
+                  code: `(Option.bind ${objCode} (fun (${v} : ${leanTypeCode(inner)}) => Option.join (tsListGet ${v} ${idxCode})))`,
+                  type: inner.elem,
+                };
+              }
+              return {
+                code: `(Option.bind ${objCode} (fun (${v} : ${leanTypeCode(inner)}) => (tsListGet ${v} ${idxCode})))`,
+                type: optionType(inner.elem),
+              };
+            });
+          }
+          if (inner === "String") {
+            const idxRaw = transExpr(expr.argumentExpression, env, "Int", sctx);
+            return bindExcept(idxRaw, env, (idxCode, idxType) => {
+              if (idxType !== "Int") return fail(expr.argumentExpression, `string index must be a number (got ${leanTypeCode(idxType)})`);
+              return {
+                code: `(Option.bind ${objCode} (fun (${v} : String) => (tsStringGet ${v} ${idxCode})))`,
+                type: optionType("String"),
+              };
+            });
+          }
+          if (isFunType(inner)) {
+            const idxRaw = transExpr(expr.argumentExpression, env, inner.dom, sctx);
+            return bindExcept(idxRaw, env, (idxCode, idxType) => {
+              if (!sameLeanType(idxType, inner.dom)) return fail(expr.argumentExpression, `index must be ${leanTypeCode(inner.dom)} for this object type (got ${leanTypeCode(idxType)})`);
+              if (isOptionType(inner.cod)) {
+                return { code: `(Option.bind ${objCode} (fun (${v} : ${leanTypeCode(inner)}) => (${v} ${idxCode})))`, type: inner.cod };
+              }
+              return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => (${v} ${idxCode})) ${objCode})`, type: optionType(inner.cod) };
+            });
+          }
+          return fail(expr, `optional indexing '?.[]' is not supported on type ${leanTypeCode(objType)}`);
+        }
+        if (isProdType(objType)) {
+          if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "tuple indexing needs a numeric literal index like d[0]");
           const idx = Number(expr.argumentExpression.text);
           if (!Number.isInteger(idx) || idx < 0) return fail(expr, `tuple index must be a non-negative integer (got ${expr.argumentExpression.getText(sf)})`);
-          const comps = flattenProd(inner)!;
-          if (idx >= comps.length) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(inner)}`);
-          const elemType = comps[idx]!;
-          const proj = tupleProj(v, idx, comps.length);
-          if (isOptionType(elemType)) {
-            return { code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => ${proj}))`, type: elemType };
-          }
-          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => ${proj}) ${obj.code})`, type: optionType(elemType) };
+          const comps = flattenProd(objType)!;
+          if (idx >= comps.length) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(objType)}`);
+          return { code: tupleProj(objCode, idx, comps.length), type: comps[idx]! };
         }
-        if (isListType(inner)) {
-          const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
-          if (idxT.type !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxT.type)})`);
-          if (isOptionType(inner.elem)) {
-            return {
-              code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => Option.join (tsListGet ${v} ${idxT.code})))`,
-              type: inner.elem,
-            };
-          }
-          return {
-            code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => (tsListGet ${v} ${idxT.code})))`,
-            type: optionType(inner.elem),
-          };
+        if (isListType(objType)) {
+          const idxRaw = transExpr(expr.argumentExpression, env, "Int", sctx);
+          return bindExcept(idxRaw, env, (idxCode, idxType) => {
+            if (idxType !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxType)})`);
+            const elem = objType.elem;
+            const wantsOpt =
+              expr.questionDotToken !== undefined ||
+              (expected !== undefined && isOptionType(expected)) ||
+              (expr.parent !== undefined &&
+                ((ts.isBinaryExpression(expr.parent) && expr.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && expr.parent.left === expr) ||
+                  ((ts.isPropertyAccessExpression(expr.parent) || ts.isElementAccessExpression(expr.parent)) && expr.parent.expression === expr && expr.parent.questionDotToken !== undefined)));
+            if (wantsOpt) {
+              if (isOptionType(elem)) {
+                return { code: `(Option.join (tsListGet ${objCode} ${idxCode}))`, type: elem };
+              }
+              return { code: `(tsListGet ${objCode} ${idxCode})`, type: optionType(elem) };
+            }
+            const dflt = defaultCode(elem);
+            if (dflt === undefined) return fail(expr, `indexing a list of ${leanTypeCode(elem)} is not supported (no out-of-bounds default; JS gives undefined)`);
+            return { code: `(tsListGetD ${objCode} ${idxCode} ${dflt})`, type: elem };
+          });
         }
-        if (inner === "String") {
-          const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
-          if (idxT.type !== "Int") return fail(expr.argumentExpression, `string index must be a number (got ${leanTypeCode(idxT.type)})`);
-          return {
-            code: `(Option.bind ${obj.code} (fun (${v} : String) => (tsStringGet ${v} ${idxT.code})))`,
-            type: optionType("String"),
-          };
+        if (objType === "String") {
+          const idxRaw = transExpr(expr.argumentExpression, env, "Int", sctx);
+          return bindExcept(idxRaw, env, (idxCode, idxType) => {
+            if (idxType !== "Int") return fail(expr.argumentExpression, `string index must be a number (got ${leanTypeCode(idxType)})`);
+            return { code: `(tsStringGet ${objCode} ${idxCode})`, type: optionType("String") };
+          });
         }
-        if (isFunType(inner)) {
-          const idxT = transExpr(expr.argumentExpression, env, inner.dom, sctx);
-          if (!sameLeanType(idxT.type, inner.dom)) return fail(expr.argumentExpression, `index must be ${leanTypeCode(inner.dom)} for this object type (got ${leanTypeCode(idxT.type)})`);
-          if (isOptionType(inner.cod)) {
-            return { code: `(Option.bind ${obj.code} (fun (${v} : ${leanTypeCode(inner)}) => (${v} ${idxT.code})))`, type: inner.cod };
-          }
-          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => (${v} ${idxT.code})) ${obj.code})`, type: optionType(inner.cod) };
+        if (isFunType(objType)) {
+          const idxRaw = transExpr(expr.argumentExpression, env, objType.dom, sctx);
+          return bindExcept(idxRaw, env, (idxCode, idxType) => {
+            if (!sameLeanType(idxType, objType.dom)) return fail(expr.argumentExpression, `index must be ${leanTypeCode(objType.dom)} for this object type (got ${leanTypeCode(idxType)})`);
+            return { code: `(${objCode} ${idxCode})`, type: objType.cod };
+          });
         }
-        return fail(expr, `optional indexing '?.[]' is not supported on type ${leanTypeCode(obj.type)}`);
-      }
-      if (isProdType(obj.type)) {
-        if (!ts.isNumericLiteral(expr.argumentExpression)) return fail(expr, "tuple indexing needs a numeric literal index like d[0]");
-        const idx = Number(expr.argumentExpression.text);
-        if (!Number.isInteger(idx) || idx < 0) return fail(expr, `tuple index must be a non-negative integer (got ${expr.argumentExpression.getText(sf)})`);
-        const comps = flattenProd(obj.type)!;
-        if (idx >= comps.length) return fail(expr, `index ${idx} is out of range for tuple type ${leanTypeCode(obj.type)}`);
-        return { code: tupleProj(obj.code, idx, comps.length), type: comps[idx]! };
-      }
-      if (isListType(obj.type)) {
-        const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
-        if (idxT.type !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxT.type)})`);
-        const elem = obj.type.elem;
-        const wantsOpt =
-          expr.questionDotToken !== undefined ||
-          (expected !== undefined && isOptionType(expected)) ||
-          (expr.parent !== undefined &&
-            ((ts.isBinaryExpression(expr.parent) && expr.parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken && expr.parent.left === expr) ||
-              ((ts.isPropertyAccessExpression(expr.parent) || ts.isElementAccessExpression(expr.parent)) && expr.parent.expression === expr && expr.parent.questionDotToken !== undefined)));
-        if (wantsOpt) {
-          if (isOptionType(elem)) {
-            return { code: `(Option.join (tsListGet ${obj.code} ${idxT.code}))`, type: elem };
-          }
-          return { code: `(tsListGet ${obj.code} ${idxT.code})`, type: optionType(elem) };
-        }
-        const dflt = defaultCode(elem);
-        if (dflt === undefined) return fail(expr, `indexing a list of ${leanTypeCode(elem)} is not supported (no out-of-bounds default; JS gives undefined)`);
-        return { code: `(tsListGetD ${obj.code} ${idxT.code} ${dflt})`, type: elem };
-      }
-      if (obj.type === "String") {
-        const idxT = transExpr(expr.argumentExpression, env, "Int", sctx);
-        if (idxT.type !== "Int") return fail(expr.argumentExpression, `string index must be a number (got ${leanTypeCode(idxT.type)})`);
-        return { code: `(tsStringGet ${obj.code} ${idxT.code})`, type: optionType("String") };
-      }
-      if (isFunType(obj.type)) {
-        const idxT = transExpr(expr.argumentExpression, env, obj.type.dom, sctx);
-        if (!sameLeanType(idxT.type, obj.type.dom)) return fail(expr.argumentExpression, `index must be ${leanTypeCode(obj.type.dom)} for this object type (got ${leanTypeCode(idxT.type)})`);
-        return { code: `(${obj.code} ${idxT.code})`, type: obj.type.cod };
-      }
-      return fail(expr, `indexing a value of type ${leanTypeCode(obj.type)} is not supported`);
+        return fail(expr, `indexing a value of type ${leanTypeCode(objType)} is not supported`);
+      });
     }
     if (ts.isPropertyAccessExpression(expr)) {
-      const recv = transExpr(expr.expression, env, undefined, sctx);
-      if (expr.questionDotToken && isOptionType(recv.type)) {
-        const inner = recv.type.elem;
-        const v = freshVar("optVal", env);
-        if (expr.name.text === "length" && (inner === "String" || isListType(inner))) {
-          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => (${v}.length : Int)) ${recv.code})`, type: optionType("Int") };
+      // Narrowed discriminated-union member access (e.g. `res.value` or `res.ok` inside `if (res.ok)`).
+      if (ts.isIdentifier(expr.expression) && sctx.narrowedUnion?.has(expr.expression.text)) {
+        const info = sctx.narrowedUnion.get(expr.expression.text)!;
+        const branch = info.unionType.branches[info.branchIdx]!;
+        if (expr.name.text === info.unionType.tagField) {
+          return { code: branch.tagCode, type: info.unionType.tagType };
         }
-        if (isRecordType(inner)) {
-          const idx = inner.fields.findIndex((f) => f.name === expr.name.text);
-          if (idx === -1) return fail(expr, `record has no property '${expr.name.text}' (available: ${inner.fields.map((f) => f.name).join(", ")})`);
-          const fieldType = inner.fields[idx]!.type;
-          const proj = tupleProj(v, idx, inner.fields.length);
-          if (isOptionType(fieldType)) {
-            return { code: `(Option.bind ${recv.code} (fun (${v} : ${leanTypeCode(inner)}) => ${proj}))`, type: fieldType };
+        const idx = branch.payload.fields.findIndex((f) => f.name === expr.name.text);
+        if (idx === -1) {
+          return fail(
+            expr,
+            `discriminated union branch '${info.unionType.tagField}=${branch.tagKey}' has no property '${expr.name.text}'`,
+          );
+        }
+        return { code: tupleProj(info.payloadVar, idx, branch.payload.fields.length), type: branch.payload.fields[idx]!.type };
+      }
+      const recvRaw = transExpr(expr.expression, env, undefined, sctx);
+      return bindExcept(recvRaw, env, (recvCode, recvType) => {
+        if (isTaggedUnionType(recvType)) {
+          if (expr.name.text === recvType.tagField) {
+            const len = recvType.branches.length;
+            const arms = recvType.branches
+              .map((b, i) => `| ${taggedUnionPat(i, len, "_")} => ${b.tagCode}`)
+              .join(" ");
+            return { code: `(match ${recvCode} with ${arms})`, type: recvType.tagType };
           }
-          return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => ${proj}) ${recv.code})`, type: optionType(fieldType) };
+          return fail(
+            expr,
+            `cannot access '.${expr.name.text}' on discriminated union without narrowing on '.${recvType.tagField}' first`,
+          );
         }
-        return fail(expr, `optional chaining '.?.${expr.name.text}' is not supported on type ${leanTypeCode(recv.type)}`);
-      }
-      if (expr.name.text === "length" && (recv.type === "String" || isListType(recv.type))) {
-        return { code: `(${recv.code}.length : Int)`, type: "Int" };
-      }
-      if (isRecordType(recv.type)) {
-        const idx = recv.type.fields.findIndex((f) => f.name === expr.name.text);
-        if (idx === -1) return fail(expr, `record has no property '${expr.name.text}' (available: ${recv.type.fields.map((f) => f.name).join(", ")})`);
-        return { code: tupleProj(recv.code, idx, recv.type.fields.length), type: recv.type.fields[idx]!.type };
-      }
-      return fail(expr, `property '.${expr.name.text}' is not supported on type ${leanTypeCode(recv.type)}`);
+        if (recvType === "TsError") {
+          if (expr.name.text === "name") return { code: `(${recvCode}.1)`, type: "String" };
+          if (expr.name.text === "message") return { code: `(${recvCode}.2)`, type: "String" };
+          return fail(expr, `Error property '.${expr.name.text}' is not modelled in the Lean subset (supported: .name, .message)`);
+        }
+        if (expr.questionDotToken && isOptionType(recvType)) {
+          const inner = recvType.elem;
+          const v = freshVar("optVal", env);
+          if (expr.name.text === "length" && (inner === "String" || isListType(inner))) {
+            return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => (${v}.length : Int)) ${recvCode})`, type: optionType("Int") };
+          }
+          if (isRecordType(inner)) {
+            const idx = inner.fields.findIndex((f) => f.name === expr.name.text);
+            if (idx === -1) return fail(expr, `record has no property '${expr.name.text}' (available: ${inner.fields.map((f) => f.name).join(", ")})`);
+            const fieldType = inner.fields[idx]!.type;
+            const proj = tupleProj(v, idx, inner.fields.length);
+            if (isOptionType(fieldType)) {
+              return { code: `(Option.bind ${recvCode} (fun (${v} : ${leanTypeCode(inner)}) => ${proj}))`, type: fieldType };
+            }
+            return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => ${proj}) ${recvCode})`, type: optionType(fieldType) };
+          }
+          return fail(expr, `optional chaining '.?.${expr.name.text}' is not supported on type ${leanTypeCode(recvType)}`);
+        }
+        if (expr.name.text === "length" && (recvType === "String" || isListType(recvType))) {
+          return { code: `(${recvCode}.length : Int)`, type: "Int" };
+        }
+        if (isRecordType(recvType)) {
+          const idx = recvType.fields.findIndex((f) => f.name === expr.name.text);
+          if (idx === -1) return fail(expr, `record has no property '${expr.name.text}' (available: ${recvType.fields.map((f) => f.name).join(", ")})`);
+          return { code: tupleProj(recvCode, idx, recvType.fields.length), type: recvType.fields[idx]!.type };
+        }
+        return fail(expr, `property '.${expr.name.text}' is not supported on type ${leanTypeCode(recvType)}`);
+      });
     }
     return fail(expr, "unsupported expression in reproof subset");
   };
@@ -2736,29 +3441,111 @@ export function translateSource(
     sctx: StmtCtx,
     nullProto: boolean,
   ): TypedExpr => {
-    if (expr.properties.length === 0) {
-      const recExp = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
-      if (recExp && isRecordType(recExp) && recExp.fields.every((f) => isOptionType(f.type))) {
+    const expUnwrapped = expected && isExceptType(expected) ? expected.elem : expected;
+    const taggedExp = expUnwrapped && isOptionType(expUnwrapped) && isTaggedUnionType(expUnwrapped.elem)
+      ? expUnwrapped.elem
+      : expUnwrapped && isTaggedUnionType(expUnwrapped)
+      ? expUnwrapped
+      : undefined;
+    if (taggedExp) {
+      // Discriminated union literal construction, e.g. `{ ok: true, value: load(key) }`
+      let tagKey: string | undefined;
+      const propEntries: { name: string; node: ts.Node; rawExpr?: ts.Expression; isTag: boolean }[] = [];
+      for (const prop of expr.properties) {
+        if (ts.isSpreadAssignment(prop)) {
+          return fail(prop, "spread properties inside discriminated union literals are not supported");
+        } else if (ts.isShorthandPropertyAssignment(prop)) {
+          const fname = prop.name.text;
+          if (fname === taggedExp.tagField) {
+            return fail(prop, `discriminant field '${taggedExp.tagField}' must be a literal value`);
+          }
+          propEntries.push({ name: fname, node: prop, rawExpr: prop.name, isTag: false });
+        } else if (ts.isPropertyAssignment(prop)) {
+          const fname = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
+            ? prop.name.text
+            : fail(prop.name, "record property names must be identifiers or string literals");
+          if (fname === taggedExp.tagField) {
+            let init = prop.initializer;
+            while (ts.isParenthesizedExpression(init)) init = init.expression;
+            if (taggedExp.tagType === "Bool") {
+              if (init.kind === ts.SyntaxKind.TrueKeyword) tagKey = "true";
+              else if (init.kind === ts.SyntaxKind.FalseKeyword) tagKey = "false";
+            } else if (taggedExp.tagType === "String" && ts.isStringLiteral(init)) {
+              tagKey = init.text;
+            }
+            if (tagKey === undefined) {
+              return fail(prop, `discriminant field '${taggedExp.tagField}' must be a literal ${taggedExp.tagType}`);
+            }
+            propEntries.push({ name: fname, node: prop, isTag: true });
+          } else {
+            propEntries.push({ name: fname, node: prop, rawExpr: prop.initializer, isTag: false });
+          }
+        } else {
+          return fail(prop, "discriminated union literals support only 'key: value' and shorthand '{ key }'");
+        }
+      }
+      if (tagKey === undefined) {
+        return fail(expr, `discriminated union literal is missing tag field '${taggedExp.tagField}'`);
+      }
+      const branchIdx = taggedExp.branches.findIndex((b) => b.tagKey === tagKey);
+      if (branchIdx === -1) {
+        return fail(expr, `unknown discriminant tag '${taggedExp.tagField}: ${tagKey}'`);
+      }
+      const branch = taggedExp.branches[branchIdx]!;
+      const branchFieldMap = new Map<string, LeanType>();
+      for (const f of branch.payload.fields) branchFieldMap.set(f.name, f.type);
+      const nonTagEntries = propEntries.filter((e) => !e.isTag);
+      const evaluated = nonTagEntries.map((pe) => {
+        const expF = branchFieldMap.get(pe.name);
+        if (!expF) return fail(pe.node, `unexpected property '${pe.name}' for branch '${taggedExp.tagField}=${tagKey}'`);
+        return transExpr(pe.rawExpr!, env, expF, sctx);
+      });
+      return bindExceptList(evaluated, env, (codes, types) => {
+        const fieldVals = new Map<string, TypedExpr>();
+        for (let i = 0; i < nonTagEntries.length; i++) {
+          const pe = nonTagEntries[i]!;
+          const expF = branchFieldMap.get(pe.name)!;
+          fieldVals.set(pe.name, coerceExpr({ code: codes[i]!, type: types[i]! }, expF, pe.node, `record field '${pe.name}'`));
+        }
+        for (const f of branch.payload.fields) {
+          if (!fieldVals.has(f.name)) {
+            if (isOptionType(f.type)) fieldVals.set(f.name, { code: "none", type: f.type });
+            else if (f.type === "TsErr") fieldVals.set(f.name, { code: "TsErr.undef", type: "TsErr" });
+            else return fail(expr, `missing required property '${f.name}' for branch '${taggedExp.tagField}=${tagKey}'`);
+          }
+        }
+        const payloadCode = branch.payload.fields.length === 0
+          ? "()"
+          : tupleExpr(branch.payload.fields.map((f) => fieldVals.get(f.name)!.code));
         return {
-          code: tupleExpr(recExp.fields.map(() => "none")),
+          code: taggedUnionInj(branchIdx, taggedExp.branches.length, payloadCode),
+          type: taggedExp,
+        };
+      });
+    }
+    if (expr.properties.length === 0) {
+      const recExp = expUnwrapped && isOptionType(expUnwrapped) && isRecordType(expUnwrapped.elem) ? expUnwrapped.elem : expUnwrapped;
+      if (recExp && isRecordType(recExp) && recExp.fields.every((f) => isOptionType(f.type) || f.type === "TsErr")) {
+        return {
+          code: tupleExpr(recExp.fields.map((f) => (f.type === "TsErr" ? "TsErr.undef" : "none"))),
           type: recExp,
           staticRecord: { ownKeys: new Set(), nullProto },
         };
       }
-      if (expected && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int")) {
-        const dflt = isOptionType(expected.cod) ? "none" : defaultCode(expected.cod);
-        if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(expected.cod)} are not supported (no out-of-bounds default)`);
+      if (expUnwrapped && isFunType(expUnwrapped) && (expUnwrapped.dom === "String" || expUnwrapped.dom === "Int")) {
+        const dflt = isOptionType(expUnwrapped.cod) ? "none" : defaultCode(expUnwrapped.cod);
+        if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(expUnwrapped.cod)} are not supported (no out-of-bounds default)`);
         return {
-          code: `(fun (_ : ${expected.dom}) => ${dflt})`,
-          type: expected,
-          staticMap: { keyType: expected.dom, keyCodes: [], rawKeys: new Set(), nullProto },
+          code: `(fun (_ : ${expUnwrapped.dom}) => ${dflt})`,
+          type: expUnwrapped,
+          staticMap: { keyType: expUnwrapped.dom, keyCodes: [], rawKeys: new Set(), nullProto },
         };
       }
       return fail(expr, "empty object literals are not supported");
     }
-    const recExpected = expected && isOptionType(expected) && isRecordType(expected.elem) ? expected.elem : expected;
+    const recExpected = expUnwrapped && isOptionType(expUnwrapped) && isRecordType(expUnwrapped.elem) ? expUnwrapped.elem : expUnwrapped;
     // Decide between finite-map object literal ({ 1: "st", 2: "nd" } or Record<K, V>) and structural record ({ a: 1, b: "x" }).
-    const expectFunMap = expected !== undefined && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int");
+    const expectFunMap = expUnwrapped !== undefined && isFunType(expUnwrapped) && (expUnwrapped.dom === "String" || expUnwrapped.dom === "Int");
     const allNumericOrStringKeys = expr.properties.every(
       (p) =>
         ts.isPropertyAssignment(p) &&
@@ -2767,8 +3554,8 @@ export function translateSource(
     if ((expectFunMap || allNumericOrStringKeys) && !(recExpected && isRecordType(recExpected))) {
       if (!allNumericOrStringKeys) return fail(expr, "Record/lookup object literal only supports literal or identifier property assignments");
       const entries: { keyCode: string; rawKey: string; value: TypedExpr }[] = [];
-      let keyType: "Int" | "String" | undefined = expectFunMap ? (expected.dom as "Int" | "String") : undefined;
-      const valExp = expectFunMap ? (isOptionType(expected.cod) ? expected.cod.elem : expected.cod) : undefined;
+      let keyType: "Int" | "String" | undefined = expectFunMap ? (expUnwrapped.dom as "Int" | "String") : undefined;
+      const valExp = expectFunMap ? (isOptionType(expUnwrapped.cod) ? expUnwrapped.cod.elem : expUnwrapped.cod) : undefined;
       let valType: LeanType | undefined;
       for (const prop of expr.properties as ts.NodeArray<ts.PropertyAssignment>) {
         const nameNode = prop.name;
@@ -2801,7 +3588,7 @@ export function translateSource(
         entries.push({ keyCode, rawKey, value: v });
       }
       const vt = valType!;
-      const wrapOption = expectFunMap && isOptionType(expected.cod);
+      const wrapOption = expectFunMap && isOptionType(expUnwrapped.cod);
       const dflt = wrapOption ? "none" : defaultCode(vt);
       if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(vt)} are not supported (no out-of-bounds default)`);
       const kvName = freshVar("objKey", env);
@@ -2828,35 +3615,23 @@ export function translateSource(
       };
     }
 
-    // Structural record literal (supports shorthand `{ a }` and spread `{ ...base, a: 2 }`).
+    // Structural record literal (supports shorthand `{ a }`, spread `{ ...base, a: 2 }`,
+    // optional field defaulting, and throwing property expressions in source order).
     const expectedFieldMap = new Map<string, LeanType>();
-    if (expected && isRecordType(expected)) {
-      for (const f of expected.fields) expectedFieldMap.set(f.name, f.type);
+    if (recExpected && isRecordType(recExpected)) {
+      for (const f of recExpected.fields) expectedFieldMap.set(f.name, f.type);
     }
-    const fieldMap = new Map<string, TypedExpr>();
-    let closedStaticRecord = true;
-    const ownKeys = new Set<string>();
+    type RecPropStep =
+      | { kind: "spread"; prop: ts.SpreadAssignment; expr: TypedExpr }
+      | { kind: "field"; prop: ts.Node; name: string; expF?: LeanType; expr: TypedExpr };
+    const steps: RecPropStep[] = [];
     for (const prop of expr.properties) {
       if (ts.isSpreadAssignment(prop)) {
-        const base = transExpr(prop.expression, env, undefined, sctx);
-        if (!isRecordType(base.type)) return fail(prop, `object spread requires a record value (got ${leanTypeCode(base.type)})`);
-        if (base.staticRecord) {
-          for (const k of base.staticRecord.ownKeys) ownKeys.add(k);
-        } else {
-          closedStaticRecord = false;
-        }
-        const len = base.type.fields.length;
-        for (let i = 0; i < len; i++) {
-          const f = base.type.fields[i]!;
-          fieldMap.set(f.name, { code: tupleProj(base.code, i, len), type: f.type });
-        }
+        steps.push({ kind: "spread", prop, expr: transExpr(prop.expression, env, undefined, sctx) });
       } else if (ts.isShorthandPropertyAssignment(prop)) {
         const fname = prop.name.text;
         const expF = expectedFieldMap.get(fname);
-        const vRaw = transExpr(prop.name, env, expF, sctx);
-        const v = expF ? coerceExpr(vRaw, expF, prop, `record field '${fname}'`) : vRaw;
-        fieldMap.set(fname, v);
-        ownKeys.add(fname);
+        steps.push({ kind: "field", prop, name: fname, expF, expr: transExpr(prop.name, env, expF, sctx) });
       } else if (ts.isPropertyAssignment(prop)) {
         const fname = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
           ? prop.name.text
@@ -2865,22 +3640,59 @@ export function translateSource(
           return fail(prop.name, "'__proto__' property in an object literal mutates prototype rather than defining an own key and is not supported");
         }
         const expF = expectedFieldMap.get(fname);
-        const vRaw = transExpr(prop.initializer, env, expF, sctx);
-        const v = expF ? coerceExpr(vRaw, expF, prop, `record field '${fname}'`) : vRaw;
-        fieldMap.set(fname, v);
-        ownKeys.add(fname);
+        steps.push({ kind: "field", prop, name: fname, expF, expr: transExpr(prop.initializer, env, expF, sctx) });
       } else {
         return fail(prop, "record literals support only 'key: value', shorthand '{ key }', and '{ ...spread }'");
       }
     }
-    const sortedNames = [...fieldMap.keys()].sort();
-    const fields: RecordField[] = sortedNames.map((name) => ({ name, type: fieldMap.get(name)!.type }));
-    const codes = sortedNames.map((name) => fieldMap.get(name)!.code);
-    return {
-      code: tupleExpr(codes),
-      type: recordType(fields),
-      staticRecord: closedStaticRecord ? { ownKeys, nullProto } : undefined,
-    };
+    return bindExceptList(
+      steps.map((s) => s.expr),
+      env,
+      (codes, types) => {
+        const fieldMap = new Map<string, TypedExpr>();
+        let closedStaticRecord = true;
+        const ownKeys = new Set<string>();
+        for (let i = 0; i < steps.length; i++) {
+          const st = steps[i]!;
+          const c = codes[i]!;
+          const t = types[i]!;
+          if (st.kind === "spread") {
+            if (!isRecordType(t)) return fail(st.prop, `object spread requires a record value (got ${leanTypeCode(t)})`);
+            if (st.expr.staticRecord) {
+              for (const k of st.expr.staticRecord.ownKeys) ownKeys.add(k);
+            } else {
+              closedStaticRecord = false;
+            }
+            const len = t.fields.length;
+            for (let j = 0; j < len; j++) {
+              const f = t.fields[j]!;
+              fieldMap.set(f.name, { code: tupleProj(c, j, len), type: f.type });
+            }
+          } else {
+            const vRaw: TypedExpr = { code: c, type: t };
+            const v = st.expF ? coerceExpr(vRaw, st.expF, st.prop, `record field '${st.name}'`) : vRaw;
+            fieldMap.set(st.name, v);
+            ownKeys.add(st.name);
+          }
+        }
+        if (recExpected && isRecordType(recExpected)) {
+          for (const f of recExpected.fields) {
+            if (!fieldMap.has(f.name)) {
+              if (isOptionType(f.type)) fieldMap.set(f.name, { code: "none", type: f.type });
+              else if (f.type === "TsErr") fieldMap.set(f.name, { code: "TsErr.undef", type: "TsErr" });
+            }
+          }
+        }
+        const sortedNames = [...fieldMap.keys()].sort();
+        const fields: RecordField[] = sortedNames.map((name) => ({ name, type: fieldMap.get(name)!.type }));
+        const fieldCodes = sortedNames.map((name) => fieldMap.get(name)!.code);
+        return {
+          code: tupleExpr(fieldCodes),
+          type: recordType(fields),
+          staticRecord: closedStaticRecord ? { ownKeys, nullProto } : undefined,
+        };
+      },
+    );
   };
 
   const literalIntValue = (node: ts.Expression): number | undefined => {
@@ -2920,26 +3732,28 @@ export function translateSource(
       //    and remains sound even when mapped values equal defaults "", 0, or false).
       if (rhs.staticMap) {
         const sm = rhs.staticMap;
-        const lhs = transExpr(expr.left, env, sm.keyType, sctx);
-        if (lhs.type !== sm.keyType) {
-          return fail(expr.left, `'in' key must have type ${sm.keyType} for this lookup table (got ${leanTypeCode(lhs.type)})`);
-        }
-        if (sm.keyType === "Int") {
+        const lhsRaw = transExpr(expr.left, env, sm.keyType, sctx);
+        return bindExcept(lhsRaw, env, (lhsCode, lhsType) => {
+          if (lhsType !== sm.keyType) {
+            return fail(expr.left, `'in' key must have type ${sm.keyType} for this lookup table (got ${leanTypeCode(lhsType)})`);
+          }
+          if (sm.keyType === "Int") {
+            if (sm.keyCodes.length === 0) return { code: "false", type: "Bool" };
+            return { code: `(${sm.keyCodes.map((kc) => `(decide (${lhsCode} = ${kc}))`).join(" || ")})`, type: "Bool" };
+          }
+          if (strLitKey !== undefined) {
+            const present = sm.rawKeys.has(strLitKey) || (!sm.nullProto && OBJECT_PROTO_KEYS.has(strLitKey));
+            return { code: present ? "true" : "false", type: "Bool" };
+          }
+          if (!sm.nullProto && !isProtoFreeStringExpr(expr.left, sctx.protoFreeStrings)) {
+            return fail(
+              expr,
+              `'in' on a plain object literal with an unrestricted string key checks Object.prototype keys (e.g. "toString" in obj is true in JS); use a string-literal union key type or Object.assign(Object.create(null), { ... })`,
+            );
+          }
           if (sm.keyCodes.length === 0) return { code: "false", type: "Bool" };
-          return { code: `(${sm.keyCodes.map((kc) => `(decide (${lhs.code} = ${kc}))`).join(" || ")})`, type: "Bool" };
-        }
-        if (strLitKey !== undefined) {
-          const present = sm.rawKeys.has(strLitKey) || (!sm.nullProto && OBJECT_PROTO_KEYS.has(strLitKey));
-          return { code: present ? "true" : "false", type: "Bool" };
-        }
-        if (!sm.nullProto && !isProtoFreeStringExpr(expr.left, sctx.protoFreeStrings)) {
-          return fail(
-            expr,
-            `'in' on a plain object literal with an unrestricted string key checks Object.prototype keys (e.g. "toString" in obj is true in JS); use a string-literal union key type or Object.assign(Object.create(null), { ... })`,
-          );
-        }
-        if (sm.keyCodes.length === 0) return { code: "false", type: "Bool" };
-        return { code: `(${sm.keyCodes.map((kc) => `(decide (${lhs.code} = ${kc}))`).join(" || ")})`, type: "Bool" };
+          return { code: `(${sm.keyCodes.map((kc) => `(decide (${lhsCode} = ${kc}))`).join(" || ")})`, type: "Bool" };
+        });
       }
 
       // 2. Structural record type ({ a: T; b?: U })
@@ -2983,20 +3797,68 @@ export function translateSource(
       return fail(expr, `'in' is only supported on static lookup object literals and structural records (got ${leanTypeCode(rhs.type)})`);
     }
 
-    // Nullish coalescing: a ?? b
-    if (op === ts.SyntaxKind.QuestionQuestionToken) {
-      const l = transExpr(expr.left, env, undefined, sctx);
-      if (!isOptionType(l.type)) return fail(expr.left, `'??' left operand must be nullable (Option T), got ${leanTypeCode(l.type)}`);
-      const r = transExpr(expr.right, env, expected ?? l.type.elem, sctx);
-      if (sameLeanType(r.type, l.type.elem)) {
-        return { code: `(Option.getD ${l.code} ${r.code})`, type: l.type.elem };
+    // `x instanceof Error`
+    if (op === ts.SyntaxKind.InstanceOfKeyword) {
+      if (ts.isIdentifier(expr.right) && expr.right.text === "Error") {
+        const lRaw = transExpr(expr.left, env, undefined, sctx);
+        return bindExcept(lRaw, env, (lCode, lType) => {
+          if (lType === "TsError") return { code: "true", type: "Bool" };
+          if (lType === "TsErr") return { code: `(match ${lCode} with | .errObj _ _ => true | _ => false)`, type: "Bool" };
+          if (lType === "Int" || lType === "Bool" || lType === "String" || lType === "Unit") return { code: "false", type: "Bool" };
+          return fail(expr, `'instanceof Error' is not supported on type ${leanTypeCode(lType)}`);
+        });
       }
-      if (sameLeanType(r.type, l.type)) {
-        return { code: `(Option.orElse ${l.code} (fun _ => ${r.code}))`, type: l.type };
-      }
-      return fail(expr.right, `'??' right operand must be ${leanTypeCode(l.type.elem)} or ${leanTypeCode(l.type)}, got ${leanTypeCode(r.type)}`);
+      return fail(expr, `unsupported 'instanceof' check (only 'instanceof Error' is modelled in the Lean subset)`);
     }
-    // Equality / inequality with null or undefined on Option T
+    // Nullish coalescing: a ?? b (preserves exact JS short-circuit exception semantics)
+    if (op === ts.SyntaxKind.QuestionQuestionToken) {
+      const lRaw = transExpr(expr.left, env, undefined, sctx);
+      return bindExcept(lRaw, env, (lCode, lType) => {
+        if (lType === "TsErr") {
+          const r = transExpr(expr.right, env, expected ?? "TsErr", sctx);
+          return bindExcept(
+            { code: "()", type: "Unit" },
+            env,
+            () => {
+              const rCoerced = isExceptType(r.type)
+                ? coerceExpr(r, exceptType("TsErr"), expr.right, "'??' right operand")
+                : coerceExpr(r, "TsErr", expr.right, "'??' right operand");
+              if (isExceptType(rCoerced.type)) {
+                return {
+                  code: `(match ${lCode} with | .undef => ${rCoerced.code} | .nullVal => ${rCoerced.code} | _ => (Except.ok ${lCode}))`,
+                  type: exceptType("TsErr"),
+                };
+              }
+              return {
+                code: `(match ${lCode} with | .undef => ${rCoerced.code} | .nullVal => ${rCoerced.code} | _ => ${lCode})`,
+                type: "TsErr",
+              };
+            },
+          );
+        }
+        if (!isOptionType(lType)) return fail(expr.left, `'??' left operand must be nullable (Option T), got ${leanTypeCode(lType)}`);
+        const r = transExpr(expr.right, env, expected ?? lType.elem, sctx);
+        if (isExceptType(r.type)) {
+          if (sameLeanType(r.type.elem, lType.elem)) {
+            const v = freshVar("qqV", env);
+            return { code: `(Option.elim ${lCode} ${r.code} (fun (${v} : ${leanTypeCode(lType.elem)}) => (Except.ok ${v})))`, type: r.type };
+          }
+          if (sameLeanType(r.type.elem, lType)) {
+            const v = freshVar("qqV", env);
+            return { code: `(Option.elim ${lCode} ${r.code} (fun (${v} : ${leanTypeCode(lType.elem)}) => (Except.ok (some ${v}))))`, type: r.type };
+          }
+          return fail(expr.right, `'??' right operand must be ${leanTypeCode(lType.elem)} or ${leanTypeCode(lType)}, got ${leanTypeCode(r.type.elem)}`);
+        }
+        if (sameLeanType(r.type, lType.elem)) {
+          return { code: `(Option.getD ${lCode} ${r.code})`, type: lType.elem };
+        }
+        if (sameLeanType(r.type, lType)) {
+          return { code: `(Option.orElse ${lCode} (fun _ => ${r.code}))`, type: lType };
+        }
+        return fail(expr.right, `'??' right operand must be ${leanTypeCode(lType.elem)} or ${leanTypeCode(lType)}, got ${leanTypeCode(r.type)}`);
+      });
+    }
+    // Equality / inequality with null or undefined on Option T or TsErr
     if (
       op === ts.SyntaxKind.EqualsEqualsToken ||
       op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
@@ -3004,15 +3866,27 @@ export function translateSource(
       op === ts.SyntaxKind.ExclamationEqualsEqualsToken
     ) {
       const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+      const isLoose = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+      const cmpNullishSide = (valNode: ts.Expression, nullishNode: ts.Expression): TypedExpr => {
+        const vRaw = transExpr(valNode, env, undefined, sctx);
+        return bindExcept(vRaw, env, (vCode, vType) => {
+          if (vType === "TsErr") {
+            if (isLoose) {
+              const cond = `(${vCode} = TsErr.undef ∨ ${vCode} = TsErr.nullVal)`;
+              return { code: isEq ? `(decide ${cond})` : `(!(decide ${cond}))`, type: "Bool" };
+            }
+            const tag = isUndefinedExpr(nullishNode) ? "TsErr.undef" : "TsErr.nullVal";
+            return { code: isEq ? `(decide (${vCode} = ${tag}))` : `(decide (${vCode} ≠ ${tag}))`, type: "Bool" };
+          }
+          if (!isOptionType(vType)) return fail(expr, `comparing non-nullable ${leanTypeCode(vType)} to null/undefined`);
+          return { code: isEq ? `(decide (${vCode} = none))` : `(decide (${vCode} ≠ none))`, type: "Bool" };
+        });
+      };
       if (isNullOrUndefinedExpr(expr.right) && !isNullOrUndefinedExpr(expr.left)) {
-        const l = transExpr(expr.left, env, undefined, sctx);
-        if (!isOptionType(l.type)) return fail(expr, `comparing non-nullable ${leanTypeCode(l.type)} to null/undefined`);
-        return { code: isEq ? `(decide (${l.code} = none))` : `(decide (${l.code} ≠ none))`, type: "Bool" };
+        return cmpNullishSide(expr.left, expr.right);
       }
       if (isNullOrUndefinedExpr(expr.left) && !isNullOrUndefinedExpr(expr.right)) {
-        const r = transExpr(expr.right, env, undefined, sctx);
-        if (!isOptionType(r.type)) return fail(expr, `comparing null/undefined to non-nullable ${leanTypeCode(r.type)}`);
-        return { code: isEq ? `(decide (${r.code} = none))` : `(decide (${r.code} ≠ none))`, type: "Bool" };
+        return cmpNullishSide(expr.right, expr.left);
       }
     }
 
@@ -3024,6 +3898,9 @@ export function translateSource(
         const narrowEnv = new Map(env);
         narrowEnv.set(nc.varName, nc.innerType);
         const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
+        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${vLean} (Except.ok false) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
+        }
         if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
         return { code: `(Option.elim ${vLean} false (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
@@ -3035,145 +3912,209 @@ export function translateSource(
         const narrowEnv = new Map(env);
         narrowEnv.set(nc.varName, nc.innerType);
         const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
+        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${vLean} (Except.ok true) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
+        }
         if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
         return { code: `(Option.elim ${vLean} true (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
     }
 
-    const l = transExpr(expr.left, env, undefined, sctx);
-    const r = transExpr(
-      expr.right,
-      env,
-      op === ts.SyntaxKind.BarBarToken && isOptionType(l.type)
-        ? (isNullOrUndefinedExpr(expr.right)
-          ? l.type
-          : (expected && (sameLeanType(expected, l.type) || sameLeanType(expected, l.type.elem)) ? expected : l.type.elem))
-        : undefined,
-      sctx,
-    );
-    const needInt = (what: string): void => {
-      if (isCharCodeType(l.type) || isCharCodeType(r.type)) {
-        fail(expr, `${what} on possibly-NaN charCodeAt() value is not supported in the Int subset`);
-      }
-      if (l.type !== "Int" || r.type !== "Int") fail(expr, `${what} needs Int operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
-    };
-    const cmpCharCode = (leanOp: string): TypedExpr | undefined => {
-      const lCc = isCharCodeType(l.type);
-      const rCc = isCharCodeType(r.type);
-      if (!lCc && !rCc) return undefined;
-      if (lCc && rCc) {
-        const a = freshVar("ca", env);
-        const b = freshVar("cb", env);
-        const fallback = leanOp === "≠" ? "true" : "false";
-        return { code: `(match ${l.code}, ${r.code} with | some ${a}, some ${b} => decide (${a} ${leanOp} ${b}) | _, _ => ${fallback})`, type: "Bool" };
-      }
-      if (lCc && r.type === "Int") {
-        const a = freshVar("ca", env);
-        const fallback = leanOp === "≠" ? "true" : "false";
-        return { code: `(match ${l.code} with | some ${a} => decide (${a} ${leanOp} ${r.code}) | none => ${fallback})`, type: "Bool" };
-      }
-      if (rCc && l.type === "Int") {
-        const b = freshVar("cb", env);
-        const fallback = leanOp === "≠" ? "true" : "false";
-        return { code: `(match ${r.code} with | some ${b} => decide (${l.code} ${leanOp} ${b}) | none => ${fallback})`, type: "Bool" };
-      }
-      return undefined;
-    };
-    const needBool = (what: string): void => {
-      if (l.type !== "Bool" || r.type !== "Bool") fail(expr, `${what} needs Bool operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
-    };
-    switch (op) {
-      case ts.SyntaxKind.PlusToken:
-        if (l.type === "String" && r.type === "String") return { code: `(${l.code} ++ ${r.code})`, type: "String" };
-        needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
-      case ts.SyntaxKind.MinusToken: needInt("'-'"); return { code: `(${l.code} - ${r.code})`, type: "Int" };
-      case ts.SyntaxKind.AsteriskToken: needInt("'*'"); return { code: `(${l.code} * ${r.code})`, type: "Int" };
-      case ts.SyntaxKind.PercentToken: {
-        needInt("'%'");
-        const dv = literalIntValue(expr.right);
-        if (dv === undefined) return fail(expr.right, "'%' needs a nonzero integer-literal divisor in the subset (modelled by tsRem with JS sign-of-dividend semantics)");
-        if (dv === 0) return fail(expr.right, "'% 0' is NaN in JS and outside the Int model");
-        return { code: `(tsRem ${l.code} ${r.code})`, type: "Int" };
-      }
-      case ts.SyntaxKind.LessThanToken: {
-        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
-        const cc = cmpCharCode("<"); if (cc) return cc;
-        needInt("'<'"); return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
-      }
-      case ts.SyntaxKind.LessThanEqualsToken: {
-        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
-        const cc = cmpCharCode("≤"); if (cc) return cc;
-        needInt("'<='"); return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
-      }
-      case ts.SyntaxKind.GreaterThanToken: {
-        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
-        const cc = cmpCharCode(">"); if (cc) return cc;
-        needInt("'>'"); return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
-      }
-      case ts.SyntaxKind.GreaterThanEqualsToken: {
-        if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
-        const cc = cmpCharCode("≥"); if (cc) return cc;
-        needInt("'>='"); return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
-      }
-      case ts.SyntaxKind.EqualsEqualsToken:
-      case ts.SyntaxKind.EqualsEqualsEqualsToken: {
-        const cc = cmpCharCode("="); if (cc) return cc;
-        if (isOptionType(l.type) && !isOptionType(r.type) && sameLeanType(l.type.elem, r.type) && !isFunType(r.type)) {
-          return { code: `(decide (${l.code} = some ${r.code}))`, type: "Bool" };
+    // Short-circuit `&&` and `||` preserve exact JS exception evaluation order (RHS only runs if not short-circuited).
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const lRaw = transExpr(expr.left, env, undefined, sctx);
+      return bindExcept(lRaw, env, (lCode, lType) => {
+        const rRaw = transExpr(expr.right, env, undefined, sctx);
+        if (lType === "String") {
+          if (isExceptType(rRaw.type)) {
+            if (rRaw.type.elem !== "String") fail(expr, `'&&' needs matching String operands (got String and ${leanTypeCode(rRaw.type.elem)})`);
+            return { code: `(if (decide (${lCode} = "")) then (Except.ok ${lCode}) else ${rRaw.code})`, type: exceptType("String") };
+          }
+          if (rRaw.type !== "String") fail(expr, `'&&' needs matching String operands (got String and ${leanTypeCode(rRaw.type)})`);
+          return { code: `(if (decide (${lCode} = "")) then ${lCode} else ${rRaw.code})`, type: "String" };
         }
-        if (isOptionType(r.type) && !isOptionType(l.type) && sameLeanType(r.type.elem, l.type) && !isFunType(l.type)) {
-          return { code: `(decide (some ${l.code} = ${r.code}))`, type: "Bool" };
+        if (lType !== "Bool") fail(expr, `'&&' needs Bool operands (got ${leanTypeCode(lType)})`);
+        if (isExceptType(rRaw.type)) {
+          if (rRaw.type.elem !== "Bool") fail(expr, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rRaw.type.elem)})`);
+          return { code: `(if ${lCode} then ${rRaw.code} else (Except.ok false))`, type: exceptType("Bool") };
         }
-        if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
-        if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
-        return { code: `(decide (${l.code} = ${r.code}))`, type: "Bool" };
-      }
-      case ts.SyntaxKind.ExclamationEqualsToken:
-      case ts.SyntaxKind.ExclamationEqualsEqualsToken: {
-        const cc = cmpCharCode("≠"); if (cc) return cc;
-        if (isOptionType(l.type) && !isOptionType(r.type) && sameLeanType(l.type.elem, r.type) && !isFunType(r.type)) {
-          return { code: `(decide (${l.code} ≠ some ${r.code}))`, type: "Bool" };
+        if (rRaw.type !== "Bool") fail(expr, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rRaw.type)})`);
+        return { code: `(${lCode} && ${rRaw.code})`, type: "Bool" };
+      });
+    }
+    if (op === ts.SyntaxKind.BarBarToken) {
+      const lRaw = transExpr(expr.left, env, undefined, sctx);
+      return bindExcept(lRaw, env, (lCode, lType) => {
+        const rExp = isOptionType(lType)
+          ? (isNullOrUndefinedExpr(expr.right)
+            ? lType
+            : (expected && (sameLeanType(expected, lType) || sameLeanType(expected, lType.elem)) ? expected : lType.elem))
+          : undefined;
+        const rRaw = transExpr(expr.right, env, rExp, sctx);
+        if (lType === "String") {
+          if (isExceptType(rRaw.type)) {
+            if (rRaw.type.elem !== "String") fail(expr, `'||' needs matching String operands (got String and ${leanTypeCode(rRaw.type.elem)})`);
+            return { code: `(if (decide (${lCode} = "")) then ${rRaw.code} else (Except.ok ${lCode}))`, type: exceptType("String") };
+          }
+          if (rRaw.type !== "String") fail(expr, `'||' needs matching String operands (got String and ${leanTypeCode(rRaw.type)})`);
+          return { code: `(if (decide (${lCode} = "")) then ${rRaw.code} else ${lCode})`, type: "String" };
         }
-        if (isOptionType(r.type) && !isOptionType(l.type) && sameLeanType(r.type.elem, l.type) && !isFunType(l.type)) {
-          return { code: `(decide (some ${l.code} ≠ ${r.code}))`, type: "Bool" };
-        }
-        if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
-        if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
-        return { code: `(decide (${l.code} ≠ ${r.code}))`, type: "Bool" };
-      }
-      case ts.SyntaxKind.AmpersandAmpersandToken:
-        if (l.type === "String" && r.type === "String") return { code: `(if (decide (${l.code} = "")) then ${l.code} else ${r.code})`, type: "String" };
-        needBool("'&&'"); return { code: `(${l.code} && ${r.code})`, type: "Bool" };
-      case ts.SyntaxKind.BarBarToken: {
-        if (l.type === "String" && r.type === "String") return { code: `(if (decide (${l.code} = "")) then ${r.code} else ${l.code})`, type: "String" };
-        if (isOptionType(l.type)) {
-          const elem = l.type.elem;
-          const rhsOpt = sameLeanType(r.type, l.type);
-          const rhsElem = sameLeanType(r.type, elem);
+        if (isOptionType(lType)) {
+          const elem = lType.elem;
+          const rInnerType = isExceptType(rRaw.type) ? rRaw.type.elem : rRaw.type;
+          const rhsOpt = sameLeanType(rInnerType, lType);
+          const rhsElem = sameLeanType(rInnerType, elem);
           if (!rhsOpt && !rhsElem) {
-            return fail(expr.right, `'||' right operand must be ${leanTypeCode(elem)} or ${leanTypeCode(l.type)}, got ${leanTypeCode(r.type)}`);
+            return fail(expr.right, `'||' right operand must be ${leanTypeCode(elem)} or ${leanTypeCode(lType)}, got ${leanTypeCode(rInnerType)}`);
           }
           const v = freshVar("orVal", env);
-          const someArm = (exprCode: string): string => (rhsOpt ? `(some ${exprCode})` : exprCode);
+          const wrapRet = (exprCode: string): string => {
+            const base = rhsOpt ? `(some ${exprCode})` : exprCode;
+            return isExceptType(rRaw.type) ? `(Except.ok ${base})` : base;
+          };
           if (isAlwaysTruthyType(elem)) {
-            return { code: `(match ${l.code} with | some ${v} => ${someArm(v)} | none => ${r.code})`, type: r.type };
+            return { code: `(match ${lCode} with | some ${v} => ${wrapRet(v)} | none => ${rRaw.code})`, type: rRaw.type };
           }
           if (elem === "String") {
-            return { code: `(match ${l.code} with | some ${v} => if (decide (${v} = "")) then ${r.code} else ${someArm(v)} | none => ${r.code})`, type: r.type };
+            return { code: `(match ${lCode} with | some ${v} => if (decide (${v} = "")) then ${rRaw.code} else ${wrapRet(v)} | none => ${rRaw.code})`, type: rRaw.type };
           }
           if (elem === "Int") {
-            return { code: `(match ${l.code} with | some ${v} => if (decide (${v} = 0)) then ${r.code} else ${someArm(v)} | none => ${r.code})`, type: r.type };
+            return { code: `(match ${lCode} with | some ${v} => if (decide (${v} = 0)) then ${rRaw.code} else ${wrapRet(v)} | none => ${rRaw.code})`, type: rRaw.type };
           }
           if (elem === "Bool") {
-            return { code: `(match ${l.code} with | some ${v} => if ${v} then ${someArm("true")} else ${r.code} | none => ${r.code})`, type: r.type };
+            return { code: `(match ${lCode} with | some ${v} => if ${v} then ${wrapRet("true")} else ${rRaw.code} | none => ${rRaw.code})`, type: rRaw.type };
           }
           return fail(expr.left, `'||' on Option (${leanTypeCode(elem)}) is unsupported because JS truthiness of ${leanTypeCode(elem)} is not fully modeled`);
         }
-        needBool("'||'"); return { code: `(${l.code} || ${r.code})`, type: "Bool" };
-      }
-      default:
-        return fail(expr, `unsupported binary operator '${expr.operatorToken.getText(sf)}'`);
+        if (lType !== "Bool") fail(expr, `'||' needs Bool operands (got ${leanTypeCode(lType)})`);
+        if (isExceptType(rRaw.type)) {
+          if (rRaw.type.elem !== "Bool") fail(expr, `'||' needs Bool operands (got Bool and ${leanTypeCode(rRaw.type.elem)})`);
+          return { code: `(if ${lCode} then (Except.ok true) else ${rRaw.code})`, type: exceptType("Bool") };
+        }
+        if (rRaw.type !== "Bool") fail(expr, `'||' needs Bool operands (got Bool and ${leanTypeCode(rRaw.type)})`);
+        return { code: `(${lCode} || ${rRaw.code})`, type: "Bool" };
+      });
     }
+
+    const lRaw = transExpr(expr.left, env, undefined, sctx);
+    const rRaw = transExpr(expr.right, env, undefined, sctx);
+    return bindExceptList([lRaw, rRaw], env, ([lCode, rCode], [lType, rType]) => {
+      const l: TypedExpr = { code: lCode!, type: lType! };
+      const r: TypedExpr = { code: rCode!, type: rType! };
+      const needInt = (what: string): void => {
+        if (isCharCodeType(l.type) || isCharCodeType(r.type)) {
+          fail(expr, `${what} on possibly-NaN charCodeAt() value is not supported in the Int subset`);
+        }
+        if (l.type !== "Int" || r.type !== "Int") fail(expr, `${what} needs Int operands (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
+      };
+      const cmpCharCode = (leanOp: string): TypedExpr | undefined => {
+        const lCc = isCharCodeType(l.type);
+        const rCc = isCharCodeType(r.type);
+        if (!lCc && !rCc) return undefined;
+        if (lCc && rCc) {
+          const a = freshVar("ca", env);
+          const b = freshVar("cb", env);
+          const fallback = leanOp === "≠" ? "true" : "false";
+          return { code: `(match ${l.code}, ${r.code} with | some ${a}, some ${b} => decide (${a} ${leanOp} ${b}) | _, _ => ${fallback})`, type: "Bool" };
+        }
+        if (lCc && r.type === "Int") {
+          const a = freshVar("ca", env);
+          const fallback = leanOp === "≠" ? "true" : "false";
+          return { code: `(match ${l.code} with | some ${a} => decide (${a} ${leanOp} ${r.code}) | none => ${fallback})`, type: "Bool" };
+        }
+        if (rCc && l.type === "Int") {
+          const b = freshVar("cb", env);
+          const fallback = leanOp === "≠" ? "true" : "false";
+          return { code: `(match ${r.code} with | some ${b} => decide (${l.code} ${leanOp} ${b}) | none => ${fallback})`, type: "Bool" };
+        }
+        return undefined;
+      };
+      const cmpTsErr = (leanOp: "=" | "≠", isStrict: boolean): TypedExpr | undefined => {
+        if (l.type !== "TsErr" && r.type !== "TsErr") return undefined;
+        if (l.type === "TsErr" && r.type === "TsErr") {
+          return fail(expr, "direct equality between two unknown/error values is not supported because JS Error/object identity is by reference");
+        }
+        if (!isStrict) {
+          return fail(expr, "loose equality ('=='/'!=') between unknown/error and primitive is not supported (use '===' / '!==')");
+        }
+        const errCode = l.type === "TsErr" ? l.code : r.code;
+        const prim = l.type === "TsErr" ? r : l;
+        if (prim.type === "String" || prim.type === "Int" || prim.type === "Bool") {
+          return { code: `(decide (${errCode} ${leanOp} ${liftToTsErr(prim.code, prim.type, expr)}))`, type: "Bool" };
+        }
+        return fail(expr, `comparing unknown/error value with ${leanTypeCode(prim.type)} is not supported`);
+      };
+      switch (op) {
+        case ts.SyntaxKind.PlusToken:
+          if (l.type === "String" && r.type === "String") return { code: `(${l.code} ++ ${r.code})`, type: "String" };
+          needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
+        case ts.SyntaxKind.MinusToken: needInt("'-'"); return { code: `(${l.code} - ${r.code})`, type: "Int" };
+        case ts.SyntaxKind.AsteriskToken: needInt("'*'"); return { code: `(${l.code} * ${r.code})`, type: "Int" };
+        case ts.SyntaxKind.PercentToken: {
+          needInt("'%'");
+          const dv = literalIntValue(expr.right);
+          if (dv === undefined) return fail(expr.right, "'%' needs a nonzero integer-literal divisor in the subset (modelled by tsRem with JS sign-of-dividend semantics)");
+          if (dv === 0) return fail(expr.right, "'% 0' is NaN in JS and outside the Int model");
+          return { code: `(tsRem ${l.code} ${r.code})`, type: "Int" };
+        }
+        case ts.SyntaxKind.LessThanToken: {
+          if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
+          const cc = cmpCharCode("<"); if (cc) return cc;
+          needInt("'<'"); return { code: `(decide (${l.code} < ${r.code}))`, type: "Bool" };
+        }
+        case ts.SyntaxKind.LessThanEqualsToken: {
+          if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
+          const cc = cmpCharCode("≤"); if (cc) return cc;
+          needInt("'<='"); return { code: `(decide (${l.code} ≤ ${r.code}))`, type: "Bool" };
+        }
+        case ts.SyntaxKind.GreaterThanToken: {
+          if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
+          const cc = cmpCharCode(">"); if (cc) return cc;
+          needInt("'>'"); return { code: `(decide (${l.code} > ${r.code}))`, type: "Bool" };
+        }
+        case ts.SyntaxKind.GreaterThanEqualsToken: {
+          if (l.type === "String" && r.type === "String") return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
+          const cc = cmpCharCode("≥"); if (cc) return cc;
+          needInt("'>='"); return { code: `(decide (${l.code} ≥ ${r.code}))`, type: "Bool" };
+        }
+        case ts.SyntaxKind.EqualsEqualsToken:
+        case ts.SyntaxKind.EqualsEqualsEqualsToken: {
+          if (l.type === "TsError" || r.type === "TsError") {
+            fail(expr, "direct equality on Error objects is not supported because JS Error identity is by reference (compare .name / .message instead)");
+          }
+          const cc = cmpCharCode("="); if (cc) return cc;
+          const te = cmpTsErr("=", op === ts.SyntaxKind.EqualsEqualsEqualsToken); if (te) return te;
+          if (isOptionType(l.type) && !isOptionType(r.type) && sameLeanType(l.type.elem, r.type) && !isFunType(r.type)) {
+            return { code: `(decide (${l.code} = some ${r.code}))`, type: "Bool" };
+          }
+          if (isOptionType(r.type) && !isOptionType(l.type) && sameLeanType(r.type.elem, l.type) && !isFunType(l.type)) {
+            return { code: `(decide (some ${l.code} = ${r.code}))`, type: "Bool" };
+          }
+          if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
+          if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
+          return { code: `(decide (${l.code} = ${r.code}))`, type: "Bool" };
+        }
+        case ts.SyntaxKind.ExclamationEqualsToken:
+        case ts.SyntaxKind.ExclamationEqualsEqualsToken: {
+          if (l.type === "TsError" || r.type === "TsError") {
+            fail(expr, "direct equality on Error objects is not supported because JS Error identity is by reference (compare .name / .message instead)");
+          }
+          const cc = cmpCharCode("≠"); if (cc) return cc;
+          const te = cmpTsErr("≠", op === ts.SyntaxKind.ExclamationEqualsEqualsToken); if (te) return te;
+          if (isOptionType(l.type) && !isOptionType(r.type) && sameLeanType(l.type.elem, r.type) && !isFunType(r.type)) {
+            return { code: `(decide (${l.code} ≠ some ${r.code}))`, type: "Bool" };
+          }
+          if (isOptionType(r.type) && !isOptionType(l.type) && sameLeanType(r.type.elem, l.type) && !isFunType(l.type)) {
+            return { code: `(decide (some ${l.code} ≠ ${r.code}))`, type: "Bool" };
+          }
+          if (!sameLeanType(l.type, r.type)) fail(expr, `equality operands must have the same type (got ${leanTypeCode(l.type)} and ${leanTypeCode(r.type)})`);
+          if (isFunType(l.type)) fail(expr, "equality on functions is not supported");
+          return { code: `(decide (${l.code} ≠ ${r.code}))`, type: "Bool" };
+        }
+        default:
+          return fail(expr, `unsupported binary operator '${expr.operatorToken.getText(sf)}'`);
+      }
+    });
   };
 
   // ---- loop analysis helpers -----------------------------------------------
@@ -3186,6 +4127,18 @@ export function translateSource(
       if (ts.isIfStatement(s)) {
         if (hasReturnStmt(branchStmts(s.thenStatement))) return true;
         if (s.elseStatement && hasReturnStmt(branchStmts(s.elseStatement))) return true;
+      }
+      if (ts.isTryStatement(s)) {
+        if (hasReturnStmt(s.tryBlock.statements)) return true;
+        if (s.catchClause && hasReturnStmt(s.catchClause.block.statements)) return true;
+      }
+      if (ts.isSwitchStatement(s)) {
+        for (const cl of s.caseBlock.clauses) {
+          if (hasReturnStmt(cl.statements)) return true;
+        }
+      }
+      if ((ts.isForStatement(s) || ts.isForOfStatement(s)) && hasReturnStmt(branchStmts(s.statement))) {
+        return true;
       }
     }
     return false;
@@ -3231,6 +4184,9 @@ export function translateSource(
       }
       if (ts.isThrowStatement(s)) {
         fail(s, "'throw' inside loops is not supported in the reproof subset");
+      }
+      if (ts.isTryStatement(s)) {
+        fail(s, "'try'/'catch' inside loops is not yet modelled in the Lean subset");
       }
       if (ts.isBlock(s)) {
         for (const st of s.statements) checkStmt(st);
@@ -3489,6 +4445,180 @@ export function translateSource(
     return undefined;
   };
 
+  // ---- try/catch statement analysis helpers --------------------------------
+  const alwaysTerminates = (stmts: readonly ts.Statement[]): boolean => {
+    for (const s of stmts) {
+      if (ts.isReturnStatement(s) || ts.isThrowStatement(s)) return true;
+      if (ts.isBlock(s) && alwaysTerminates(s.statements)) return true;
+      if (ts.isIfStatement(s) && s.elseStatement) {
+        if (alwaysTerminates(branchStmts(s.thenStatement)) && alwaysTerminates(branchStmts(s.elseStatement))) {
+          return true;
+        }
+      }
+      if (ts.isTryStatement(s) && s.catchClause) {
+        if (alwaysTerminates(s.tryBlock.statements) && alwaysTerminates(s.catchClause.block.statements)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  /** Collect outer `let` variables / local arrays mutated inside a `try` block (without crossing nested functions). */
+  const collectTryMutations = (
+    stmts: readonly ts.Statement[],
+    env: Map<string, LeanType>,
+    sctx: StmtCtx,
+  ): string[] => {
+    const mutated = new Set<string>();
+    const walk = (n: ts.Node, shadowed: ReadonlySet<string>): void => {
+      if (ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) return;
+      if (ts.isVariableStatement(n)) {
+        const nextShadowed = new Set(shadowed);
+        for (const d of n.declarationList.declarations) {
+          if (d.initializer) walk(d.initializer, shadowed);
+          if (ts.isIdentifier(d.name)) nextShadowed.add(d.name.text);
+        }
+        return;
+      }
+      if (ts.isBinaryExpression(n) && isAssignOp(n.operatorToken.kind)) {
+        if (ts.isIdentifier(n.left)) {
+          const v = n.left.text;
+          if (!shadowed.has(v) && env.has(v) && sctx.mutVars.has(v)) mutated.add(v);
+        }
+        walk(n.right, shadowed);
+        return;
+      }
+      if (
+        (ts.isPostfixUnaryExpression(n) || ts.isPrefixUnaryExpression(n)) &&
+        (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)
+      ) {
+        if (ts.isIdentifier(n.operand)) {
+          const v = n.operand.text;
+          if (!shadowed.has(v) && env.has(v) && sctx.mutVars.has(v)) mutated.add(v);
+        }
+        return;
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ts.isPropertyAccessExpression(n.expression) &&
+        (n.expression.name.text === "push" || n.expression.name.text === "splice") &&
+        ts.isIdentifier(n.expression.expression)
+      ) {
+        const v = n.expression.expression.text;
+        if (!shadowed.has(v) && env.has(v) && sctx.mutArrays.has(v)) mutated.add(v);
+      }
+      if (ts.isBlock(n)) {
+        const blockShadowed = new Set(shadowed);
+        for (const st of n.statements) {
+          if (ts.isVariableStatement(st)) {
+            for (const d of st.declarationList.declarations) {
+              if (d.initializer) walk(d.initializer, blockShadowed);
+              if (ts.isIdentifier(d.name)) blockShadowed.add(d.name.text);
+            }
+          } else {
+            walk(st, blockShadowed);
+          }
+        }
+        return;
+      }
+      n.forEachChild((c) => walk(c, shadowed));
+    };
+    const topShadowed = new Set<string>();
+    for (const st of stmts) {
+      if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) {
+          if (d.initializer) walk(d.initializer, topShadowed);
+          if (ts.isIdentifier(d.name)) topShadowed.add(d.name.text);
+        }
+      } else {
+        walk(st, topShadowed);
+      }
+    }
+    return [...mutated].sort();
+  };
+
+  const stateTupleExpr = (stateVars: string[]): string =>
+    stateVars.length === 0 ? "()" : tupleExpr(stateVars.map((v) => leanIdent(v)));
+
+  const wrapStmtReturn = (val: TypedExpr, sctx: StmtCtx): TypedExpr => {
+    if (sctx.tryTarget) {
+      if (sctx.tryTarget.mode === "direct") {
+        if (sctx.tryTarget.stateVars.length > 0) {
+          return { code: `(Except.ok ${val.code})`, type: tryExceptType(sctx.tryTarget.stateType, val.type) };
+        }
+        return { code: `(Except.ok ${val.code})`, type: exceptType(val.type) };
+      }
+      if (sctx.tryTarget.mode === "outcome") {
+        return { code: `(TsOutcome.ret ${val.code})`, type: outcomeType(sctx.tryTarget.stateType, val.type) };
+      }
+    }
+    if (sctx.inExcept) {
+      return { code: `(Except.ok ${val.code})`, type: exceptType(val.type) };
+    }
+    return val;
+  };
+
+  const wrapStmtThrow = (errCode: string, sctx: StmtCtx): TypedExpr => {
+    if (sctx.tryTarget) {
+      if (sctx.tryTarget.mode === "direct") {
+        if (sctx.tryTarget.stateVars.length > 0) {
+          const st = stateTupleExpr(sctx.tryTarget.stateVars);
+          return { code: `(Except.error (${st}, ${errCode}))`, type: tryExceptType(sctx.tryTarget.stateType, sctx.tryTarget.retType) };
+        }
+        return { code: `(Except.error ${errCode})`, type: exceptType(sctx.tryTarget.retType) };
+      }
+      if (sctx.tryTarget.mode === "fallOnly") {
+        if (sctx.tryTarget.stateVars.length > 0) {
+          const st = stateTupleExpr(sctx.tryTarget.stateVars);
+          return { code: `(Except.error (${st}, ${errCode}))`, type: tryExceptType(sctx.tryTarget.stateType, sctx.tryTarget.stateType) };
+        }
+        return { code: `(Except.error ${errCode})`, type: exceptType("Unit") };
+      }
+      const st = stateTupleExpr(sctx.tryTarget.stateVars);
+      return { code: `(TsOutcome.err ${st} ${errCode})`, type: outcomeType(sctx.tryTarget.stateType, sctx.tryTarget.retType) };
+    }
+    const expInner = sctx.expectedReturn && isExceptType(sctx.expectedReturn)
+      ? sctx.expectedReturn.elem
+      : sctx.expectedReturn ?? neverType;
+    return { code: `(Except.error ${errCode})`, type: exceptType(expInner) };
+  };
+
+  const bindStmtExcept = (
+    e: TypedExpr,
+    env: Map<string, LeanType>,
+    sctx: StmtCtx,
+    at: ts.Node,
+    loopStateVars: string[] | undefined,
+    cont: (vCode: string, vType: LeanType) => TypedExpr,
+  ): TypedExpr => {
+    if (!isExceptType(e.type)) return cont(e.code, e.type);
+    if (loopStateVars) {
+      return fail(at, "throwing calls inside loops are not yet modelled in the Lean subset");
+    }
+    if (!sctx.inExcept) {
+      return fail(at, "throwing expression used outside an exception-tracked context");
+    }
+    const v = freshVar("exVal", env);
+    const okBranch = cont(v, e.type.elem);
+    if (!sctx.tryTarget || (sctx.tryTarget.mode === "direct" && sctx.tryTarget.stateVars.length === 0)) {
+      if (okBranch.code === `(Except.ok ${v})` && isExceptType(okBranch.type) && sameLeanType(okBranch.type.elem, e.type.elem)) {
+        return e;
+      }
+      return {
+        code: `(Except.bind ${e.code} (fun (${v} : ${leanTypeCode(e.type.elem)}) => ${okBranch.code}))`,
+        type: okBranch.type,
+      };
+    }
+    const errV = freshVar("exErr", env);
+    const errBranch = wrapStmtThrow(errV, sctx);
+    const [okU, errU] = unifyBranches(okBranch, errBranch, at, "exception propagation");
+    return {
+      code: `(match ${e.code} with | .error ${errV} => ${errU.code} | .ok ${v} => ${okU.code})`,
+      type: okU.type,
+    };
+  };
+
   // ---- statement-list translation ------------------------------------------
   /** Translate a statement list; when `loopStateVars` is provided, falling off the end
    *  returns the tuple of updated loop state variables instead of requiring `return`. */
@@ -3506,6 +4636,23 @@ export function translateSource(
         for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
         return { code: tupleExpr(codes), type: t };
       }
+      if (sctx.tryTarget) {
+        if (sctx.tryTarget.mode === "fallOnly") {
+          const st = stateTupleExpr(sctx.tryTarget.stateVars);
+          if (sctx.tryTarget.stateVars.length > 0) {
+            return { code: `(Except.ok ${st})`, type: tryExceptType(sctx.tryTarget.stateType, sctx.tryTarget.stateType) };
+          }
+          return { code: "(Except.ok ())", type: exceptType("Unit") };
+        }
+        if (sctx.tryTarget.mode === "outcome") {
+          const st = stateTupleExpr(sctx.tryTarget.stateVars);
+          return { code: `(TsOutcome.fall ${st})`, type: outcomeType(sctx.tryTarget.stateType, sctx.tryTarget.retType) };
+        }
+      }
+      if (sctx.inExcept) {
+        const expInner = sctx.expectedReturn && isExceptType(sctx.expectedReturn) ? sctx.expectedReturn.elem : sctx.expectedReturn;
+        if (expInner === "Unit") return { code: "(Except.ok ())", type: exceptType("Unit") };
+      }
       if (sctx.inVoidEffect) {
         return { code: WORLD_VAR, type: WORLD_TYPE };
       }
@@ -3519,6 +4666,173 @@ export function translateSource(
       return transStmts([], envIn, sctx, loopStateVars);
     }
 
+    if (ts.isThrowStatement(first)) {
+      if (loopStateVars) return fail(first, "'throw' inside loops is not yet modelled in the Lean subset");
+      if (sctx.inAsync) return fail(first, "'throw' inside async functions is not yet modelled in the Lean subset");
+      if (sctx.inVoidEffect) return fail(first, "'throw' inside void-effect functions is not yet modelled in the Lean subset");
+      if (!sctx.inExcept) return fail(first, "'throw' encountered outside exception-tracked function");
+      const throwExpr = first.expression;
+      if (isUndefinedExpr(throwExpr) && !envIn.has("undefined")) {
+        return wrapStmtThrow("TsErr.undef", sctx);
+      }
+      if (isNullExpr(throwExpr)) {
+        return wrapStmtThrow("TsErr.nullVal", sctx);
+      }
+      const thrownRaw = transExpr(throwExpr, envIn, undefined, sctx);
+      return bindStmtExcept(thrownRaw, envIn, sctx, first, loopStateVars, (vCode, vType) =>
+        wrapStmtThrow(liftToTsErr(vCode, vType, first), sctx),
+      );
+    }
+
+    if (ts.isTryStatement(first)) {
+      if (first.finallyBlock) {
+        return fail(first.finallyBlock, "'finally' blocks are not modelled in the Lean subset");
+      }
+      if (!first.catchClause) {
+        return fail(first, "'try' without 'catch' is not supported in the Lean subset");
+      }
+      if (loopStateVars) {
+        return fail(first, "'try'/'catch' inside loops is not yet modelled in the Lean subset");
+      }
+      if (sctx.inAsync) {
+        return fail(first, "'try'/'catch' inside async functions is not yet modelled in the Lean subset");
+      }
+      if (sctx.inVoidEffect) {
+        return fail(first, "'try'/'catch' inside void-effect functions is not yet modelled in the Lean subset");
+      }
+      let catchVarName: string | undefined;
+      if (first.catchClause.variableDeclaration) {
+        const cv = first.catchClause.variableDeclaration;
+        if (!ts.isIdentifier(cv.name)) {
+          return fail(cv, "destructured 'catch' bindings are not supported in the Lean subset");
+        }
+        if (cv.type && cv.type.kind !== ts.SyntaxKind.UnknownKeyword) {
+          return fail(cv.type, "'catch' variable annotation must be ': unknown' (or omitted)");
+        }
+        catchVarName = cv.name.text;
+      }
+
+      const tryStmts = first.tryBlock.statements;
+      const catchStmts = first.catchClause.block.statements;
+      const mutTryVars = collectTryMutations(tryStmts, envIn, sctx);
+      const tryHasRet = hasReturnStmt(tryStmts);
+      const tryAlwaysTerm = alwaysTerminates(tryStmts);
+      const mode: TryTargetCtx["mode"] =
+        tryAlwaysTerm
+          ? "direct"
+          : !tryHasRet
+          ? "fallOnly"
+          : "outcome";
+
+      let stateType: LeanType = "Unit";
+      if (mutTryVars.length > 0) {
+        const types = mutTryVars.map((v) => envIn.get(v)!);
+        let t = types[types.length - 1]!;
+        for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
+        stateType = t;
+      }
+      const outerRetType: LeanType = sctx.tryTarget
+        ? sctx.tryTarget.retType
+        : sctx.expectedReturn && isExceptType(sctx.expectedReturn)
+        ? sctx.expectedReturn.elem
+        : sctx.expectedReturn ?? neverType;
+
+      const tryCtx: StmtCtx = {
+        ...sctx,
+        inExcept: true,
+        tryTarget: { mode, stateVars: mutTryVars, stateType, retType: outerRetType },
+      };
+      const tryBody = transStmts(tryStmts, new Map(envIn), tryCtx);
+
+      const rebindState = (stVar: string, innerCode: string): string => {
+        let code = innerCode;
+        const len = mutTryVars.length;
+        for (let i = len - 1; i >= 0; i--) {
+          const v = mutTryVars[i]!;
+          const vt = envIn.get(v)!;
+          code = `(let ${leanIdent(v)} : ${leanTypeCode(vt)} := ${tupleProj(stVar, i, len)}; ${code})`;
+        }
+        return code;
+      };
+
+      const catchEnv = new Map(envIn);
+      if (catchVarName && envIn.has(catchVarName) && rest.length > 0 && !alwaysTerminates(catchStmts)) {
+        return fail(
+          first.catchClause,
+          `catch variable '${catchVarName}' shadows an outer variable with statements following the try/catch block (rename the catch variable)`,
+        );
+      }
+      const catchTmp = freshVar("catchErr", envIn);
+      const catchParamLean = catchVarName ? leanIdent(catchVarName) : undefined;
+      if (catchVarName) catchEnv.set(catchVarName, "TsErr");
+      const catchCtx: StmtCtx = catchVarName
+        ? { ...sctx, mutVars: new Set([...sctx.mutVars].filter((v) => v !== catchVarName)) }
+        : sctx;
+      const catchResult = transStmts([...catchStmts, ...rest], catchEnv, catchCtx);
+      const wrapCatchBody = (bodyCode: string): string =>
+        catchParamLean ? `(let ${catchParamLean} : TsErr := ${catchTmp}; ${bodyCode})` : bodyCode;
+
+      if (mode === "direct") {
+        const retVar = freshVar("tryRet", envIn);
+        const tryRetElem = isExceptType(tryBody.type)
+          ? tryBody.type.elem
+          : isTryExceptType(tryBody.type)
+          ? tryBody.type.ok
+          : neverType;
+        const okResult: TypedExpr = isNeverType(tryRetElem)
+          ? { code: `(Empty.elim ${retVar})`, type: neverType }
+          : wrapStmtReturn({ code: retVar, type: tryRetElem }, sctx);
+        const [okU, catchU] = unifyBranches(okResult, catchResult, first, "'try/catch'");
+        if (mutTryVars.length === 0) {
+          const scrut = isNeverType(tryRetElem) ? `(${tryBody.code} : Except TsErr Empty)` : tryBody.code;
+          return {
+            code: `(match ${scrut} with | .ok ${retVar} => ${okU.code} | .error ${catchTmp} => ${wrapCatchBody(catchU.code)})`,
+            type: okU.type,
+          };
+        }
+        const stVar = freshVar("trySt", envIn);
+        const scrut = isNeverType(tryRetElem)
+          ? `(${tryBody.code} : Except (${leanTypeCode(stateType)} × TsErr) Empty)`
+          : tryBody.code;
+        return {
+          code: `(match ${scrut} with | .ok ${retVar} => ${okU.code} | .error (${stVar}, ${catchTmp}) => ${rebindState(stVar, wrapCatchBody(catchU.code))})`,
+          type: okU.type,
+        };
+      }
+
+      const fallResult = transStmts(rest, new Map(envIn), sctx);
+      if (mode === "fallOnly") {
+        const [fallU, catchU] = unifyBranches(fallResult, catchResult, first, "'try/catch'");
+        if (mutTryVars.length === 0) {
+          return {
+            code: `(match ${tryBody.code} with | .ok _ => ${fallU.code} | .error ${catchTmp} => ${wrapCatchBody(catchU.code)})`,
+            type: fallU.type,
+          };
+        }
+        const stVar = freshVar("trySt", envIn);
+        return {
+          code: `(match ${tryBody.code} with | .ok ${stVar} => ${rebindState(stVar, fallU.code)} | .error (${stVar}, ${catchTmp}) => ${rebindState(stVar, wrapCatchBody(catchU.code))})`,
+          type: fallU.type,
+        };
+      }
+
+      // General `mode === "outcome"` (try block can both `return` and fall through)
+      const retVar = freshVar("tryRet", envIn);
+      const stVar = mutTryVars.length === 0 ? "_" : freshVar("trySt", envIn);
+      const tryRetElem = isOutcomeType(tryBody.type) ? tryBody.type.ret : neverType;
+      const retResult: TypedExpr = isNeverType(tryRetElem)
+        ? { code: `(Empty.elim ${retVar})`, type: neverType }
+        : wrapStmtReturn({ code: retVar, type: tryRetElem }, sctx);
+      const [retU0, fallU0] = unifyBranches(retResult, fallResult, first, "'try/catch'");
+      const [retU, catchU] = unifyBranches(retU0, catchResult, first, "'try/catch'");
+      const fallU = sameLeanType(fallU0.type, retU.type) ? fallU0 : coerceExpr(fallU0, retU.type, first, "'try/catch'");
+      const scrut = isNeverType(tryRetElem) ? `(${tryBody.code} : TsOutcome ${leanTypeCode(stateType)} Empty)` : tryBody.code;
+      return {
+        code: `(match ${scrut} with | .ret ${retVar} => ${retU.code} | .fall ${stVar} => ${rebindState(stVar, fallU.code)} | .err ${stVar} ${catchTmp} => ${rebindState(stVar, wrapCatchBody(catchU.code))})`,
+        type: retU.type,
+      };
+    }
+
     if (ts.isReturnStatement(first)) {
       if (loopStateVars) {
         if (!sctx.earlyReturn) return fail(first, "early 'return' inside loops is not supported");
@@ -3526,6 +4840,9 @@ export function translateSource(
         if (!retExpr) return fail(first, "bare 'return;' is not supported (functions must return a value)");
         const { retVar, retType, directOption } = sctx.earlyReturn;
         const valRaw = transExpr(retExpr, envIn, retType, sctx);
+        if (isExceptType(valRaw.type)) {
+          return fail(first, "throwing calls inside loops are not yet modelled in the Lean subset");
+        }
         const val = coerceExpr(valRaw, retType, first, "early return statement");
         const retSlotCode = directOption ? val.code : `(some ${val.code})`;
         const codes = loopStateVars.map((v) => (v === retVar ? retSlotCode : leanIdent(v)));
@@ -3537,6 +4854,14 @@ export function translateSource(
       const retExpr = first.expression;
       if (!retExpr) {
         if (sctx.inVoidEffect) return { code: WORLD_VAR, type: WORLD_TYPE };
+        const expInner = sctx.tryTarget
+          ? sctx.tryTarget.retType
+          : sctx.expectedReturn && isExceptType(sctx.expectedReturn)
+          ? sctx.expectedReturn.elem
+          : sctx.expectedReturn;
+        if (sctx.inExcept && expInner === "Unit") {
+          return wrapStmtReturn({ code: "()", type: "Unit" }, sctx);
+        }
         return fail(first, "bare 'return;' is not supported (functions must return a value)");
       }
       // Support `return await expr;` inside async functions.
@@ -3546,7 +4871,11 @@ export function translateSource(
         if (isAsyncType(inner.type)) return { code: `(tsWrapPromise ${inner.code})`, type: inner.type };
         return { code: `(TsAsync.ok ${inner.code})`, type: asyncType(inner.type) };
       }
-      const expRaw = sctx.inAsync && sctx.expectedReturn && isAsyncType(sctx.expectedReturn)
+      const expRaw = sctx.tryTarget
+        ? (isNeverType(sctx.tryTarget.retType) ? undefined : sctx.tryTarget.retType)
+        : sctx.inAsync && sctx.expectedReturn && isAsyncType(sctx.expectedReturn)
+        ? sctx.expectedReturn.elem
+        : sctx.inExcept && sctx.expectedReturn && isExceptType(sctx.expectedReturn)
         ? sctx.expectedReturn.elem
         : sctx.expectedReturn;
       const val = transExpr(retExpr, envIn, expRaw, sctx);
@@ -3556,6 +4885,12 @@ export function translateSource(
       if (sctx.inAsync) {
         if (isAsyncType(val.type)) return { code: `(tsWrapPromise ${val.code})`, type: val.type };
         return { code: `(TsAsync.ok ${val.code})`, type: asyncType(val.type) };
+      }
+      if (sctx.inExcept) {
+        return bindStmtExcept(val, envIn, sctx, first, loopStateVars, (vCode, vType) => {
+          const coerced = expRaw ? coerceExpr({ code: vCode, type: vType }, expRaw, first, "return statement") : { code: vCode, type: vType };
+          return wrapStmtReturn(coerced, sctx);
+        });
       }
       return sctx.expectedReturn ? coerceExpr(val, sctx.expectedReturn, first, "return statement") : val;
     }
@@ -3612,7 +4947,20 @@ export function translateSource(
         if (i >= decls.length) return transStmts(rest, env, curCtx, loopStateVars);
         const decl = decls[i]!;
         const declInit = decl.initializer;
-        if (!declInit) return fail(decl, "variable declarations need an initializer");
+        if (!declInit) {
+          if (isLet && ts.isIdentifier(decl.name)) {
+            const annotated = annotationType(decl.type, `variable '${decl.name.text}'`, decl);
+            if (annotated && (isOptionType(annotated) || annotated === "TsErr")) {
+              const initCode = annotated === "TsErr" ? "TsErr.undef" : "none";
+              const env2 = new Map(env);
+              env2.set(decl.name.text, annotated);
+              const nextCtx: StmtCtx = { ...curCtx, mutVars: new Set([...curCtx.mutVars, decl.name.text]) };
+              const inner = go(i + 1, env2, nextCtx);
+              return { code: `(let ${leanIdent(decl.name.text)} : ${leanTypeCode(annotated)} := ${initCode}; ${inner.code})`, type: inner.type };
+            }
+          }
+          return fail(decl, "variable declarations need an initializer");
+        }
 
         // `const x = cond ? await a : b;` or `const x = cond ? a : await b;` inside an async function
         if (
@@ -3693,76 +5041,80 @@ export function translateSource(
           if (isLet) fail(decl, "destructured variables must be declared with 'const'");
           const annotated = annotationType(decl.type, "destructured variable", decl);
           const initRaw = transExpr(declInit, env, annotated, curCtx);
-          const init = annotated ? coerceExpr(initRaw, annotated, decl, "destructured variable") : initRaw;
-          const env2 = new Map(env);
-          const tmp = freshVar("destr", env2);
-          const freshArrs = new Set<string>();
-          const wrap = preparePattern(decl.name, tmp, init.type, env2, decl, curCtx, freshArrs);
-          const boundNames = new Set<string>();
-          collectBindingNames(decl.name, boundNames);
-          const nextMutArrays = new Set([...curCtx.mutArrays, ...freshArrs]);
-          const nextStaticMaps = new Map(curCtx.localStaticMaps ?? []);
-          const nextStaticRecords = new Map(curCtx.localStaticRecords ?? []);
-          const nextProtoFree = new Set(curCtx.protoFreeStrings ?? []);
-          for (const bn of boundNames) {
-            nextStaticMaps.delete(bn);
-            nextStaticRecords.delete(bn);
-            nextProtoFree.delete(bn);
-          }
-          const nextCtx: StmtCtx = {
-            ...curCtx,
-            mutArrays: nextMutArrays,
-            localStaticMaps: nextStaticMaps,
-            localStaticRecords: nextStaticRecords,
-            protoFreeStrings: nextProtoFree,
-          };
-          const inner = go(i + 1, env2, nextCtx);
-          return { code: `(let ${tmp} : ${leanTypeCode(init.type)} := ${init.code}; ${wrap(inner.code)})`, type: inner.type };
+          return bindStmtExcept(initRaw, env, curCtx, decl, loopStateVars, (initCode, initType) => {
+            const init = annotated ? coerceExpr({ code: initCode, type: initType }, annotated, decl, "destructured variable") : { code: initCode, type: initType };
+            const env2 = new Map(env);
+            const tmp = freshVar("destr", env2);
+            const freshArrs = new Set<string>();
+            const wrap = preparePattern(decl.name, tmp, init.type, env2, decl, curCtx, freshArrs);
+            const boundNames = new Set<string>();
+            collectBindingNames(decl.name, boundNames);
+            const nextMutArrays = new Set([...curCtx.mutArrays, ...freshArrs]);
+            const nextStaticMaps = new Map(curCtx.localStaticMaps ?? []);
+            const nextStaticRecords = new Map(curCtx.localStaticRecords ?? []);
+            const nextProtoFree = new Set(curCtx.protoFreeStrings ?? []);
+            for (const bn of boundNames) {
+              nextStaticMaps.delete(bn);
+              nextStaticRecords.delete(bn);
+              nextProtoFree.delete(bn);
+            }
+            const nextCtx: StmtCtx = {
+              ...curCtx,
+              mutArrays: nextMutArrays,
+              localStaticMaps: nextStaticMaps,
+              localStaticRecords: nextStaticRecords,
+              protoFreeStrings: nextProtoFree,
+            };
+            const inner = go(i + 1, env2, nextCtx);
+            return { code: `(let ${tmp} : ${leanTypeCode(init.type)} := ${init.code}; ${wrap(inner.code)})`, type: inner.type };
+          });
         }
 
         const declName = decl.name;
         const annotated = annotationType(decl.type, `variable '${declName.text}'`, decl);
         const initRaw = transExpr(declInit, env, annotated, curCtx);
-        const init = annotated ? coerceExpr(initRaw, annotated, decl, `variable '${declName.text}'`) : initRaw;
-        const env2 = new Map(env);
-        env2.set(declName.text, init.type);
-        const isFreshArray =
-          ts.isArrayLiteralExpression(declInit) ||
-          (ts.isCallExpression(declInit) &&
-            ts.isPropertyAccessExpression(declInit.expression) &&
-            declInit.expression.name.text === "slice" &&
-            isListType(init.type));
-        const nextStaticMaps = new Map(curCtx.localStaticMaps ?? []);
-        if (!isLet && init.staticMap) nextStaticMaps.set(declName.text, init.staticMap);
-        else nextStaticMaps.delete(declName.text);
-        const nextStaticRecords = new Map(curCtx.localStaticRecords ?? []);
-        if (!isLet && init.staticRecord) nextStaticRecords.set(declName.text, init.staticRecord);
-        else nextStaticRecords.delete(declName.text);
-        const nextProtoFree = new Set(curCtx.protoFreeStrings ?? []);
-        if (
-          !isLet &&
-          init.type === "String" &&
-          (isProtoFreeStringType(decl.type) || isProtoFreeStringExpr(declInit, curCtx.protoFreeStrings))
-        ) {
-          nextProtoFree.add(declName.text);
-        } else {
-          nextProtoFree.delete(declName.text);
-        }
-        const nextCtx: StmtCtx = {
-          ...curCtx,
-          mutVars: isLet ? new Set([...curCtx.mutVars, declName.text]) : curCtx.mutVars,
-          mutArrays: isFreshArray ? new Set([...curCtx.mutArrays, declName.text]) : curCtx.mutArrays,
-          localStaticMaps: nextStaticMaps,
-          localStaticRecords: nextStaticRecords,
-          protoFreeStrings: nextProtoFree,
-        };
-        const inner = go(i + 1, env2, nextCtx);
-        return { code: `(let ${leanIdent(declName.text)} : ${leanTypeCode(init.type)} := ${init.code}; ${inner.code})`, type: inner.type };
+        return bindStmtExcept(initRaw, env, curCtx, decl, loopStateVars, (initCode, initType) => {
+          const init = annotated ? coerceExpr({ code: initCode, type: initType }, annotated, decl, `variable '${declName.text}'`) : { code: initCode, type: initType };
+          const env2 = new Map(env);
+          env2.set(declName.text, init.type);
+          const isFreshArray =
+            ts.isArrayLiteralExpression(declInit) ||
+            (ts.isCallExpression(declInit) &&
+              ts.isPropertyAccessExpression(declInit.expression) &&
+              declInit.expression.name.text === "slice" &&
+              isListType(init.type));
+          const nextStaticMaps = new Map(curCtx.localStaticMaps ?? []);
+          if (!isLet && !isExceptType(initRaw.type) && initRaw.staticMap) nextStaticMaps.set(declName.text, initRaw.staticMap);
+          else nextStaticMaps.delete(declName.text);
+          const nextStaticRecords = new Map(curCtx.localStaticRecords ?? []);
+          if (!isLet && !isExceptType(initRaw.type) && initRaw.staticRecord) nextStaticRecords.set(declName.text, initRaw.staticRecord);
+          else nextStaticRecords.delete(declName.text);
+          const nextProtoFree = new Set(curCtx.protoFreeStrings ?? []);
+          if (
+            !isLet &&
+            init.type === "String" &&
+            (isProtoFreeStringType(decl.type) || isProtoFreeStringExpr(declInit, curCtx.protoFreeStrings))
+          ) {
+            nextProtoFree.add(declName.text);
+          } else {
+            nextProtoFree.delete(declName.text);
+          }
+          const nextCtx: StmtCtx = {
+            ...curCtx,
+            mutVars: isLet ? new Set([...curCtx.mutVars, declName.text]) : curCtx.mutVars,
+            mutArrays: isFreshArray ? new Set([...curCtx.mutArrays, declName.text]) : curCtx.mutArrays,
+            localStaticMaps: nextStaticMaps,
+            localStaticRecords: nextStaticRecords,
+            protoFreeStrings: nextProtoFree,
+          };
+          const inner = go(i + 1, env2, nextCtx);
+          return { code: `(let ${leanIdent(declName.text)} : ${leanTypeCode(init.type)} := ${init.code}; ${inner.code})`, type: inner.type };
+        });
       };
       return go(0, envIn, sctx);
     }
 
-    // Expression statements: local reassignment (`x = e`, `x += e`, `x++`) and `arr.push(v)`
+    // Expression statements: local reassignment (`x = e`, `x += e`, `x++`), `arr.push(v)`, and throwing calls
     if (ts.isExpressionStatement(first)) {
       const e = first.expression;
       // x = rhs, x += rhs, x -= rhs, x *= rhs
@@ -3772,12 +5124,13 @@ export function translateSource(
         const curType = envIn.get(vName);
         if (!curType) return fail(e.left, `unknown variable '${vName}'`);
         if (!sctx.mutVars.has(vName)) return fail(e, `cannot reassign '${vName}' (must be a local 'let' variable)`);
-        let nextExpr: TypedExpr;
-        if (e.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-          nextExpr = coerceExpr(transExpr(e.right, envIn, curType, sctx), curType, e, `assignment to '${vName}'`);
-        } else {
-          const rhs = transExpr(e.right, envIn, curType, sctx);
-          if (e.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken && curType === "String" && rhs.type === "String") {
+        const rhsRaw = transExpr(e.right, envIn, curType, sctx);
+        return bindStmtExcept(rhsRaw, envIn, sctx, e, loopStateVars, (rhsCode, rhsType) => {
+          const rhs: TypedExpr = { code: rhsCode, type: rhsType };
+          let nextExpr: TypedExpr;
+          if (e.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            nextExpr = coerceExpr(rhs, curType, e, `assignment to '${vName}'`);
+          } else if (e.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken && curType === "String" && rhs.type === "String") {
             nextExpr = { code: `(${leanIdent(vName)} ++ ${rhs.code})`, type: "String" };
           } else {
             if (curType !== "Int" || rhs.type !== "Int") fail(e, "compound assignment requires Int operands");
@@ -3788,9 +5141,9 @@ export function translateSource(
               : "*";
             nextExpr = { code: `(${leanIdent(vName)} ${opStr} ${rhs.code})`, type: "Int" };
           }
-        }
-        const inner = transStmts(rest, envIn, sctx, loopStateVars);
-        return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := ${nextExpr.code}; ${inner.code})`, type: inner.type };
+          const inner = transStmts(rest, envIn, sctx, loopStateVars);
+          return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := ${nextExpr.code}; ${inner.code})`, type: inner.type };
+        });
       }
       // x++, ++x, x--, --x
       if (
@@ -3818,9 +5171,12 @@ export function translateSource(
         const curType = envIn.get(vName);
         if (!curType || !isListType(curType)) return fail(e, `'${vName}' must be a local array for .push()`);
         if (!sctx.mutArrays.has(vName)) return fail(e, `cannot call '${vName}.push()' on a parameter array (would mutate caller's array)`);
-        const val = coerceExpr(transExpr(e.arguments[0]!, envIn, curType.elem, sctx), curType.elem, e.arguments[0]!, `${vName}.push()`);
-        const inner = transStmts(rest, envIn, sctx, loopStateVars);
-        return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := (${leanIdent(vName)} ++ [${val.code}]); ${inner.code})`, type: inner.type };
+        const valRaw = transExpr(e.arguments[0]!, envIn, curType.elem, sctx);
+        return bindStmtExcept(valRaw, envIn, sctx, e, loopStateVars, (vCode, vType) => {
+          const val = coerceExpr({ code: vCode, type: vType }, curType.elem, e.arguments[0]!, `${vName}.push()`);
+          const inner = transStmts(rest, envIn, sctx, loopStateVars);
+          return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := (${leanIdent(vName)} ++ [${val.code}]); ${inner.code})`, type: inner.type };
+        });
       }
       // localArr.splice(idx, 0, val)
       if (
@@ -3836,13 +5192,18 @@ export function translateSource(
         const curType = envIn.get(vName);
         if (!curType || !isListType(curType)) return fail(e, `'${vName}' must be a local array for .splice()`);
         if (!sctx.mutArrays.has(vName)) return fail(e, `cannot call '${vName}.splice()' on a parameter array (would mutate caller's array)`);
-        const idx = transExpr(e.arguments[0]!, envIn, "Int", sctx);
-        if (idx.type !== "Int") return fail(e.arguments[0]!, ".splice() index must be Int");
-        const val = coerceExpr(transExpr(e.arguments[2]!, envIn, curType.elem, sctx), curType.elem, e.arguments[2]!, `${vName}.splice()`);
-        const inner = transStmts(rest, envIn, sctx, loopStateVars);
-        const vLean = leanIdent(vName);
-        const spliced = `(((tsListSlice ${vLean} 0 ${idx.code}) ++ [${val.code}]) ++ (tsListSlice ${vLean} ${idx.code} (${vLean}.length : Int)))`;
-        return { code: `(let ${vLean} : ${leanTypeCode(curType)} := ${spliced}; ${inner.code})`, type: inner.type };
+        const idxRaw = transExpr(e.arguments[0]!, envIn, "Int", sctx);
+        return bindStmtExcept(idxRaw, envIn, sctx, e.arguments[0]!, loopStateVars, (idxCode, idxType) => {
+          if (idxType !== "Int") return fail(e.arguments[0]!, ".splice() index must be Int");
+          const valRaw = transExpr(e.arguments[2]!, envIn, curType.elem, sctx);
+          return bindStmtExcept(valRaw, envIn, sctx, e.arguments[2]!, loopStateVars, (vCode, vType) => {
+            const val = coerceExpr({ code: vCode, type: vType }, curType.elem, e.arguments[2]!, `${vName}.splice()`);
+            const inner = transStmts(rest, envIn, sctx, loopStateVars);
+            const vLean = leanIdent(vName);
+            const spliced = `(((tsListSlice ${vLean} 0 ${idxCode}) ++ [${val.code}]) ++ (tsListSlice ${vLean} ${idxCode} (${vLean}.length : Int)))`;
+            return { code: `(let ${vLean} : ${leanTypeCode(curType)} := ${spliced}; ${inner.code})`, type: inner.type };
+          });
+        });
       }
       // Void effect statement inside a void-effect function: thread TsWorld through the call!
       if (sctx.inVoidEffect) {
@@ -3853,7 +5214,16 @@ export function translateSource(
           return { code: `(let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := (${eff.code} ${WORLD_VAR}); ${inner.code})`, type: inner.type };
         }
       }
-      return fail(first, "unsupported expression statement (only local assignments, ++/--, and local arr.push() are supported)");
+      // Throwing call statement inside exception mode (e.g. `assertValid(x);` or `run();`)
+      if (sctx.inExcept && ts.isCallExpression(e)) {
+        const callRes = transExpr(e, envIn, undefined, sctx);
+        if (isExceptType(callRes.type)) {
+          return bindStmtExcept(callRes, envIn, sctx, first, loopStateVars, () =>
+            transStmts(rest, envIn, sctx, loopStateVars),
+          );
+        }
+      }
+      return fail(first, "unsupported expression statement (only local assignments, ++/--, local arr.push(), and throwing calls are supported)");
     }
 
     // Structured `for (const x of xs) { ... }` (also supports array/object destructuring)
@@ -3932,6 +5302,70 @@ export function translateSource(
     }
 
     if (ts.isIfStatement(first)) {
+      // Discriminated-union tag narrowing: `if (res.ok)` / `if (!res.ok)` / `if (res.kind === "ok")`
+      const tuCheck = parseTaggedUnionCheck(first.expression, envIn, sctx.mutVars);
+      if (tuCheck) {
+        const { varName, unionType, matchIdx, negated } = tuCheck;
+        const vLean = leanIdent(varName);
+        const len = unionType.branches.length;
+        const armResults: { pat: string; expr: TypedExpr }[] = [];
+        for (let bi = 0; bi < len; bi++) {
+          const pVar = freshVar(`${varName}_p`, envIn);
+          const nextNarrow = new Map(sctx.narrowedUnion ?? []);
+          nextNarrow.set(varName, { unionType, branchIdx: bi, payloadVar: pVar });
+          const brCtx: StmtCtx = { ...sctx, narrowedUnion: nextNarrow };
+          const takeThen = negated ? bi !== matchIdx : bi === matchIdx;
+          const armStmts = takeThen
+            ? [...branchStmts(first.thenStatement), ...rest]
+            : first.elseStatement
+            ? [...branchStmts(first.elseStatement), ...rest]
+            : rest;
+          const armExpr = transStmts(armStmts, new Map(envIn), brCtx, loopStateVars);
+          armResults.push({ pat: taggedUnionPat(bi, len, pVar), expr: armExpr });
+        }
+        const unifiedArms = armResults.map((a) => a.expr);
+        for (let i = 1; i < unifiedArms.length; i++) {
+          const [u0, ui] = unifyBranches(unifiedArms[0]!, unifiedArms[i]!, first, "'if'");
+          unifiedArms[0] = u0;
+          unifiedArms[i] = ui;
+        }
+        const unifiedType = unifiedArms[0]!.type;
+        for (let i = 0; i < unifiedArms.length; i++) {
+          if (!sameLeanType(unifiedArms[i]!.type, unifiedType)) {
+            unifiedArms[i] = coerceExpr(unifiedArms[i]!, unifiedType, first, "'if'");
+          }
+        }
+        const armsCode = armResults.map((a, i) => `| ${a.pat} => ${unifiedArms[i]!.code}`).join(" ");
+        return { code: `(match ${vLean} with ${armsCode})`, type: unifiedType };
+      }
+
+      // `if (err instanceof Error)` narrowing on TsErr
+      const iofCheck = parseInstanceOfErrorCheck(first.expression, envIn, sctx.mutVars);
+      if (iofCheck) {
+        const { varName, negated } = iofCheck;
+        const vLean = leanIdent(varName);
+        const nVar = freshVar(`${varName}_name`, envIn);
+        const mVar = freshVar(`${varName}_msg`, envIn);
+        const errEnv = new Map(envIn);
+        errEnv.set(varName, "TsError");
+        const thenRaw = transStmts(
+          [...branchStmts(first.thenStatement), ...rest],
+          negated ? new Map(envIn) : errEnv,
+          sctx,
+          loopStateVars,
+        );
+        const elseRaw = first.elseStatement
+          ? transStmts([...branchStmts(first.elseStatement), ...rest], negated ? errEnv : new Map(envIn), sctx, loopStateVars)
+          : transStmts(rest, negated ? errEnv : new Map(envIn), sctx, loopStateVars);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
+        const errCode = negated ? elseT.code : thenT.code;
+        const otherCode = negated ? thenT.code : elseT.code;
+        return {
+          code: `(match ${vLean} with | .errObj ${nVar} ${mVar} => (let ${vLean} : (String × String) := (${nVar}, ${mVar}); ${errCode}) | _ => ${otherCode})`,
+          type: thenT.type,
+        };
+      }
+
       // TsAsync `isPromise(x)` narrowing
       const isProm = parseIsPromiseCheck(first.expression, envIn);
       if (isProm) {
@@ -4033,92 +5467,98 @@ export function translateSource(
       }
 
       const condRaw = transExpr(first.expression, envIn, "Bool", sctx);
-      const condCode = toJsBool(condRaw.code, condRaw.type, envIn, first.expression, "'if' condition", false);
-      const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], new Map(envIn), sctx, loopStateVars);
-      const elseRaw = first.elseStatement
-        ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn), sctx, loopStateVars)
-        : transStmts(rest, new Map(envIn), sctx, loopStateVars);
-      const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
-      return { code: `(if ${condCode} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
+      return bindStmtExcept(condRaw, envIn, sctx, first.expression, loopStateVars, (cCode, cType) => {
+        const condCode = toJsBool(cCode, cType, envIn, first.expression, "'if' condition", false);
+        const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], new Map(envIn), sctx, loopStateVars);
+        const elseRaw = first.elseStatement
+          ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn), sctx, loopStateVars)
+          : transStmts(rest, new Map(envIn), sctx, loopStateVars);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
+        return { code: `(if ${condCode} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
+      });
     }
 
     if (ts.isSwitchStatement(first)) {
-      const scrut = transExpr(first.expression, envIn, undefined, sctx);
-      if (scrut.type !== "Int" && scrut.type !== "String" && scrut.type !== "Bool") {
-        return fail(first.expression, `switch expression must be number, string, or boolean (got ${leanTypeCode(scrut.type)})`);
-      }
-      const swVar = freshVar("sw", envIn);
-      const clauses = first.caseBlock.clauses;
-      const groups: { exprs: ts.Expression[]; stmts: ts.Statement[]; terminatesWithBreak: boolean }[] = [];
-      let pendingExprs: ts.Expression[] = [];
-      let defaultStmts: ts.Statement[] | undefined;
-      let defaultBreaks = false;
-
-      const unwrapSingleBlock = (stmts: readonly ts.Statement[]): readonly ts.Statement[] =>
-        stmts.length === 1 && ts.isBlock(stmts[0]!) ? unwrapSingleBlock(stmts[0]!.statements) : stmts;
-      const stripTrailingBreak = (rawStmts: readonly ts.Statement[]): { body: ts.Statement[]; hasBreak: boolean } => {
-        const stmts = unwrapSingleBlock(rawStmts);
-        if (stmts.length > 0 && ts.isBreakStatement(stmts[stmts.length - 1]!)) {
-          return { body: stmts.slice(0, -1), hasBreak: true };
+      const scrutRaw = transExpr(first.expression, envIn, undefined, sctx);
+      return bindStmtExcept(scrutRaw, envIn, sctx, first.expression, loopStateVars, (scrutCode, scrutType) => {
+        if (scrutType !== "Int" && scrutType !== "String" && scrutType !== "Bool") {
+          return fail(first.expression, `switch expression must be number, string, or boolean (got ${leanTypeCode(scrutType)})`);
         }
-        return { body: [...stmts], hasBreak: false };
-      };
-      const endsInReturn = (rawStmts: readonly ts.Statement[]): boolean => {
-        const stmts = unwrapSingleBlock(rawStmts);
-        return stmts.length > 0 && ts.isReturnStatement(stmts[stmts.length - 1]!);
-      };
+        const swVar = freshVar("sw", envIn);
+        const clauses = first.caseBlock.clauses;
+        const groups: { exprs: ts.Expression[]; stmts: ts.Statement[]; terminatesWithBreak: boolean }[] = [];
+        let pendingExprs: ts.Expression[] = [];
+        let defaultStmts: ts.Statement[] | undefined;
+        let defaultBreaks = false;
 
-      for (const clause of clauses) {
-        if (ts.isDefaultClause(clause)) {
-          if (pendingExprs.length > 0) {
-            return fail(clause, "case falling through into default is not supported");
+        const unwrapSingleBlock = (stmts: readonly ts.Statement[]): readonly ts.Statement[] =>
+          stmts.length === 1 && ts.isBlock(stmts[0]!) ? unwrapSingleBlock(stmts[0]!.statements) : stmts;
+        const stripTrailingBreak = (rawStmts: readonly ts.Statement[]): { body: ts.Statement[]; hasBreak: boolean } => {
+          const stmts = unwrapSingleBlock(rawStmts);
+          if (stmts.length > 0 && ts.isBreakStatement(stmts[stmts.length - 1]!)) {
+            return { body: stmts.slice(0, -1), hasBreak: true };
+          }
+          return { body: [...stmts], hasBreak: false };
+        };
+        const endsInReturnOrThrow = (rawStmts: readonly ts.Statement[]): boolean => {
+          const stmts = unwrapSingleBlock(rawStmts);
+          if (stmts.length === 0) return false;
+          const last = stmts[stmts.length - 1]!;
+          return ts.isReturnStatement(last) || ts.isThrowStatement(last);
+        };
+
+        for (const clause of clauses) {
+          if (ts.isDefaultClause(clause)) {
+            if (pendingExprs.length > 0) {
+              return fail(clause, "case falling through into default is not supported");
+            }
+            const { body, hasBreak } = stripTrailingBreak(clause.statements);
+            defaultStmts = body;
+            defaultBreaks = hasBreak;
+            continue;
+          }
+          if (clause.statements.length === 0) {
+            pendingExprs.push(clause.expression);
+            continue;
           }
           const { body, hasBreak } = stripTrailingBreak(clause.statements);
-          defaultStmts = body;
-          defaultBreaks = hasBreak;
-          continue;
-        }
-        if (clause.statements.length === 0) {
-          pendingExprs.push(clause.expression);
-          continue;
-        }
-        const { body, hasBreak } = stripTrailingBreak(clause.statements);
-        if (!hasBreak && !endsInReturn(body)) {
-          return fail(clause, "switch case must end with 'return' or 'break' (non-empty fallthrough is not supported)");
-        }
-        groups.push({ exprs: [...pendingExprs, clause.expression], stmts: body, terminatesWithBreak: hasBreak });
-        pendingExprs = [];
-      }
-      if (pendingExprs.length > 0) {
-        return fail(first, "trailing empty case clause in switch is not supported");
-      }
-
-      let acc: TypedExpr;
-      if (defaultStmts !== undefined) {
-        const dStmts = defaultBreaks || !endsInReturn(defaultStmts) ? [...defaultStmts, ...rest] : defaultStmts;
-        acc = transStmts(dStmts, new Map(envIn), sctx, loopStateVars);
-      } else if (rest.length > 0 || loopStateVars) {
-        acc = transStmts(rest, new Map(envIn), sctx, loopStateVars);
-      } else {
-        return fail(first, "switch without a 'default' clause requires a fallback statement after the switch");
-      }
-
-      for (let i = groups.length - 1; i >= 0; i--) {
-        const g = groups[i]!;
-        const conds = g.exprs.map((e) => {
-          const ev = transExpr(e, envIn, scrut.type, sctx);
-          if (!sameLeanType(ev.type, scrut.type)) {
-            fail(e, `switch case type ${leanTypeCode(ev.type)} does not match switch expression type ${leanTypeCode(scrut.type)}`);
+          if (!hasBreak && !endsInReturnOrThrow(body)) {
+            return fail(clause, "switch case must end with 'return', 'throw', or 'break' (non-empty fallthrough is not supported)");
           }
-          return `(decide (${swVar} = ${ev.code}))`;
-        });
-        const condCode = conds.reduce((a, b) => `(${a} || ${b})`);
-        const branchBody = g.terminatesWithBreak ? [...g.stmts, ...rest] : g.stmts;
-        const brRaw = transStmts(branchBody, new Map(envIn), sctx, loopStateVars);
-        const [brT, accT] = unifyBranches(brRaw, acc, first, "'switch'");
-        acc = { code: `(if ${condCode} then ${brT.code} else ${accT.code})`, type: brT.type };
-      }
-      return { code: `(let ${swVar} : ${leanTypeCode(scrut.type)} := ${scrut.code}; ${acc.code})`, type: acc.type };
+          groups.push({ exprs: [...pendingExprs, clause.expression], stmts: body, terminatesWithBreak: hasBreak });
+          pendingExprs = [];
+        }
+        if (pendingExprs.length > 0) {
+          return fail(first, "trailing empty case clause in switch is not supported");
+        }
+
+        let acc: TypedExpr;
+        if (defaultStmts !== undefined) {
+          const dStmts = defaultBreaks || !endsInReturnOrThrow(defaultStmts) ? [...defaultStmts, ...rest] : defaultStmts;
+          acc = transStmts(dStmts, new Map(envIn), sctx, loopStateVars);
+        } else if (rest.length > 0 || loopStateVars) {
+          acc = transStmts(rest, new Map(envIn), sctx, loopStateVars);
+        } else {
+          return fail(first, "switch without a 'default' clause requires a fallback statement after the switch");
+        }
+
+        for (let i = groups.length - 1; i >= 0; i--) {
+          const g = groups[i]!;
+          const conds = g.exprs.map((e) => {
+            const ev = transExpr(e, envIn, scrutType, sctx);
+            if (!sameLeanType(ev.type, scrutType)) {
+              fail(e, `switch case type ${leanTypeCode(ev.type)} does not match switch expression type ${leanTypeCode(scrutType)}`);
+            }
+            return `(decide (${swVar} = ${ev.code}))`;
+          });
+          const condCode = conds.reduce((a, b) => `(${a} || ${b})`);
+          const branchBody = g.terminatesWithBreak ? [...g.stmts, ...rest] : g.stmts;
+          const brRaw = transStmts(branchBody, new Map(envIn), sctx, loopStateVars);
+          const [brT, accT] = unifyBranches(brRaw, acc, first, "'switch'");
+          acc = { code: `(if ${condCode} then ${brT.code} else ${accT.code})`, type: brT.type };
+        }
+        return { code: `(let ${swVar} : ${leanTypeCode(scrutType)} := ${scrutCode}; ${acc.code})`, type: acc.type };
+      });
     }
 
     if (ts.isBlock(first)) return transStmts([...first.statements, ...rest], envIn, sctx, loopStateVars);
@@ -4461,6 +5901,7 @@ export function translateSource(
       mutArrays: new Set(),
       inAsync: fn.isAsync,
       inVoidEffect: sig.isVoidEffect,
+      inExcept: sig.inExcept,
       expectedReturn: sig.annotatedReturn,
       protoFreeStrings: new Set([...protoFreeGlobals, ...sig.protoFreeStringParams]),
     };
@@ -4469,17 +5910,26 @@ export function translateSource(
       : (() => {
         const expInner = fn.isAsync && sig.annotatedReturn && isAsyncType(sig.annotatedReturn)
           ? sig.annotatedReturn.elem
+          : sig.inExcept && sig.annotatedReturn && isExceptType(sig.annotatedReturn)
+          ? sig.annotatedReturn.elem
           : sig.annotatedReturn;
         const e = transExpr(fn.body, env, expInner, fnCtx);
         if (sig.isVoidEffect && isWorldTransformer(e.type)) {
           return { code: `(${e.code} ${WORLD_VAR})`, type: WORLD_TYPE };
+        }
+        if (sig.inExcept) {
+          return sig.annotatedReturn ? coerceExpr(e, sig.annotatedReturn, at ?? fn.node, `return of '${name}'`) : liftToExceptExpr(e);
         }
         if (!fn.isAsync) return sig.annotatedReturn ? coerceExpr(e, sig.annotatedReturn, at ?? fn.node, `return of '${name}'`) : e;
         if (isAsyncType(e.type)) return { code: `(tsWrapPromise ${e.code})`, type: e.type };
         return { code: `(TsAsync.ok ${e.code})`, type: asyncType(e.type) };
       })();
     if (sig.annotatedReturn && !sameLeanType(sig.annotatedReturn, body.type)) {
-      fail(at ?? fn.node, `'${name}' is annotated to return ${leanTypeCode(sig.annotatedReturn)} but its body returns ${leanTypeCode(body.type)}`);
+      if (isExceptType(body.type) && isNeverType(body.type.elem) && isExceptType(sig.annotatedReturn)) {
+        body.type = sig.annotatedReturn;
+      } else {
+        fail(at ?? fn.node, `'${name}' is annotated to return ${leanTypeCode(sig.annotatedReturn)} but its body returns ${leanTypeCode(body.type)}`);
+      }
     }
     if (!ccMask && name === entryName && isFunType(body.type)) {
       fail(fn.node, `'${name}' returns a function (partial application); entry functions returning functions are not supported`);
