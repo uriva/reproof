@@ -2002,7 +2002,21 @@ export function translateSource(
       return true;
     }
     if (ts.isUnionTypeNode(cur)) {
-      return cur.types.every((m) => ts.isLiteralTypeNode(m) || isNullishTypeNode(m));
+      const isPrimOrLit = (m: ts.TypeNode): boolean => {
+        let u = m;
+        while (ts.isParenthesizedTypeNode(u)) u = u.type;
+        return (
+          u.kind === ts.SyntaxKind.StringKeyword ||
+          u.kind === ts.SyntaxKind.NumberKeyword ||
+          u.kind === ts.SyntaxKind.BigIntKeyword ||
+          u.kind === ts.SyntaxKind.BooleanKeyword ||
+          ts.isLiteralTypeNode(u)
+        );
+      };
+      if (cur.types.every((m) => isPrimOrLit(m) || isNullishTypeNode(m))) return true;
+      const nonNullish = cur.types.filter((m) => !isNullishTypeNode(m));
+      if (nonNullish.length === 1) return true;
+      return nonNullish.some((m) => isPrimOrLit(m) || ts.isArrayTypeNode(m));
     }
     if (ts.isTypeReferenceNode(cur) && ts.isIdentifier(cur.typeName)) {
       const rn = cur.typeName.text;
@@ -2399,7 +2413,9 @@ export function translateSource(
       }
       if (!typeArguments?.length && localIfaces.has(refName)) {
         const clean = refName.replace(/[^A-Za-z0-9_]/g, "_");
-        if (isNonPrimitiveInterface(localIfaces.get(refName)!)) objectOpaqueTypes.add(clean);
+        const iface = localIfaces.get(refName)!;
+        if (isNonPrimitiveInterface(iface)) objectOpaqueTypes.add(clean);
+        if (isStrictObjectInterface(iface)) typeofObjectOpaqueTypes.add(clean);
         registerOpaqueAst(clean, ts.factory.createTypeReferenceNode(refName), typeEnv);
         return opaqueType(clean);
       }
@@ -3335,6 +3351,13 @@ export function translateSource(
             ) {
               objectOpaqueTypes.add(clean);
             }
+            if (
+              hit.kind === "class" ||
+              (hit.kind === "interface" && isStrictObjectInterface(hit.node)) ||
+              (hit.kind === "genericInterface" && isStrictObjectInterface(hit.node))
+            ) {
+              typeofObjectOpaqueTypes.add(clean);
+            }
             registerOpaqueAst(
               clean,
               node.typeArguments?.length ? node : ts.factory.createTypeReferenceNode(hit.declName),
@@ -3962,6 +3985,8 @@ export function translateSource(
     returnType?: LeanType;
     abstractParams?: ParamMeta[];
     dtsMutatedTypes?: LeanType[];
+    dtsReturnedNonPrimTypes?: LeanType[];
+    hasAnyDtsCall?: boolean;
     pureReadTypes?: LeanType[];
   }
   const canThrowFns = new Set<string>();
@@ -4947,6 +4972,8 @@ export function translateSource(
     t !== undefined && isFunType(t) && isCharCodeType(t.dom) && t.cod === "Bool";
 
   let currentDtsNonPrimCalls: { callNode: ts.Node; argType: LeanType }[] | undefined;
+  let currentDtsReturnedNonPrims: { callNode: ts.Node; retType: LeanType }[] | undefined;
+  let currentAllDtsCallNodes: ts.Node[] | undefined;
   let currentPureNonPrimReads: { readNode: ts.Node; recvType: LeanType }[] | undefined;
   const dtsWorldLibCache = new Map<string, boolean>();
 
@@ -5046,6 +5073,24 @@ export function translateSource(
     };
     const callChain = ancestorsOf(callNode);
     const readChain = ancestorsOf(readNode);
+    // If readNode or callNode is nested inside a closure/local function below root, execution
+    // order (later invocation or hoisted function declaration) may defy textual source order.
+    const hasNestedFn = (chain: ts.Node[]): boolean => {
+      for (let i = 0; i < chain.length; i++) {
+        const a = chain[i]!;
+        if (a === root) break;
+        if (
+          ts.isArrowFunction(a) ||
+          ts.isFunctionExpression(a) ||
+          ts.isFunctionDeclaration(a) ||
+          ts.isMethodDeclaration(a)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (hasNestedFn(readChain) || hasNestedFn(callChain)) return true;
     const callSet = new Set(callChain);
     let lcaIdxInRead = -1;
     for (let i = 0; i < readChain.length; i++) {
@@ -5221,7 +5266,29 @@ export function translateSource(
       const savedAbstracts = currentAbstracts ? new Map(currentAbstracts) : undefined;
       const savedWorldUsed = currentWorldUsedRef?.used;
       const savedDtsCalls = currentDtsNonPrimCalls ? [...currentDtsNonPrimCalls] : undefined;
+      const savedDtsRetNonPrims = currentDtsReturnedNonPrims ? [...currentDtsReturnedNonPrims] : undefined;
+      const savedAllDtsCalls = currentAllDtsCallNodes ? [...currentAllDtsCallNodes] : undefined;
       const savedPureReads = currentPureNonPrimReads ? [...currentPureNonPrimReads] : undefined;
+      const mutContainers = new Set<string>([...sctx.mutArrays, ...(sctx.mutMaps ?? [])]);
+      const exprRefsAnyMutContainer = (n: ts.Node): boolean => {
+        if (mutContainers.size === 0) return false;
+        let hit = false;
+        const visit = (cur: ts.Node): void => {
+          if (hit) return;
+          if (ts.isIdentifier(cur)) {
+            const p = cur.parent;
+            if (p && ts.isPropertyAccessExpression(p) && p.name === cur) return;
+            if (p && ts.isPropertyAssignment(p) && p.name === cur) return;
+            if (mutContainers.has(cur.text)) {
+              hit = true;
+              return;
+            }
+          }
+          ts.forEachChild(cur, visit);
+        };
+        visit(n);
+        return hit;
+      };
       let argTs: TypedExpr[] | undefined;
       try {
         argTs = expr.arguments.map((a, i) => transExpr(a, env, paramTypes[i], sctx));
@@ -5240,7 +5307,7 @@ export function translateSource(
             argTs = undefined;
             break;
           }
-          if (ts.isIdentifier(rawArgNode) && (sctx.mutArrays.has(rawArgNode.text) || sctx.mutMaps?.has(rawArgNode.text))) {
+          if (exprRefsAnyMutContainer(rawArgNode)) {
             argTs = undefined;
             break;
           }
@@ -5258,6 +5325,14 @@ export function translateSource(
         if (savedDtsCalls && currentDtsNonPrimCalls) {
           currentDtsNonPrimCalls.length = 0;
           currentDtsNonPrimCalls.push(...savedDtsCalls);
+        }
+        if (savedDtsRetNonPrims && currentDtsReturnedNonPrims) {
+          currentDtsReturnedNonPrims.length = 0;
+          currentDtsReturnedNonPrims.push(...savedDtsRetNonPrims);
+        }
+        if (savedAllDtsCalls && currentAllDtsCallNodes) {
+          currentAllDtsCallNodes.length = 0;
+          currentAllDtsCallNodes.push(...savedAllDtsCalls);
         }
         if (savedPureReads && currentPureNonPrimReads) {
           currentPureNonPrimReads.length = 0;
@@ -5277,11 +5352,15 @@ export function translateSource(
         const coercedCodes = codes.map((c, i) =>
           coerceExpr({ code: c, type: types[i]! }, paramTypes[i]!, expr.arguments[i]!, `argument ${i + 1} of '${fullExport}'`).code,
         );
+        currentAllDtsCallNodes?.push(expr);
         for (let i = 0; i < paramTypes.length; i++) {
           const pt = paramTypes[i]!;
           if (!isStrictlyImmutableType(pt) && !isFreshImmutableLiteral(expr.arguments[i]!, types[i]!)) {
             currentDtsNonPrimCalls?.push({ callNode: expr, argType: pt });
           }
+        }
+        if (!isStrictlyImmutableType(retType!)) {
+          currentDtsReturnedNonPrims?.push({ callNode: expr, retType: retType! });
         }
         if (sctx.inVoidEffect && retType === "Unit") {
           const fnType = funTypeOfSig([WORLD_TYPE, ...paramTypes], WORLD_TYPE);
@@ -5323,6 +5402,8 @@ export function translateSource(
     const savedAbstracts = currentAbstracts ? new Map(currentAbstracts) : undefined;
     const savedWorldUsed = currentWorldUsedRef?.used;
     const savedDtsCalls = currentDtsNonPrimCalls ? [...currentDtsNonPrimCalls] : undefined;
+    const savedDtsRetNonPrims = currentDtsReturnedNonPrims ? [...currentDtsReturnedNonPrims] : undefined;
+    const savedAllDtsCalls = currentAllDtsCallNodes ? [...currentAllDtsCallNodes] : undefined;
     const savedPureReads = currentPureNonPrimReads ? [...currentPureNonPrimReads] : undefined;
     const restoreLibState = (): void => {
       if (savedAbstracts && currentAbstracts) {
@@ -5333,6 +5414,14 @@ export function translateSource(
       if (savedDtsCalls && currentDtsNonPrimCalls) {
         currentDtsNonPrimCalls.length = 0;
         currentDtsNonPrimCalls.push(...savedDtsCalls);
+      }
+      if (savedDtsRetNonPrims && currentDtsReturnedNonPrims) {
+        currentDtsReturnedNonPrims.length = 0;
+        currentDtsReturnedNonPrims.push(...savedDtsRetNonPrims);
+      }
+      if (savedAllDtsCalls && currentAllDtsCallNodes) {
+        currentAllDtsCallNodes.length = 0;
+        currentAllDtsCallNodes.push(...savedAllDtsCalls);
       }
       if (savedPureReads && currentPureNonPrimReads) {
         currentPureNonPrimReads.length = 0;
@@ -5578,6 +5667,7 @@ export function translateSource(
       };
     if (ts.isObjectBindingPattern(pat)) {
       if (!isRecordType(srcType)) return fail(at, `object destructuring requires a record type (got ${leanTypeCode(srcType)})`);
+      recordPureNonPrimRead(at, srcType);
       const wraps: ((innerCode: string) => string)[] = [];
       for (const el of pat.elements) {
         if (el.dotDotDotToken) return fail(el, "rest element in object destructuring is not supported");
@@ -5597,6 +5687,7 @@ export function translateSource(
       return composeWraps(wraps);
     }
     if (ts.isArrayBindingPattern(pat)) {
+      recordPureNonPrimRead(at, srcType);
       if (isProdType(srcType)) {
         const comps = flattenProd(srcType)!;
         if (pat.elements.length > comps.length) return fail(at, `tuple destructuring has ${pat.elements.length} bindings, but tuple has ${comps.length} elements`);
@@ -6104,7 +6195,11 @@ export function translateSource(
     };
   };
 
-  const resolveTaggedLiteralKey = (node: ts.Expression, tagType: "Bool" | "String"): string | undefined => {
+  const resolveTaggedLiteralKey = (
+    node: ts.Expression,
+    tagType: "Bool" | "String",
+    env: Map<string, LeanType>,
+  ): string | undefined => {
     let lit = node;
     while (ts.isParenthesizedExpression(lit)) lit = lit.expression;
     if (tagType === "Bool") {
@@ -6113,7 +6208,7 @@ export function translateSource(
       return undefined;
     }
     if (ts.isStringLiteral(lit) || ts.isNoSubstitutionTemplateLiteral(lit)) return lit.text;
-    if (ts.isPropertyAccessExpression(lit) && ts.isIdentifier(lit.expression)) {
+    if (ts.isPropertyAccessExpression(lit) && ts.isIdentifier(lit.expression) && !env.has(lit.expression.text)) {
       const eInfo = resolveEnumInTypeEnv(currentMod.typeEnv, lit.expression.text);
       if (eInfo && eInfo.kind === "string") {
         const val = eInfo.members.get(lit.name.text);
@@ -6166,7 +6261,7 @@ export function translateSource(
       const info = leftInfo ?? rightInfo;
       const litNode = leftInfo ? c.right : c.left;
       if (!info) return undefined;
-      const tagKey = resolveTaggedLiteralKey(litNode, info.unionType.tagType);
+      const tagKey = resolveTaggedLiteralKey(litNode, info.unionType.tagType, env);
       if (tagKey === undefined) return undefined;
       const matchIdx = info.unionType.branches.findIndex((b) => b.tagKey === tagKey);
       if (matchIdx === -1) return undefined;
@@ -6213,7 +6308,7 @@ export function translateSource(
         if (t && isTypeofUnionType(t)) {
           const listBranches = t.branches
             .map((b, i) => ({ b, i }))
-            .filter(({ b }) => isListType(b.type) || b.type === "TsRegExpMatch");
+            .filter(({ b }) => isListType(b.type) || isProdType(b.type) || b.type === "TsRegExpMatch");
           const nonArrayBranches = t.branches.filter(
             (b) =>
               b.type === "String" ||
@@ -6222,7 +6317,6 @@ export function translateSource(
               b.type === "Unit" ||
               b.type === "TsError" ||
               isRecordType(b.type) ||
-              isProdType(b.type) ||
               isTaggedUnionType(b.type),
           );
           if (listBranches.length === 1 && nonArrayBranches.length === t.branches.length - 1) {
@@ -6477,12 +6571,7 @@ export function translateSource(
             currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(t, JS_NUM_TYPE) });
             return { code: `(${pname} ${c})`, type: JS_NUM_TYPE, fromUncheckedCast: true };
           }
-          if (!isFunType(target) || (target.dom === "String" && isOptionType(target.cod))) {
-            const pname = leanIdent(`tsCast_${typeKey(t)}_to_${typeKey(target)}`);
-            currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(t, target) });
-            return { code: `(${pname} ${c})`, type: target, fromUncheckedCast: true };
-          }
-          return fail(expr, `unchecked cast from ${leanTypeCode(t)} to ${leanTypeCode(target)} is not supported`);
+          return fail(expr, `unchecked cast from ${leanTypeCode(t)} to ${leanTypeCode(target)} is not supported (JS erases 'as' casts at runtime)`);
         });
       }
       return innerRaw;
@@ -6624,11 +6713,13 @@ export function translateSource(
           type: thenT.type,
         };
       }
-      const inferTernaryElseExpected = (thenType: LeanType): LeanType | undefined => {
+      const inferTernaryElseExpected = (thenType: LeanType, elseNode: ts.Expression): LeanType | undefined => {
         if (expected) return expected;
         const innerW = isWorldValType(thenType) ? thenType.snd : thenType;
         const inner = isExceptType(innerW) ? innerW.elem : innerW;
-        return isOptionType(inner) || isNullishType(inner) || isAsyncType(inner) || isListType(inner) ? inner : undefined;
+        if (isOptionType(inner) || isNullishType(inner) || isAsyncType(inner)) return inner;
+        if (isListType(inner) && !isNullOrUndefinedExpr(elseNode)) return inner;
+        return undefined;
       };
       // Narrow `isPromise(x) ? promiseBranch : syncBranch` when x : TsAsync T
       const isProm = parseIsPromiseCheck(expr.condition, env);
@@ -6658,7 +6749,7 @@ export function translateSource(
         const elseRaw = transExpr(
           expr.whenFalse,
           isNullCheck ? narrowEnv : env,
-          inferTernaryElseExpected(thenRaw.type),
+          inferTernaryElseExpected(thenRaw.type, expr.whenFalse),
           sctx,
         );
         const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
@@ -6686,7 +6777,7 @@ export function translateSource(
           const elseRaw = transExpr(
             expr.whenFalse,
             env,
-            inferTernaryElseExpected(thenRaw.type),
+            inferTernaryElseExpected(thenRaw.type, expr.whenFalse),
             sctx,
           );
           const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
@@ -6705,7 +6796,7 @@ export function translateSource(
         const elseRaw = transExpr(
           expr.whenFalse,
           truthyCheck.negated ? narrowEnv : env,
-          inferTernaryElseExpected(thenRaw.type),
+          inferTernaryElseExpected(thenRaw.type, expr.whenFalse),
           sctx,
         );
         const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
@@ -6741,7 +6832,7 @@ export function translateSource(
             transExpr(
               falsyArm,
               env,
-              inferredTruthyType ? inferTernaryElseExpected(inferredTruthyType) : expected,
+              inferredTruthyType ? inferTernaryElseExpected(inferredTruthyType, falsyArm) : expected,
               sctx,
             ),
           expr,
@@ -6753,7 +6844,7 @@ export function translateSource(
       return bindExcept(condRaw, env, (cCode, cType) => {
         const condCode = toJsBool(cCode, cType, env, expr.condition, "ternary condition", false);
         const thenRaw = transExpr(expr.whenTrue, env, expected, sctx);
-        const elseRaw = transExpr(expr.whenFalse, env, inferTernaryElseExpected(thenRaw.type), sctx);
+        const elseRaw = transExpr(expr.whenFalse, env, inferTernaryElseExpected(thenRaw.type, expr.whenFalse), sctx);
         const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
         return { code: `(if ${condCode} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
       });
@@ -6895,7 +6986,7 @@ export function translateSource(
               return { code: `(${pname} ${aCode})`, type: "Bool" };
             }
             const emitIsArray = (code: string, ty: LeanType): string => {
-              if (isListType(ty) || ty === "TsRegExpMatch") return "true";
+              if (isListType(ty) || isProdType(ty) || ty === "TsRegExpMatch") return "true";
               if (
                 ty === "String" ||
                 ty === "Int" ||
@@ -6903,7 +6994,6 @@ export function translateSource(
                 ty === "Unit" ||
                 ty === "TsError" ||
                 isRecordType(ty) ||
-                isProdType(ty) ||
                 isTaggedUnionType(ty)
               ) {
                 return "false";
@@ -8112,6 +8202,14 @@ export function translateSource(
                   currentDtsNonPrimCalls?.push({ callNode: expr, argType: mt });
                 }
               }
+              if (sig.dtsReturnedNonPrimTypes) {
+                for (const rt of sig.dtsReturnedNonPrimTypes) {
+                  currentDtsReturnedNonPrims?.push({ callNode: expr, retType: rt });
+                }
+              }
+              if (sig.hasAnyDtsCall || sig.abstractWorldFn || sig.usesWorldState) {
+                currentAllDtsCallNodes?.push(expr);
+              }
               if (sig.pureReadTypes) {
                 for (const rt of sig.pureReadTypes) {
                   recordPureNonPrimRead(expr, rt);
@@ -8687,6 +8785,7 @@ export function translateSource(
       // Narrowed discriminated-union member access (e.g. `res.value` or `res.ok` inside `if (res.ok)`).
       if (ts.isIdentifier(expr.expression) && sctx.narrowedUnion?.has(expr.expression.text)) {
         const info = sctx.narrowedUnion.get(expr.expression.text)!;
+        recordPureNonPrimRead(expr, info.unionType);
         const branch = info.unionType.branches[info.branchIdx]!;
         if (expr.name.text === info.unionType.tagField) {
           return { code: branch.tagCode, type: info.unionType.tagType };
@@ -8827,7 +8926,7 @@ export function translateSource(
             ? prop.name.text
             : fail(prop.name, "record property names must be identifiers or string literals");
           if (fname === taggedExp.tagField) {
-            tagKey = resolveTaggedLiteralKey(prop.initializer, taggedExp.tagType);
+            tagKey = resolveTaggedLiteralKey(prop.initializer, taggedExp.tagType, env);
             if (tagKey === undefined) {
               return fail(prop, `discriminant field '${taggedExp.tagField}' must be a literal ${taggedExp.tagType}`);
             }
@@ -9458,6 +9557,44 @@ export function translateSource(
       }
       return cur;
     };
+    /** True ONLY when JS language semantics apply `ToBoolean(expr)` to the result
+     *  (never in value-returning positions like `return s && b` or `const x = s && b`). */
+    const isBooleanConsumedExpr = (node: ts.Node): boolean => {
+      let cur: ts.Node = node;
+      while (cur.parent) {
+        const p = cur.parent;
+        if (ts.isParenthesizedExpression(p)) {
+          cur = p;
+          continue;
+        }
+        if (ts.isIfStatement(p) && p.expression === cur) return true;
+        if (ts.isConditionalExpression(p) && p.condition === cur) return true;
+        if (ts.isWhileStatement(p) && p.expression === cur) return true;
+        if (ts.isForStatement(p) && p.condition === cur) return true;
+        if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
+        if (
+          ts.isCallExpression(p) &&
+          ts.isIdentifier(p.expression) &&
+          p.expression.text === "Boolean" &&
+          !env.has("Boolean") &&
+          p.arguments.length === 1 &&
+          p.arguments[0] === cur
+        ) {
+          return true;
+        }
+        if (
+          ts.isBinaryExpression(p) &&
+          (p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            p.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+        ) {
+          cur = p;
+          continue;
+        }
+        return false;
+      }
+      return false;
+    };
+
     if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
       const parts = flattenLogicalChain(expr, ts.SyntaxKind.AmpersandAmpersandToken);
       const tyu = parseTypeofUnionCheck(parts[0]!, env, sctx.mutVars, sctx.uncheckedCastVars);
@@ -9469,7 +9606,9 @@ export function translateSource(
           return buildLogicalChain(parts.slice(1), ts.SyntaxKind.AmpersandAmpersandToken, armEnv);
         });
       }
-      const nc = parseNullOrAlwaysTruthyCheck(expr.left, env, sctx.mutVars);
+      const nc =
+        parseNullCheck(expr.left, env) ??
+        (isBooleanConsumedExpr(expr) ? parseNullOrAlwaysTruthyCheck(expr.left, env, sctx.mutVars) : undefined);
       if (nc && !nc.isNullCheck) {
         const vLean = leanIdent(nc.varName);
         const narrowEnv = new Map(env);
@@ -9521,44 +9660,6 @@ export function translateSource(
         return { code: `(Option.elim ${vLean} true (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
     }
-
-    /** True ONLY when JS language semantics apply `ToBoolean(expr)` to the result
-     *  (never in value-returning positions like `return s && b` or `const x = s && b`). */
-    const isBooleanConsumedExpr = (node: ts.Node): boolean => {
-      let cur: ts.Node = node;
-      while (cur.parent) {
-        const p = cur.parent;
-        if (ts.isParenthesizedExpression(p)) {
-          cur = p;
-          continue;
-        }
-        if (ts.isIfStatement(p) && p.expression === cur) return true;
-        if (ts.isConditionalExpression(p) && p.condition === cur) return true;
-        if (ts.isWhileStatement(p) && p.expression === cur) return true;
-        if (ts.isForStatement(p) && p.condition === cur) return true;
-        if (ts.isPrefixUnaryExpression(p) && p.operator === ts.SyntaxKind.ExclamationToken) return true;
-        if (
-          ts.isCallExpression(p) &&
-          ts.isIdentifier(p.expression) &&
-          p.expression.text === "Boolean" &&
-          !env.has("Boolean") &&
-          p.arguments.length === 1 &&
-          p.arguments[0] === cur
-        ) {
-          return true;
-        }
-        if (
-          ts.isBinaryExpression(p) &&
-          (p.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
-            p.operatorToken.kind === ts.SyntaxKind.BarBarToken)
-        ) {
-          cur = p;
-          continue;
-        }
-        return false;
-      }
-      return false;
-    };
 
     // Short-circuit `&&` and `||` preserve exact JS exception evaluation order (RHS only runs if not short-circuited).
     if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
@@ -9759,12 +9860,14 @@ export function translateSource(
         case ts.SyntaxKind.PlusToken:
           if (l.type === "String" && r.type === "String") return { code: `(${l.code} ++ ${r.code})`, type: "String" };
           if (l.type === "String" && isOptionType(r.type) && r.type.elem === "String") {
-            if (rRaw.nullOnly) return { code: `(${l.code} ++ (Option.getD ${r.code} "null"))`, type: "String" };
-            if (rRaw.undefOnly || isUndefOnlyExpr(expr.right, env, sctx)) return { code: `(${l.code} ++ (Option.getD ${r.code} "undefined"))`, type: "String" };
+            const rUndef = Boolean(rRaw.undefOnly || isUndefOnlyExpr(expr.right, env, sctx));
+            if (rRaw.nullOnly && !rUndef) return { code: `(${l.code} ++ (Option.getD ${r.code} "null"))`, type: "String" };
+            if (rUndef && !rRaw.nullOnly) return { code: `(${l.code} ++ (Option.getD ${r.code} "undefined"))`, type: "String" };
           }
           if (r.type === "String" && isOptionType(l.type) && l.type.elem === "String") {
-            if (lRaw.nullOnly) return { code: `((Option.getD ${l.code} "null") ++ ${r.code})`, type: "String" };
-            if (lRaw.undefOnly || isUndefOnlyExpr(expr.left, env, sctx)) return { code: `((Option.getD ${l.code} "undefined") ++ ${r.code})`, type: "String" };
+            const lUndef = Boolean(lRaw.undefOnly || isUndefOnlyExpr(expr.left, env, sctx));
+            if (lRaw.nullOnly && !lUndef) return { code: `((Option.getD ${l.code} "null") ++ ${r.code})`, type: "String" };
+            if (lUndef && !lRaw.nullOnly) return { code: `((Option.getD ${l.code} "undefined") ++ ${r.code})`, type: "String" };
           }
           needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
         case ts.SyntaxKind.MinusToken: needInt("'-'"); return { code: `(${l.code} - ${r.code})`, type: "Int" };
@@ -12173,7 +12276,7 @@ export function translateSource(
           let allCaseKeysStatic = true;
           for (const g of groups) {
             for (const ce of g.exprs) {
-              const key = resolveTaggedLiteralKey(ce, uType.tagType);
+              const key = resolveTaggedLiteralKey(ce, uType.tagType, envIn);
               if (key === undefined) {
                 allCaseKeysStatic = false;
                 break;
@@ -13000,14 +13103,20 @@ export function translateSource(
     const prevAbstracts = currentAbstracts;
     const prevWorldUsedRef = currentWorldUsedRef;
     const prevDtsCalls = currentDtsNonPrimCalls;
+    const prevDtsRetNonPrims = currentDtsReturnedNonPrims;
+    const prevAllDtsCalls = currentAllDtsCallNodes;
     const prevPureReads = currentPureNonPrimReads;
     const localAbstracts = new Map<string, ParamMeta>();
     const localWorldUsedRef = { used: false };
     const localDtsNonPrimCalls: { callNode: ts.Node; argType: LeanType }[] = [];
+    const localDtsReturnedNonPrims: { callNode: ts.Node; retType: LeanType }[] = [];
+    const localAllDtsCallNodes: ts.Node[] = [];
     const localPureNonPrimReads: { readNode: ts.Node; recvType: LeanType }[] = [];
     currentAbstracts = localAbstracts;
     currentWorldUsedRef = localWorldUsedRef;
     currentDtsNonPrimCalls = localDtsNonPrimCalls;
+    currentDtsReturnedNonPrims = localDtsReturnedNonPrims;
+    currentAllDtsCallNodes = localAllDtsCallNodes;
     currentPureNonPrimReads = localPureNonPrimReads;
     try {
       if (!sigOverride && deferredImportErrors.has(name)) {
@@ -13097,8 +13206,10 @@ export function translateSource(
           if (usedWorld) {
             body = sig.inExcept ? liftToWorldExcept(body) : liftToWorldVal(body);
           }
-          // Soundness guard: verify no pure property/element read of a potentially-aliased non-primitive
-          // executes after an external `.d.ts` call that received an overlapping non-primitive argument.
+          // Soundness guard: verify no pure read of a potentially-aliased non-primitive executes after
+          // (a) an external `.d.ts` call that received an overlapping non-primitive argument, or
+          // (b) any subsequent external call after a `.d.ts` call returned an overlapping non-primitive
+          //     (which may alias mutable external library state).
           if (localDtsNonPrimCalls.length > 0 && localPureNonPrimReads.length > 0) {
             for (const call of localDtsNonPrimCalls) {
               for (const rd of localPureNonPrimReads) {
@@ -13107,6 +13218,21 @@ export function translateSource(
                     rd.readNode,
                     `pure read of non-primitive ${leanTypeCode(rd.recvType)} may execute after external .d.ts call taking potentially-aliased ${leanTypeCode(call.argType)} (unsafe against in-place mutation)`,
                   );
+                }
+              }
+            }
+          }
+          if (localDtsReturnedNonPrims.length > 0 && localAllDtsCallNodes.length > 0 && localPureNonPrimReads.length > 0) {
+            for (const ret of localDtsReturnedNonPrims) {
+              for (const laterCall of localAllDtsCallNodes) {
+                if (!readCanExecuteAfterCall(fn.body, ret.callNode, laterCall)) continue;
+                for (const rd of localPureNonPrimReads) {
+                  if (typesMayAlias(ret.retType, rd.recvType) && readCanExecuteAfterCall(fn.body, laterCall, rd.readNode)) {
+                    fail(
+                      rd.readNode,
+                      `pure read of non-primitive ${leanTypeCode(rd.recvType)} may execute after subsequent external call following .d.ts return of potentially-aliased ${leanTypeCode(ret.retType)} (unsafe against shared library state mutation)`,
+                    );
+                  }
                 }
               }
             }
@@ -13147,6 +13273,8 @@ export function translateSource(
             sig.abstractParams = abstractParams;
             if (usedWorld) sig.usesWorldState = true;
             if (localDtsNonPrimCalls.length > 0) sig.dtsMutatedTypes = localDtsNonPrimCalls.map((c) => c.argType);
+            if (localDtsReturnedNonPrims.length > 0) sig.dtsReturnedNonPrimTypes = localDtsReturnedNonPrims.map((r) => r.retType);
+            if (localAllDtsCallNodes.length > 0) sig.hasAnyDtsCall = true;
             if (localPureNonPrimReads.length > 0) sig.pureReadTypes = localPureNonPrimReads.map((r) => r.recvType);
           }
           const leanName = leanNameOverride ?? `${prefix}${leanIdent(name)}`;
@@ -13274,6 +13402,8 @@ export function translateSource(
       currentAbstracts = prevAbstracts;
       currentWorldUsedRef = prevWorldUsedRef;
       currentDtsNonPrimCalls = prevDtsCalls;
+      currentDtsReturnedNonPrims = prevDtsRetNonPrims;
+      currentAllDtsCallNodes = prevAllDtsCalls;
       currentPureNonPrimReads = prevPureReads;
     }
   };

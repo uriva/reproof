@@ -264,6 +264,15 @@ const cases = [
   { dir: "211-bare-return-null-only-reject", entry: "maybeText", expect: 1 },
   { dir: "212-dts-reorder-calls-refute", entry: "normalizePair", expect: 3, mockPkg: "mock-ver-lib" },
   { dir: "213-hasown-vs-undef-check-reject", entry: "hasKey", expect: 1 },
+  { dir: "214-tuple-isarray-refute", entry: "checkTuple", expect: 2 },
+  { dir: "215-value-pos-and-option-reject", entry: "isNotOk", expect: 1 },
+  { dir: "216-unchecked-cast-concrete-reject", entry: "isBoolVal", expect: 1 },
+  { dir: "217-dts-destructure-after-call-reject", entry: "readCount", expect: 1, mockPkg: "mock-ver-lib" },
+  { dir: "218-dts-closure-read-mutation-reject", entry: "readLater", expect: 1, mockPkg: "mock-ver-lib" },
+  { dir: "219-dts-returned-state-mutation-reject", entry: "readMajor", expect: 1, mockPkg: "mock-ver-lib" },
+  { dir: "220-dts-paren-mutarray-reject", entry: "touchTwice", expect: 1, mockPkg: "mock-ver-lib" },
+  { dir: "221-shadowed-enum-tag-refute", entry: "pickKind", expect: 2 },
+  { dir: "222-ternary-set-or-undef-equiv", entry: "buildOptionalSet", expect: 0 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
