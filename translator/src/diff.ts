@@ -27,6 +27,7 @@ import {
   extractChangedCallables,
   getChangedTsFiles,
   listRepoTsFiles,
+  resolveCrossFileImportReplacements,
   resolveDiffSpec,
   type ChangedCallablePair,
 } from "./diff-extract.js";
@@ -207,6 +208,7 @@ export async function auditChangedPair(
     };
   }
 
+  const isCrossFileReplacement = Boolean(pair.importedFromFile);
   const proveResult = provePair(beforeText, afterText, beforeAbs, afterAbs, beforeName, {
     timeoutMs: opts.timeoutMs,
     leanCwd: opts.leanCwd,
@@ -214,6 +216,7 @@ export async function auditChangedPair(
     afterEntry: afterName,
     beforeReadFile: opts.beforeReadFile,
     afterReadFile: opts.afterReadFile,
+    ...(isCrossFileReplacement ? { allowTypeErasure: false, skipExportCheck: true } : {}),
   });
 
   if (proveResult.verdict === "refuted") {
@@ -421,26 +424,29 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
     afterReadFile: spec.head ? createGitFileReader(spec.cwd, spec.head) : undefined,
   };
 
-  const nonAddedPairs: ChangedCallablePair[] = [];
+  const rawNonAddedPairs: ChangedCallablePair[] = [];
   const addedPairs: ChangedCallablePair[] = [];
   for (const file of changedFiles) {
     const pairs = extractChangedCallables(file);
     for (const pair of pairs) {
       if (pair.changeKind === "added") addedPairs.push(pair);
-      else nonAddedPairs.push(pair);
+      else rawNonAddedPairs.push(pair);
     }
   }
+  const nonAddedPairs = resolveCrossFileImportReplacements(changedFiles, rawNonAddedPairs, spec.cwd, {
+    beforeReadFile: pairOpts.beforeReadFile,
+    afterReadFile: pairOpts.afterReadFile,
+  });
 
   const entries: DiffFunctionReport[] = [];
+  const importedFromByIdx: Array<string | undefined> = [];
   for (const pair of nonAddedPairs) {
     entries.push(await auditChangedPair(pair, pairOpts));
+    importedFromByIdx.push(pair.importedFromFile);
   }
 
-  // Upgrade unchanged transitive callers whose directly-modified callees are all proven
-  // equivalent (with zero changed imports/non-fn decls/shadowing in their reachable closure).
-  const congruentCallers = computeCongruentUnchangedCallers(
-    changedFiles,
-    entries.map((e) => ({
+  const toAuditedOutcomes = (congruentSet?: ReadonlyMap<string, unknown>) =>
+    entries.map((e, i) => ({
       file: e.file,
       name: e.name,
       displayName: e.displayName,
@@ -450,7 +456,15 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
       customAxioms: e.customAxioms,
       axioms: e.axioms,
       fuzzStatus: e.fuzz.status,
-    })),
+      ...(importedFromByIdx[i] ? { importedFromFile: importedFromByIdx[i] } : {}),
+      ...(congruentSet?.has(`${e.file}::${e.name}`) ? { congruent: true } : {}),
+    }));
+
+  // Upgrade unchanged transitive callers whose directly-modified callees are all proven
+  // equivalent (with zero changed imports/non-fn decls/shadowing in their reachable closure).
+  const congruentCallers = computeCongruentUnchangedCallers(
+    changedFiles,
+    toAuditedOutcomes(),
     spec.cwd,
     { beforeReadFile: pairOpts.beforeReadFile, afterReadFile: pairOpts.afterReadFile },
   );
@@ -476,7 +490,7 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
     const coveredAdded = computeCrossFileCoveredAddedCallables(
       changedFiles,
       addedPairs,
-      entries,
+      toAuditedOutcomes(congruentCallers),
       spec.cwd,
       { afterReadFile: pairOpts.afterReadFile, repoTsFiles },
     );

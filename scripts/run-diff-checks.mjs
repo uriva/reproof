@@ -8,10 +8,16 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectUnverifiedDiagnostics } from "../dist/diagnostics.js";
 import { desugarClasses } from "../dist/desugar-classes.js";
-import { computeCongruentUnchangedCallers, computeCrossFileCoveredAddedCallables, extractChangedCallables } from "../dist/diff-extract.js";
+import {
+  computeCongruentUnchangedCallers,
+  computeCrossFileCoveredAddedCallables,
+  extractChangedCallables,
+  resolveCrossFileImportReplacements,
+} from "../dist/diff-extract.js";
 import { fuzzSourcePair } from "../dist/fuzz.js";
 import { loadLibraryExports } from "../dist/libload.js";
 import { parseLeanAxioms } from "../dist/proof.js";
+import { findLeanCwd, provePair } from "../dist/prove.js";
 import {
   CrossFileTypeLoader,
   resolveAmbientGlobalDecls,
@@ -3327,9 +3333,11 @@ export function formatEntry(table: Map<string, string>, key: string): string {
     const report = JSON.parse(res.stdout);
     assert.equal(report.counts.semanticChange, 0);
     assert.equal(report.counts.unverified, 0);
-    assert.equal(report.counts.proven, 2);
+    assert.equal(report.counts.proven, 3);
+    const moved = report.entries.find((e) => e.displayName === "splitParts");
     const direct = report.entries.find((e) => e.displayName === "normalizeParts");
     const trans = report.entries.find((e) => e.displayName === "formatEntry");
+    assert.ok(moved && moved.verdict === "proven" && moved.proofMethod === "lean" && moved.customAxioms === 0);
     assert.ok(direct && direct.verdict === "proven" && direct.proofMethod === "lean" && direct.customAxioms === 0);
     assert.ok(trans && trans.verdict === "proven" && trans.customAxioms === 0 && /congruence/i.test(trans.summary));
   });
@@ -3498,6 +3506,430 @@ export function matchesFlags(
       assert.equal(entry.customAxioms, 0);
       assert.equal(entry.fuzz.status, "passed");
     }
+  });
+
+  // ---- Unit: Wave 3.6 cross-file private-helper deduplication, export-visibility relaxation, verbatim cross-file moves, and named-barrel exposure ----
+  await test("unit: cross-file private-helper import replacements, export-add congruence, DAG safety, and verbatim move soundness guards", () => {
+    const uWork = mkdtempSync(join(tmpdir(), "reproof-w36-unit-"));
+    try {
+      mkdirSync(join(uWork, "src"), { recursive: true });
+      const rd = (filesMap) => (abs) => {
+        const norm = abs.replace(/\\/g, "/");
+        for (const [k, v] of Object.entries(filesMap)) {
+          if (norm.endsWith(`/${k}`)) return v;
+        }
+        return null;
+      };
+
+      // 1. Adding `export` (false -> true) allows same-file congruence; removing `export` (true -> false) is rejected.
+      const addExpFiles = [
+        {
+          file: "src/mod.ts",
+          beforePath: "src/mod.ts",
+          afterPath: "src/mod.ts",
+          beforeText: `function h(x: number): number { return x + 1; }\nexport function caller(m: Map<string, number>, k: string): number { return h(m.get(k) ?? 0); }\n`,
+          afterText: `export function h(x: number): number { return x + 1; }\nexport function caller(m: Map<string, number>, k: string): number { return h(m.get(k) ?? 0); }\n`,
+        },
+      ];
+      const addExpCong = computeCongruentUnchangedCallers(
+        addExpFiles,
+        [
+          { file: "src/mod.ts", name: "h", displayName: "h", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, fuzzStatus: "passed" },
+          { file: "src/mod.ts", name: "caller", displayName: "caller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        uWork,
+      );
+      assert.ok(addExpCong.has("src/mod.ts::caller"), "adding export to internal helper should allow same-file congruence");
+
+      const remExpFiles = [
+        {
+          file: "src/mod.ts",
+          beforePath: "src/mod.ts",
+          afterPath: "src/mod.ts",
+          beforeText: `export function h(x: number): number { return x + 1; }\nexport function caller(m: Map<string, number>, k: string): number { return h(m.get(k) ?? 0); }\n`,
+          afterText: `function h(x: number): number { return x + 1; }\nexport function caller(m: Map<string, number>, k: string): number { return h(m.get(k) ?? 0); }\n`,
+        },
+      ];
+      const remExpCong = computeCongruentUnchangedCallers(
+        remExpFiles,
+        [
+          { file: "src/mod.ts", name: "h", displayName: "h", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, fuzzStatus: "passed" },
+          { file: "src/mod.ts", name: "caller", displayName: "caller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        uWork,
+      );
+      assert.ok(!remExpCong.has("src/mod.ts::caller"), "removing export MUST NOT allow congruence");
+
+      // 2. Negative guards in resolveCrossFileImportReplacements:
+      //    exported removal, aliased import, kind mismatch, circular target, impure target, refactored-caller signature mismatch.
+      const negCases = [
+        {
+          label: "exported removal",
+          consumerBefore: `export function h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+          targetAfter: `export function h(x: number): number { return x + 1; }\n`,
+        },
+        {
+          label: "aliased import",
+          consumerBefore: `function h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { other as h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+          targetAfter: `export function other(x: number): number { return x + 1; }\n`,
+        },
+        {
+          label: "kind mismatch (function vs const arrow)",
+          consumerBefore: `function h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+          targetAfter: `export const h = (x: number): number => x + 1;\n`,
+        },
+        {
+          label: "circular target import",
+          consumerBefore: `function h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+          targetAfter: `import { c } from "./c";\nexport function h(x: number): number { return x + 1; }\nexport function useC(n: number): number { return c(n); }\n`,
+        },
+        {
+          label: "impure newly-imported target",
+          consumerBefore: `function h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+          targetAfter: `console.log("side effect");\nexport function h(x: number): number { return x + 1; }\n`,
+        },
+        {
+          label: "directly refactored caller with different helper signature",
+          consumerBefore: `function h(x: number, b: number): number { return x + b; }\nexport function c(x: number): number { return h(x, 1); }\n`,
+          consumerAfter: `import { h } from "./u";\nexport function c(x: number): number { return h(x) + 1; }\n`,
+          targetAfter: `export function h(x: number): number { return x; }\n`,
+        },
+      ];
+      for (const nc of negCases) {
+        const files = [
+          { status: "M", beforePath: "src/c.ts", afterPath: "src/c.ts", beforeText: nc.consumerBefore, afterText: nc.consumerAfter },
+          { status: "A", beforePath: "src/u.ts", afterPath: "src/u.ts", beforeText: null, afterText: nc.targetAfter },
+        ];
+        const rawPairs = files.flatMap((f) => extractChangedCallables(f)).filter((p) => p.changeKind !== "added");
+        const resolved = resolveCrossFileImportReplacements(files, rawPairs, uWork, {
+          beforeReadFile: rd({ "src/c.ts": nc.consumerBefore }),
+          afterReadFile: rd({ "src/c.ts": nc.consumerAfter, "src/u.ts": nc.targetAfter }),
+        });
+        assert.equal(
+          resolved.some((p) => p.importedFromFile !== undefined),
+          false,
+          `negative case '${nc.label}' MUST NOT emit a cross-file import replacement`,
+        );
+      }
+
+      // 3. Verbatim cross-file move soundness: self-contained switch passes, but module-scope ref / import.meta / eval / diff token rejected.
+      const leanCwd = findLeanCwd(uWork);
+      const verbatimOk = provePair(
+        `export type K = "a" | "b";\nfunction pick(k: K): string[] { switch (k) { case "a": return ["x"]; case "b": return ["y"]; } }\n`,
+        `export type K = "a" | "b";\nexport function pick(k: K): string[] { switch (k) { case "a": return ["x"]; case "b": return ["y"]; } }\n`,
+        join(uWork, "src/a.ts"),
+        join(uWork, "src/b.ts"),
+        "pick",
+        { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+      );
+      assert.equal(verbatimOk.verdict, "proven", `expected self-contained verbatim move to prove, got ${JSON.stringify(verbatimOk)}`);
+      assert.equal(verbatimOk.proofMethod, "type-erasure");
+
+      const verbatimBadScope = provePair(
+        `const TAG = "one";\nexport type K = "a" | "b";\nfunction pick(k: K): string[] { switch (k) { case "a": return [TAG]; case "b": return ["y"]; } }\n`,
+        `const TAG = "two";\nexport type K = "a" | "b";\nexport function pick(k: K): string[] { switch (k) { case "a": return [TAG]; case "b": return ["y"]; } }\n`,
+        join(uWork, "src/a.ts"),
+        join(uWork, "src/b.ts"),
+        "pick",
+        { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+      );
+      assert.equal(verbatimBadScope.verdict, "unsupported", "verbatim move referencing module-scope const MUST be rejected");
+
+      const verbatimBadMeta = provePair(
+        `export type K = "a" | "b";\nfunction pick(k: K): string { switch (k) { case "a": return import.meta.url; case "b": return "b"; } }\n`,
+        `export type K = "a" | "b";\nexport function pick(k: K): string { switch (k) { case "a": return import.meta.url; case "b": return "b"; } }\n`,
+        join(uWork, "src/a.ts"),
+        join(uWork, "src/b.ts"),
+        "pick",
+        { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+      );
+      assert.equal(verbatimBadMeta.verdict, "unsupported", "verbatim move referencing import.meta MUST be rejected");
+
+      // 4. Named barrel re-exporting unrelated symbol does NOT expose newly-added helper, while re-exporting the added helper (or `export *`) DOES.
+      const barrelBase = `export function keep(n: number): number { return n + 1; }\n`;
+      const barrelAfter = `export function keep(n: number): number { return n + 1; }\nexport function added(n: number): number { return n + 2; }\n`;
+      const consumerBefore = `import { keep } from "./u";\nfunction added(n: number): number { return n + 2; }\nexport function run(n: number): number { return keep(added(n)); }\n`;
+      const consumerAfter = `import { keep, added } from "./u";\nexport function run(n: number): number { return keep(added(n)); }\n`;
+      const covFiles = [
+        { status: "M", beforePath: "src/u.ts", afterPath: "src/u.ts", beforeText: barrelBase, afterText: barrelAfter },
+        { status: "M", beforePath: "src/c.ts", afterPath: "src/c.ts", beforeText: consumerBefore, afterText: consumerAfter },
+      ];
+      const addedPairs = extractChangedCallables(covFiles[0]).filter((p) => p.changeKind === "added");
+      const outcomes = [
+        { file: "src/c.ts", name: "added", displayName: "added", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, fuzzStatus: "passed", importedFromFile: "src/u.ts" },
+      ];
+      const covNamedOther = computeCrossFileCoveredAddedCallables(covFiles, addedPairs, outcomes, uWork, {
+        repoTsFiles: ["src/u.ts", "src/c.ts", "src/index.ts"],
+        afterReadFile: rd({ "src/u.ts": barrelAfter, "src/c.ts": consumerAfter, "src/index.ts": `export { keep } from "./u";\n` }),
+      });
+      assert.ok(covNamedOther.has("src/u.ts::added"), "named barrel exporting only `keep` must not expose `added`");
+
+      const covNamedSame = computeCrossFileCoveredAddedCallables(covFiles, addedPairs, outcomes, uWork, {
+        repoTsFiles: ["src/u.ts", "src/c.ts", "src/index.ts"],
+        afterReadFile: rd({ "src/u.ts": barrelAfter, "src/c.ts": consumerAfter, "src/index.ts": `export { keep, added } from "./u";\n` }),
+      });
+      assert.ok(!covNamedSame.has("src/u.ts::added"), "named barrel re-exporting `added` MUST reject coverage");
+
+      const covStar = computeCrossFileCoveredAddedCallables(covFiles, addedPairs, outcomes, uWork, {
+        repoTsFiles: ["src/u.ts", "src/c.ts", "src/index.ts"],
+        afterReadFile: rd({ "src/u.ts": barrelAfter, "src/c.ts": consumerAfter, "src/index.ts": `export * from "./u";\n` }),
+      });
+      assert.ok(!covStar.has("src/u.ts::added"), "wildcard barrel `export *` MUST reject coverage");
+    } finally {
+      rmSync(uWork, { recursive: true, force: true });
+    }
+  });
+
+  // ---- E2E: Multi-file private-helper deduplication (verbatim move + export-add + prefix-switch lemma + constructor-only caller + pass-through bridge) ----
+  writeRel(
+    "src/dedup-types.ts",
+    `export type AxisKind = "xy" | "xyz";
+
+export function axisCount(kind: AxisKind): number {
+  return kind === "xy" ? 2 : 3;
+}
+`,
+  );
+  writeRel(
+    "src/dedup-barrel.ts",
+    `export { axisCount } from "./dedup-types";
+`,
+  );
+  writeRel(
+    "src/dedup-mid.ts",
+    `import { axisCount, type AxisKind } from "./dedup-types";
+
+function depthOf(kind: AxisKind): number {
+  return axisCount(kind) - 1;
+}
+
+export function decodeTag(raw: string): string {
+  const norm = raw.replace(/[^a-z]/gi, "").toLowerCase();
+  switch (norm) {
+    case "alpha":
+      return "ns.alpha";
+    case "beta":
+      return "ns.beta";
+    default:
+      throw new Error("bad tag " + raw);
+  }
+}
+
+export function describeMid(m: Map<string, AxisKind>, key: string): number {
+  const k = m.get(key) ?? "xy";
+  return depthOf(k) + axisCount(k);
+}
+`,
+  );
+  writeRel(
+    "src/dedup-bridge.ts",
+    `import { decodeTag } from "./dedup-mid";
+import { axisCount, type AxisKind } from "./dedup-types";
+
+export function bridgeInfo(kind: AxisKind, raw: string): string {
+  return decodeTag(raw) + ":" + String(axisCount(kind));
+}
+`,
+  );
+  writeRel(
+    "src/dedup-consumer.ts",
+    `import { bridgeInfo } from "./dedup-bridge";
+import type { AxisKind } from "./dedup-types";
+import { axisCount } from "./dedup-types";
+
+function axisNames(kind: AxisKind): string[] {
+  switch (kind) {
+    case "xy":
+      return ["x", "y"];
+    case "xyz":
+      return ["x", "y", "z"];
+  }
+}
+
+function depthOf(kind: AxisKind): number {
+  return axisCount(kind) - 1;
+}
+
+function decodeTag(raw: string): string {
+  const norm = raw.replace(/[^a-z]/gi, "").toLowerCase();
+  const full = "ns." + norm;
+  if (full === "ns.alpha" || full === "ns.beta") {
+    return full;
+  }
+  throw new Error("bad tag " + raw);
+}
+
+export function runDedup(m: Map<string, AxisKind>, key: string, raw: string): string {
+  const k = m.get(key) ?? "xy";
+  return axisNames(k).join(",") + "|" + String(depthOf(k)) + "|" + decodeTag(raw) + "|" + bridgeInfo(k, raw);
+}
+`,
+  );
+  writeRel(
+    "src/dedup-error.ts",
+    `function formatPos(src: string, idx: number): { line: number; col: number } {
+  let line = 1;
+  let col = 1;
+  const limit = Math.min(idx, src.length);
+  for (let i = 0; i < limit; i++) {
+    if (src[i] === "\\n") {
+      line += 1;
+      col = 1;
+    } else {
+      col += 1;
+    }
+  }
+  return { line, col };
+}
+
+export class ParseIssue extends Error {
+  readonly pos: { line: number; col: number };
+  constructor(src: string, idx: number) {
+    super("parse error");
+    this.pos = formatPos(src, idx);
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "dedup multi-file base");
+  const dedupBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/dedup-types.ts",
+    `export type AxisKind = "xy" | "xyz";
+
+export function axisCount(kind: AxisKind): number {
+  return kind === "xy" ? 2 : 3;
+}
+
+export function axisNames(kind: AxisKind): string[] {
+  switch (kind) {
+    case "xy":
+      return ["x", "y"];
+    case "xyz":
+      return ["x", "y", "z"];
+  }
+}
+`,
+  );
+  writeRel(
+    "src/dedup-mid.ts",
+    `import { axisCount, type AxisKind } from "./dedup-types";
+
+export function depthOf(kind: AxisKind): number {
+  return axisCount(kind) - 1;
+}
+
+export function decodeTag(raw: string): string {
+  const norm = raw.replace(/[^a-z]/gi, "").toLowerCase();
+  switch (norm) {
+    case "alpha":
+      return "ns.alpha";
+    case "beta":
+      return "ns.beta";
+    default:
+      throw new Error("bad tag " + raw);
+  }
+}
+
+export function describeMid(m: Map<string, AxisKind>, key: string): number {
+  const k = m.get(key) ?? "xy";
+  return depthOf(k) + axisCount(k);
+}
+`,
+  );
+  writeRel(
+    "src/dedup-consumer.ts",
+    `import { bridgeInfo } from "./dedup-bridge";
+import { decodeTag, depthOf } from "./dedup-mid";
+import type { AxisKind } from "./dedup-types";
+import { axisCount, axisNames } from "./dedup-types";
+
+export function runDedup(m: Map<string, AxisKind>, key: string, raw: string): string {
+  const k = m.get(key) ?? "xy";
+  return axisNames(k).join(",") + "|" + String(depthOf(k)) + "|" + decodeTag(raw) + "|" + bridgeInfo(k, raw);
+}
+`,
+  );
+  writeRel(
+    "src/dedup-pos.ts",
+    `export function formatPos(src: string, idx: number): { line: number; col: number } {
+  let line = 1;
+  let col = 1;
+  const limit = Math.min(idx, src.length);
+  for (let i = 0; i < limit; i++) {
+    if (src[i] === "\\n") {
+      line += 1;
+      col = 1;
+    } else {
+      col += 1;
+    }
+  }
+  return { line, col };
+}
+`,
+  );
+  writeRel(
+    "src/dedup-error.ts",
+    `import { formatPos } from "./dedup-pos";
+
+export class ParseIssue extends Error {
+  readonly pos: { line: number; col: number };
+  constructor(src: string, idx: number) {
+    super("parse error");
+    this.pos = formatPos(src, idx);
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "dedup multi-file clean");
+  const dedupClean = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/dedup-pos.ts",
+    `export function formatPos(src: string, idx: number): { line: number; col: number } {
+  let line = 0;
+  let col = 1;
+  const limit = Math.min(idx, src.length);
+  for (let i = 0; i < limit; i++) {
+    if (src[i] === "\\n") {
+      line += 1;
+      col = 1;
+    } else {
+      col += 1;
+    }
+  }
+  return { line, col };
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "dedup multi-file regression");
+  const dedupBad = git("rev-parse", "HEAD");
+
+  await test("e2e: multi-file private-helper deduplication proves end-to-end under --strict (exit 0, 0 axioms) and catches semantic regression (exit 2)", () => {
+    const res = runDiff([`${dedupBase}..${dedupClean}`, "--strict", "--json"]);
+    assert.equal(res.status, 0, `expected exit 0 under --strict, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    assert.ok(report.counts.proven >= 6, `expected >= 6 proven entries, got ${JSON.stringify(report.counts)}`);
+    for (const e of report.entries) {
+      assert.equal(e.verdict, "proven");
+      assert.equal(e.customAxioms, 0);
+    }
+
+    const bad = runDiff([`${dedupBase}..${dedupBad}`, "--strict", "--json"]);
+    assert.equal(bad.status, 2, `expected exit 2 on regression in extracted helper, got ${bad.status}\n${bad.stdout}`);
+    const badReport = JSON.parse(bad.stdout);
+    assert.ok(badReport.counts.semanticChange >= 1, "expected regression in dedup-pos::formatPos to be flagged semantic-change");
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

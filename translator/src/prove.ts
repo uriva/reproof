@@ -7,6 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
+import { collectReferencedIds } from "./desugar-classes.js";
 import { checkUntypedCallers, formatUntypedCallerRefutation } from "./export-check.js";
 import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
 import type { VirtualFileReader } from "./resolve-types.js";
@@ -48,6 +49,10 @@ export interface ProveOptions {
   /** Set to false when imported local dependencies changed so an unchanged entry
    *  file cannot falsely pass via type-erasure. Defaults to true. */
   allowTypeErasure?: boolean;
+  /** Set to true when comparing an unexported helper across two distinct files
+   *  (e.g. local helper moved to an imported module) so whole-file export-surface
+   *  diffing between unrelated files is skipped and relative imports stay scoped. */
+  skipExportCheck?: boolean;
   onStart?: (info: { totalAttempts: number; oldLeanName: string; newLeanName: string }) => void;
   onAttemptFailed?: (info: { attempt: number; totalAttempts: number; proofBody: string }) => void;
 }
@@ -99,6 +104,155 @@ export function erasedJsTokensEqual(
   return true;
 }
 
+const MODULE_SENSITIVE_IDS = new Set([
+  "eval",
+  "require",
+  "module",
+  "exports",
+  "__dirname",
+  "__filename",
+]);
+
+function isModuleOrStrict(sf: ts.SourceFile): boolean {
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) ||
+      ts.isExportDeclaration(stmt) ||
+      ts.isExportAssignment(stmt) ||
+      ts.isImportEqualsDeclaration(stmt)
+    ) {
+      return true;
+    }
+    if (ts.canHaveModifiers(stmt) && ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+      return true;
+    }
+  }
+  for (const stmt of sf.statements) {
+    if (ts.isExpressionStatement(stmt) && ts.isStringLiteral(stmt.expression)) {
+      if (stmt.expression.text === "use strict") return true;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
+function collectModuleScopeNames(sf: ts.SourceFile): Set<string> {
+  const names = new Set<string>();
+  const addBinding = (b: ts.BindingName): void => {
+    if (ts.isIdentifier(b)) names.add(b.text);
+    else if (ts.isObjectBindingPattern(b)) {
+      for (const el of b.elements) addBinding(el.name);
+    } else if (ts.isArrayBindingPattern(b)) {
+      for (const el of b.elements) {
+        if (ts.isBindingElement(el)) addBinding(el.name);
+      }
+    }
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) names.add(stmt.name.text);
+    else if (ts.isClassDeclaration(stmt) && stmt.name) names.add(stmt.name.text);
+    else if (ts.isEnumDeclaration(stmt)) names.add(stmt.name.text);
+    else if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) addBinding(d.name);
+    } else if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+      if (stmt.importClause.name) names.add(stmt.importClause.name.text);
+      const nb = stmt.importClause.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) names.add(nb.name.text);
+      else if (nb && ts.isNamedImports(nb)) {
+        for (const el of nb.elements) {
+          if (!el.isTypeOnly) names.add(el.name.text);
+        }
+      }
+    } else if (ts.isImportEqualsDeclaration(stmt) && !stmt.isTypeOnly) {
+      names.add(stmt.name.text);
+    }
+  }
+  return names;
+}
+
+function findTopLevelCallableDecl(
+  sf: ts.SourceFile,
+  name: string,
+): { node: ts.Node; strippedText: string } | undefined {
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === name && stmt.body) {
+      const raw = stmt.getText(sf).replace(/^\s*export\s+(?:default\s+)?/, "");
+      return { node: stmt, strippedText: raw };
+    }
+    if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (
+          ts.isIdentifier(decl.name) &&
+          decl.name.text === name &&
+          decl.initializer &&
+          (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer))
+        ) {
+          return { node: decl, strippedText: `const ${decl.getText(sf)};` };
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function nodeUsesModuleOrThisSyntax(root: ts.Node): boolean {
+  let bad = false;
+  const walk = (n: ts.Node): void => {
+    if (bad) return;
+    if (
+      n.kind === ts.SyntaxKind.ThisKeyword ||
+      n.kind === ts.SyntaxKind.SuperKeyword ||
+      ts.isMetaProperty(n)
+    ) {
+      bad = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(root);
+  return bad;
+}
+
+/** Soundly verify that a top-level function/const-function moved verbatim across two
+ *  files has identical type-erased JavaScript tokens and zero free references to any
+ *  module-scope binding (or module-sensitive syntax like `import.meta`/`eval`/`this`). */
+function isSelfContainedVerbatimMove(
+  beforeText: string,
+  beforeName: string,
+  beforeEntry: string,
+  afterText: string,
+  afterName: string,
+  afterEntry: string,
+): boolean {
+  if (beforeEntry !== afterEntry) return false;
+  const bSf = ts.createSourceFile(beforeName, beforeText, ts.ScriptTarget.Latest, true);
+  const aSf = ts.createSourceFile(afterName, afterText, ts.ScriptTarget.Latest, true);
+  if (isModuleOrStrict(bSf) !== isModuleOrStrict(aSf)) return false;
+
+  const bDecl = findTopLevelCallableDecl(bSf, beforeEntry);
+  const aDecl = findTopLevelCallableDecl(aSf, afterEntry);
+  if (!bDecl || !aDecl) return false;
+  if (nodeUsesModuleOrThisSyntax(bDecl.node) || nodeUsesModuleOrThisSyntax(aDecl.node)) return false;
+
+  if (!erasedJsTokensEqual(bDecl.strippedText, aDecl.strippedText, beforeName, afterName)) {
+    return false;
+  }
+
+  const bScope = collectModuleScopeNames(bSf);
+  const aScope = collectModuleScopeNames(aSf);
+  bScope.delete(beforeEntry);
+  aScope.delete(afterEntry);
+
+  const bRefs = collectReferencedIds(bDecl.node);
+  const aRefs = collectReferencedIds(aDecl.node);
+  for (const r of [...bRefs, ...aRefs]) {
+    if (r === beforeEntry) continue;
+    if (MODULE_SENSITIVE_IDS.has(r) || bScope.has(r) || aScope.has(r)) return false;
+  }
+  return true;
+}
+
 export function provePair(
   beforeText: string,
   afterText: string,
@@ -107,20 +261,24 @@ export function provePair(
   entry: string,
   opts: ProveOptions,
 ): ProveResult {
-  const untypedHits = checkUntypedCallers(beforeText, afterText, beforeName, afterName);
-  if (untypedHits.length > 0) {
-    return {
-      verdict: "refuted",
-      detail: formatUntypedCallerRefutation(untypedHits),
-    };
+  if (!opts.skipExportCheck) {
+    const untypedHits = checkUntypedCallers(beforeText, afterText, beforeName, afterName);
+    if (untypedHits.length > 0) {
+      return {
+        verdict: "refuted",
+        detail: formatUntypedCallerRefutation(untypedHits),
+      };
+    }
   }
 
   const afterEntry = opts.afterEntry ?? entry;
   const beforeDir = dirname(resolve(beforeName));
   const afterDir = dirname(resolve(afterName));
+  const beforeResolveDirs = opts.skipExportCheck ? [beforeDir] : [beforeDir, afterDir];
+  const afterResolveDirs = opts.skipExportCheck ? [afterDir] : [afterDir, beforeDir];
   const enableExceptions =
-    sourceHasTryOrThrow(beforeText, beforeName, entry, [beforeDir, afterDir], opts.beforeReadFile) ||
-    sourceHasTryOrThrow(afterText, afterName, afterEntry, [afterDir, beforeDir], opts.afterReadFile);
+    sourceHasTryOrThrow(beforeText, beforeName, entry, beforeResolveDirs, opts.beforeReadFile) ||
+    sourceHasTryOrThrow(afterText, afterName, afterEntry, afterResolveDirs, opts.afterReadFile);
   const beforeTranslateOpts = {
     ...(enableExceptions ? { enableExceptions: true } : {}),
     ...(opts.beforeReadFile ? { readFile: opts.beforeReadFile } : {}),
@@ -134,13 +292,13 @@ export function provePair(
   let beforeTranslateError: string | undefined;
   let afterTranslateError: string | undefined;
   try {
-    oldUnit = translateSource(beforeText, beforeName, "old_", entry, [beforeDir, afterDir], beforeTranslateOpts);
+    oldUnit = translateSource(beforeText, beforeName, "old_", entry, beforeResolveDirs, beforeTranslateOpts);
   } catch (e) {
     if (e instanceof TranslateError) beforeTranslateError = e.message;
     else throw e;
   }
   try {
-    newUnit = translateSource(afterText, afterName, "new_", afterEntry, [afterDir, beforeDir], afterTranslateOpts);
+    newUnit = translateSource(afterText, afterName, "new_", afterEntry, afterResolveDirs, afterTranslateOpts);
   } catch (e) {
     if (e instanceof TranslateError) afterTranslateError = e.message;
     else throw e;
@@ -152,6 +310,19 @@ export function provePair(
         proofMethod: "type-erasure",
         detail: "type-erasure: identical emitted JavaScript (0 runtime tokens changed)",
         proofBody: "type-erasure (identical JS)",
+        axioms: [],
+        customAxioms: [],
+      };
+    }
+    if (
+      opts.skipExportCheck &&
+      isSelfContainedVerbatimMove(beforeText, beforeName, entry, afterText, afterName, afterEntry)
+    ) {
+      return {
+        verdict: "proven",
+        proofMethod: "type-erasure",
+        detail: "verbatim cross-file move: identical erased JavaScript with zero free module bindings",
+        proofBody: "verbatim cross-file move (identical JS, 0 free module refs)",
         axioms: [],
         customAxioms: [],
       };

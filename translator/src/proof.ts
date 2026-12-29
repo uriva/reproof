@@ -783,6 +783,27 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "    Option.elim (List.find? p (List.zipIdx xs)) fb (fun x => some x.1) :=",
     "  tsListFindIndex_zipIdx_getD p xs d some fb",
     "",
+    "theorem tsString_append_eq_iff (p s t : String) :",
+    "    (p ++ s = t) ↔",
+    "      (p.toList.length ≤ t.toList.length ∧",
+    "       t.toList.take p.toList.length = p.toList ∧",
+    "       s = String.ofList (t.toList.drop p.toList.length)) := by",
+    "  constructor",
+    "  · intro h",
+    "    have hl : p.toList ++ s.toList = t.toList := by",
+    "      simpa [String.toList_append] using congrArg String.toList h",
+    "    refine ⟨?_, ?_, ?_⟩",
+    "    · rw [← hl, List.length_append]; omega",
+    "    · rw [← hl, List.take_left]",
+    "    · rw [← hl, List.drop_left, String.ofList_toList]",
+    "  · rintro ⟨_, htake, hs⟩",
+    "    apply String.ext_iff.mpr",
+    "    rw [String.toList_append, hs, String.toList_ofList]",
+    "    have h : p.toList ++ List.drop p.toList.length t.toList =",
+    "        List.take p.toList.length t.toList ++ List.drop p.toList.length t.toList := by",
+    "      rw [htake]",
+    "    rw [h, List.take_append_drop]",
+    "",
     "theorem tsListFindIndex_zipIdx_getD_id {α : Type} (p : α × Nat → Bool) (xs : List α) (d : α) (fb : α) :",
     "    (if (decide (tsListFindIndex p (List.zipIdx xs) ≠ -1)) = true then tsListGetD xs (tsListFindIndex p (List.zipIdx xs)) d else fb) =",
     "    Option.elim (List.find? p (List.zipIdx xs)) fb (fun x => x.1) :=",
@@ -1378,6 +1399,16 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     );
   }
 
+  const stringPrefixCandidates: string[] = [];
+  if (
+    (oldUnit.defsCode.includes('" ++ ') || newUnit.defsCode.includes('" ++ ')) &&
+    (oldUnit.defsCode.includes("decide (") || newUnit.defsCode.includes("decide ("))
+  ) {
+    stringPrefixCandidates.push(
+      `by ${intro}simp [${richDefs}, tsString_append_eq_iff]; repeat (split <;> try simp_all [${richDefs}])`,
+    );
+  }
+
   const candidates = [
     ...bounded,
     // Definitional equality: rename / extract-variable / extract-function /
@@ -1392,6 +1423,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     ...startsWithCandidates,
     ...rangeShiftCandidates,
     ...foldlBodyCandidates,
+    ...stringPrefixCandidates,
     `by ${intro}simp [${richDefs}]`,
     `by ${intro}simp only [${defs}]; grind`,
     `by ${intro}simp only [${defs}]; omega`,
