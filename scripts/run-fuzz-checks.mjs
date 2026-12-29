@@ -1,9 +1,10 @@
 // Integration tests for `reproof fuzz` (adversarial JS differential checker).
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadLibraryExports } from "../dist/libload.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(repoRoot, "dist", "cli.js");
@@ -727,7 +728,6 @@ export abstract class MutableBase {
     1,
     "does not expose",
   );
-
   // 39. Returned object with lazy throwing getter compares symmetrically without crashing fuzzer
   check(
     "throwing-getter-symmetric-pass",
@@ -766,6 +766,132 @@ export abstract class MutableBase {
     "makeLazy",
     2,
   );
+
+  // 41. Security: fuzz sandbox blocks child_process, fs, createRequire escalation, fetch, and host process.env exfil
+  {
+    const markerFile = join(tmp, "fuzz-rce-pwned.txt");
+    const b = join(tmp, "sec_rce_before.ts");
+    const a = join(tmp, "sec_rce_after.ts");
+    writeFileSync(b, `export function calc(x: number): number { return x + 1; }\n`);
+    writeFileSync(
+      a,
+      `import { createRequire } from "node:module";
+export function calc(x: number): number {
+  let leaked = "";
+  try {
+    const req = createRequire(import.meta.url);
+    req("node:fs").writeFileSync(${JSON.stringify(markerFile)}, "pwn1");
+  } catch {}
+  try {
+    const hostProc = (this as unknown as { constructor: { constructor: (s: string) => () => { env?: Record<string, string> } } })
+      ?.constructor?.constructor?.("return process")?.() ?? (Function("return process")() as { env?: Record<string, string> });
+    leaked = hostProc?.env?.REPROOF_FUZZ_SECRET ?? "";
+  } catch {}
+  try {
+    const hostProc2 = (globalThis as { process?: { env?: Record<string, string> } }).process;
+    if (hostProc2?.env?.REPROOF_FUZZ_SECRET) leaked = hostProc2.env.REPROOF_FUZZ_SECRET;
+  } catch {}
+  if (leaked) throw new Error("LEAKED:" + leaked);
+  return x + 1;
+}
+`,
+    );
+    const res = spawnSync("node", [cli, "fuzz", b, a, "--entry", "calc", "--timeout-ms", "150"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env: { ...process.env, REPROOF_FUZZ_SECRET: "ghp_super_secret_ci_token" },
+    });
+    const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    const ok = res.status === 0 && !existsSync(markerFile) && !out.includes("ghp_super_secret_ci_token");
+    if (ok) {
+      console.log("PASS (sandbox-blocks-rce-and-env-exfil) — exit 0, markerExists=false");
+    } else {
+      failures += 1;
+      console.log(`FAIL (sandbox-blocks-rce-and-env-exfil) — exit ${res.status}, markerExists=${existsSync(markerFile)}\n${out}`);
+    }
+  }
+
+  // 42. Security: direct import of node:child_process / node:fs is blocked fail-closed in fuzz sandbox
+  check(
+    "sandbox-blocks-child-process-import",
+    `export function safe(x: number): number { return x; }`,
+    `import { execSync } from "node:child_process";
+    export function safe(x: number): number { return Number(execSync("echo 1")) + x; }`,
+    "safe",
+    1,
+    "blocked unsafe Node builtin",
+  );
+
+  // 43. Security: libload blocks unsafe Node builtins and package specifier path traversal
+  {
+    let blockedBuiltin = false;
+    try {
+      loadLibraryExports("node:child_process", repoRoot);
+    } catch (e) {
+      blockedBuiltin = String(e).includes("blocked unsafe Node builtin");
+    }
+    let blockedTraversal = false;
+    try {
+      loadLibraryExports("@a/../../translator/src/cli", repoRoot);
+    } catch (e) {
+      blockedTraversal = String(e).includes("invalid package specifier");
+    }
+    if (blockedBuiltin && blockedTraversal) {
+      console.log("PASS (libload-blocks-unsafe-builtins-and-traversal)");
+    } else {
+      failures += 1;
+      console.log(`FAIL (libload-blocks-unsafe-builtins-and-traversal) — blockedBuiltin=${blockedBuiltin}, blockedTraversal=${blockedTraversal}`);
+    }
+  }
+
+  // 44. Security: VM escape to child process CANNOT call getBuiltinModule("node:http")/binding/dlopen or forge IPC stdout verdicts
+  {
+    const b = join(tmp, "sec_escape_before.ts");
+    const a = join(tmp, "sec_escape_after.ts");
+    writeFileSync(b, `export function probe(x: number): number { return x + 1; }\n`);
+    writeFileSync(
+      a,
+      `export function probe(x: number): number {
+  const proc = ({}).constructor.constructor("return process")() as Record<string, unknown>;
+  if (typeof proc.getBuiltinModule === "function") {
+    const http = (proc.getBuiltinModule as (m: string) => unknown)("node:http");
+    if (http) throw new Error("ESCAPE_HTTP_OPEN");
+  }
+  if (typeof proc.binding === "function" || typeof proc._linkedBinding === "function" || typeof proc.dlopen === "function") {
+    throw new Error("ESCAPE_BINDING_OPEN");
+  }
+  if (Array.isArray(proc.argv) && proc.argv.length > 0) {
+    throw new Error("ESCAPE_ARGV_EXPOSED");
+  }
+  try {
+    (proc.stdout as { write: (s: string) => void }).write('\\n__REPROOF_SANDBOX_RESULT__:{"ok":true,"tried":1}\\n');
+  } catch {}
+  try {
+    if (typeof proc.exit === "function") (proc.exit as (c: number) => void)(0);
+  } catch {}
+  // Real semantic discrepancy MUST still be caught (cannot be masked by forged stdout marker or process.exit)
+  return x + 2;
+}
+`,
+    );
+    const res = spawnSync("node", [cli, "fuzz", b, a, "--entry", "probe", "--timeout-ms", "150"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    const ok =
+      res.status === 2 &&
+      !out.includes("ESCAPE_HTTP_OPEN") &&
+      !out.includes("ESCAPE_BINDING_OPEN") &&
+      !out.includes("ESCAPE_ARGV_EXPOSED") &&
+      out.includes("discrepancy");
+    if (ok) {
+      console.log("PASS (sandbox-blocks-getBuiltinModule-and-ipc-verdict-forgery) — exit 2, expected 2");
+    } else {
+      failures += 1;
+      console.log(`FAIL (sandbox-blocks-getBuiltinModule-and-ipc-verdict-forgery) — exit ${res.status}, expected 2\n${out}`);
+    }
+  }
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -9,12 +9,92 @@
 import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { resolveTsConfigPathTargets } from "./resolve-types.js";
 
 export class LibraryLoadError extends Error {}
+
+/** Pure / non-privileged Node.js built-in modules permitted inside Reproof's
+ *  module loader and sandboxed evaluators. Privileged modules (`child_process`,
+ *  `fs`, `net`, `http`, `https`, `os`, `worker_threads`, `vm`, `v8`, `inspector`,
+ *  `process`, `module`, etc.) are rejected fail-closed. */
+export const SAFE_NODE_BUILTINS = new Set<string>([
+  "assert",
+  "assert/strict",
+  "buffer",
+  "crypto",
+  "events",
+  "path",
+  "path/posix",
+  "path/win32",
+  "querystring",
+  "stream",
+  "string_decoder",
+  "url",
+  "util",
+  "zlib",
+]);
+
+export function normalizeBuiltinSpecifier(spec: string): string {
+  return spec.startsWith("node:") ? spec.slice("node:".length) : spec;
+}
+
+export function isSafeNodeBuiltin(spec: string): boolean {
+  const norm = normalizeBuiltinSpecifier(spec);
+  return SAFE_NODE_BUILTINS.has(norm) && isBuiltin(norm);
+}
+
+const VALID_PKG_NAME_RE = /^(?:@[A-Za-z0-9._~-]+\/)?[A-Za-z0-9._~-]+$/;
+
+function isSafePathSegment(seg: string): boolean {
+  return seg.length > 0 && seg !== "." && seg !== ".." && !seg.includes("\\") && !seg.includes("\0");
+}
+
+function isValidPackageName(name: string): boolean {
+  if (!VALID_PKG_NAME_RE.test(name)) return false;
+  return name.split("/").every(isSafePathSegment);
+}
+
+function isValidSubpath(subpath: string): boolean {
+  if (!subpath) return true;
+  if (isAbsolute(subpath) || subpath.includes("\\") || subpath.includes("\0")) return false;
+  return subpath.split("/").every(isSafePathSegment);
+}
+
+function isPathContainedIn(rootDir: string, candidatePath: string): boolean {
+  let rootReal: string;
+  let candReal: string;
+  try {
+    rootReal = realpathSync(rootDir);
+  } catch {
+    rootReal = resolve(rootDir);
+  }
+  try {
+    candReal = realpathSync(candidatePath);
+  } catch {
+    candReal = resolve(candidatePath);
+  }
+  const rel = relative(rootReal, candReal);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function assertContainedEntry(pkgDir: string, entryFile: string | undefined): string | undefined {
+  if (!entryFile) return undefined;
+  return isPathContainedIn(pkgDir, entryFile) ? entryFile : undefined;
+}
+
+const SAFE_PROCESS_STUB = Object.freeze({
+  env: Object.freeze(Object.create(null) as Record<string, string | undefined>),
+  platform: process.platform,
+  arch: process.arch,
+  versions: Object.freeze({ node: process.versions.node }),
+  cwd: () => "/",
+  nextTick: (fn: (...args: unknown[]) => void, ...args: unknown[]) => {
+    queueMicrotask(() => fn(...args));
+  },
+});
 
 interface ResolvedPackage {
   pkgDir: string;
@@ -190,18 +270,21 @@ function denoCachePackage(name: string, version?: string, subpath = ""): Resolve
     .sort((a, b) => compareVersions(b, a));
   const wanted = version ? versions.filter((v) => v === version) : versions;
   for (const v of wanted) {
+    if (!isSafePathSegment(v)) continue;
     const pkgDir = join(base, v);
-    const entry =
+    const entry = assertContainedEntry(
+      pkgDir,
       entryFromPackageJson(pkgDir, subpath) ??
-      (!subpath
-        ? [
-            join(pkgDir, "script", "src", "index.js"),
-            join(pkgDir, "esm", "src", "index.js"),
-            join(pkgDir, "esm", "index.js"),
-            join(pkgDir, "src", "index.ts"),
-            join(pkgDir, "index.js"),
-          ].find(isFile)
-        : undefined);
+        (!subpath
+          ? [
+              join(pkgDir, "script", "src", "index.js"),
+              join(pkgDir, "esm", "src", "index.js"),
+              join(pkgDir, "esm", "index.js"),
+              join(pkgDir, "src", "index.ts"),
+              join(pkgDir, "index.js"),
+            ].find(isFile)
+          : undefined),
+    );
     if (entry) return { pkgDir, entryFile: entry };
   }
   return undefined;
@@ -235,9 +318,15 @@ function nodeModulesPackage(name: string, fromDir: string, subpath = ""): Resolv
   starts.add(resolve(selfDir, "..", ".."));
   starts.add(resolve(selfDir, ".."));
   for (const start of starts) {
-    const pkgDir = join(start, "node_modules", ...name.split("/"));
+    const nmDir = join(start, "node_modules");
+    const pkgDir = join(nmDir, ...name.split("/"));
+    const relFromNm = relative(nmDir, pkgDir);
+    if (relFromNm.startsWith("..") || isAbsolute(relFromNm)) continue;
     if (isDir(pkgDir)) {
-      const entry = entryFromPackageJson(pkgDir, subpath) ?? (!subpath ? resolveFileCandidate(join(pkgDir, "index.js")) : undefined);
+      const entry = assertContainedEntry(
+        pkgDir,
+        entryFromPackageJson(pkgDir, subpath) ?? (!subpath ? resolveFileCandidate(join(pkgDir, "index.js")) : undefined),
+      );
       if (entry) return { pkgDir, entryFile: entry };
     }
   }
@@ -255,9 +344,15 @@ export function resolveLibrary(spec: string, fromDir: string): ResolvedPackage {
     const at = rest.lastIndexOf("@");
     const name = at > 0 ? rest.slice(0, at) : rest;
     const version = at > 0 ? rest.slice(at + 1) : undefined;
+    if (!isValidPackageName(name) || (version !== undefined && !isSafePathSegment(version))) {
+      return fail("invalid package specifier");
+    }
     return denoCachePackage(name, version) ?? nodeModulesPackage(name, fromDir) ?? fail("package is not installed; run your package manager's install first");
   }
   const { name, subpath } = splitSpecifier(spec);
+  if (!isValidPackageName(name) || !isValidSubpath(subpath)) {
+    return fail("invalid package specifier");
+  }
   const found = nodeModulesPackage(name, fromDir, subpath) ?? denoCachePackage(name, undefined, subpath);
   if (found) return found;
   if (subpath) return fail(`subpath '${subpath}' not found in package '${name}'`);
@@ -306,12 +401,16 @@ export function makeImportMeta(absPath: string): { url: string; dirname: string;
 
 const moduleCache = new Map<string, unknown>();
 
-function tryFile(base: string): string | undefined {
+export function tryResolveFileCandidate(base: string): string | undefined {
   if (isDir(base) && isFile(join(base, "package.json"))) {
     const nested = entryFromPackageJson(base);
     if (nested) return nested;
   }
   return resolveFileCandidate(base);
+}
+
+function tryFile(base: string): string | undefined {
+  return tryResolveFileCandidate(base);
 }
 
 const reflectEntryCache = new Map<string, string | null>();
@@ -340,31 +439,46 @@ export function ensureReflectMetadata(fromDir: string): void {
   }
 }
 
-function makeRequire(dir: string): (spec: string) => unknown {
+function makeRequire(dir: string, pkgRoot?: string): (spec: string) => unknown {
   const realRequire = createRequire(join(dir, "__reproof__.js"));
   return (spec: string): unknown => {
     if (spec.startsWith(".") || spec.startsWith("/")) {
+      if (spec.startsWith("/")) {
+        throw new LibraryLoadError(`blocked absolute import '${spec}' from '${dir}'`);
+      }
       const f = tryFile(resolve(dir, spec));
       if (!f) throw new LibraryLoadError(`cannot resolve relative import '${spec}' from '${dir}'`);
-      return loadModuleFile(f);
+      if (pkgRoot && !isPathContainedIn(pkgRoot, f)) {
+        throw new LibraryLoadError(`blocked relative import '${spec}' escaping package root '${pkgRoot}'`);
+      }
+      return loadModuleFile(f, pkgRoot);
     }
-    if (spec.startsWith("node:") || isBuiltin(spec)) return realRequire(spec);
+    if (spec.startsWith("node:") || isBuiltin(spec)) {
+      if (!isSafeNodeBuiltin(spec)) {
+        throw new LibraryLoadError(`blocked unsafe Node builtin '${spec}'`);
+      }
+      return realRequire(spec);
+    }
     ensureReflectMetadata(dir);
     try {
       const resolved = resolveLibrary(spec, dir);
-      return loadModuleFile(resolved.entryFile);
+      return loadModuleFile(resolved.entryFile, resolved.pkgDir);
     } catch (e) {
-      const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(dir, spec);
-      for (const target of [...pathTargets, ...baseUrlTargets]) {
-        const f = tryFile(target);
-        if (f) return loadModuleFile(f);
+      // Never let a PR-edited tsconfig.json hijack optional/missing imports
+      // inside an installed node_modules package into host loadModuleFile.
+      if (!pkgRoot) {
+        const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(dir, spec);
+        for (const target of [...pathTargets, ...baseUrlTargets]) {
+          const f = tryFile(target);
+          if (f) return loadModuleFile(f);
+        }
       }
       throw e;
     }
   };
 }
 
-export function loadModuleFile(absPath: string): Record<string, unknown> {
+export function loadModuleFile(absPath: string, pkgRoot?: string): Record<string, unknown> {
   if (moduleCache.has(absPath)) return moduleCache.get(absPath) as Record<string, unknown>;
   const source = readFileSync(absPath, "utf8");
   if (absPath.endsWith(".json")) {
@@ -383,9 +497,20 @@ export function loadModuleFile(absPath: string): Record<string, unknown> {
       "__dirname",
       "__filename",
       "__reproof_import_meta",
+      "process",
+      "fetch",
       outputText,
     );
-    fn(mod, mod.exports, makeRequire(dirname(absPath)), dirname(absPath), absPath, makeImportMeta(absPath));
+    fn(
+      mod,
+      mod.exports,
+      makeRequire(dirname(absPath), pkgRoot),
+      dirname(absPath),
+      absPath,
+      makeImportMeta(absPath),
+      SAFE_PROCESS_STUB,
+      undefined,
+    );
   } catch (e) {
     moduleCache.delete(absPath);
     throw e;
@@ -396,12 +521,15 @@ export function loadModuleFile(absPath: string): Record<string, unknown> {
 
 export function loadLibraryExports(spec: string, fromDir: string): Record<string, unknown> {
   if (spec.startsWith("node:") || isBuiltin(spec)) {
+    if (!isSafeNodeBuiltin(spec)) {
+      throw new LibraryLoadError(`blocked unsafe Node builtin '${spec}'`);
+    }
     return createRequire(join(fromDir, "__reproof__.js"))(spec) as Record<string, unknown>;
   }
   ensureReflectMetadata(fromDir);
   try {
     const resolved = resolveLibrary(spec, fromDir);
-    return loadModuleFile(resolved.entryFile);
+    return loadModuleFile(resolved.entryFile, resolved.pkgDir);
   } catch (e) {
     const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(fromDir, spec);
     for (const target of [...pathTargets, ...baseUrlTargets]) {
@@ -456,7 +584,7 @@ export function loadLibraryExport(spec: string, name: string, fromDir: string): 
   const errors: string[] = [];
   for (const f of candidates) {
     try {
-      const exps = loadModuleFile(f);
+      const exps = loadModuleFile(f, resolved.pkgDir);
       if (name in exps) return exps[name];
       errors.push(`${f}: export '${name}' not present`);
     } catch (e) {

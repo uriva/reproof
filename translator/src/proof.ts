@@ -1060,22 +1060,26 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     const calls = new Set<string>();
     const loopVars = new Set<string>();
     const src = `${oldUnit.defsCode}\n${newUnit.defsCode}`;
-    for (const lm of src.matchAll(/List\.foldl \(fun \((?:[^()]|\([^()]*\))*\) \(([A-Za-z0-9_]+) : (?:[^()]|\([^()]*\))*\) =>/g)) {
+    // Mask string-literal interiors (preserving indices) so regexes never match or splice text from TS string literals.
+    const srcNoStrings = src.replace(/"(?:\\.|[^"\\])*"/g, (lit) => `"${" ".repeat(lit.length - 2)}"`);
+    for (const lm of srcNoStrings.matchAll(/List\.foldl \(fun \((?:[^()]|\([^()]*\))*\) \(([A-Za-z0-9_]+) : (?:[^()]|\([^()]*\))*\) =>/g)) {
       loopVars.add(lm[1]!);
     }
     const re = /\(tsStringCharCodeAt /g;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(src)) !== null) {
+    while ((m = re.exec(srcNoStrings)) !== null) {
       let depth = 0;
       let end = m.index;
-      for (; end < src.length; end++) {
-        if (src[end] === "(") depth++;
-        else if (src[end] === ")") { depth--; if (depth === 0) break; }
+      for (; end < srcNoStrings.length; end++) {
+        if (srcNoStrings[end] === "(") depth++;
+        else if (srcNoStrings[end] === ")") { depth--; if (depth === 0) break; }
       }
-      if (depth === 0) calls.add(src.slice(m.index + 1, end));
+      if (depth === 0 && !/[;\r\n#]/.test(srcNoStrings.slice(m.index + 1, end))) {
+        calls.add(src.slice(m.index + 1, end));
+      }
     }
     const boundStrVars = new Set<string>();
-    for (const bm of src.matchAll(/\(fun \(([A-Za-z0-9_]+) : String\) =>/g)) {
+    for (const bm of srcNoStrings.matchAll(/\(fun \(([A-Za-z0-9_]+) : String\) =>/g)) {
       boundStrVars.add(bm[1]!);
     }
     const freeCalls = [...calls].filter((c) => {
@@ -1102,18 +1106,18 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
         `by ${intro}simp only [${defs}]; all_goals (${peelIfs}); all_goals (${foldStep})`,
       );
     }
-    if (src.includes("tsStringSplit") && src.includes("tsSlice") && src.includes("List.foldl")) {
+    if (srcNoStrings.includes("tsStringSplit") && srcNoStrings.includes("tsSlice") && srcNoStrings.includes("List.foldl")) {
       const sliceRe = /\(tsSlice ([A-Za-z0-9_]+) ([0-9]+) \(\1\.length : Int\)\)/g;
       const sliceArgs = new Set<string>();
       let sm: RegExpExecArray | null;
-      while ((sm = sliceRe.exec(src)) !== null) {
+      while ((sm = sliceRe.exec(srcNoStrings)) !== null) {
         sliceArgs.add(`${sm[1]} ${sm[2]}`);
       }
       for (const sa of sliceArgs) {
         const strName = sa.split(" ")[0]!;
         const foldRewrites = [
-          src.includes("List.all") ? "← tsFoldl_early_false_all_map" : "",
-          src.includes("List.any") ? "← tsFoldl_early_true_any_map" : "",
+          srcNoStrings.includes("List.all") ? "← tsFoldl_early_false_all_map" : "",
+          srcNoStrings.includes("List.any") ? "← tsFoldl_early_true_any_map" : "",
         ].filter(Boolean);
         if (foldRewrites.length === 0) continue;
         // Keep `tsStringSplit` folded so `← tsRange_map_charCodeAt` matches it before unfolding.

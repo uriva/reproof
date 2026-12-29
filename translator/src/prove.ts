@@ -45,6 +45,9 @@ export interface ProveOptions {
   /** Optional virtual file readers for before/after git revisions (e.g. `reproof diff`). */
   beforeReadFile?: VirtualFileReader;
   afterReadFile?: VirtualFileReader;
+  /** Set to false when imported local dependencies changed so an unchanged entry
+   *  file cannot falsely pass via type-erasure. Defaults to true. */
+  allowTypeErasure?: boolean;
   onStart?: (info: { totalAttempts: number; oldLeanName: string; newLeanName: string }) => void;
   onAttemptFailed?: (info: { attempt: number; totalAttempts: number; proofBody: string }) => void;
 }
@@ -143,7 +146,7 @@ export function provePair(
     else throw e;
   }
   if (!oldUnit || !newUnit) {
-    if (afterEntry === entry && erasedJsTokensEqual(beforeText, afterText, beforeName, afterName)) {
+    if (opts.allowTypeErasure !== false && afterEntry === entry && erasedJsTokensEqual(beforeText, afterText, beforeName, afterName)) {
       return {
         verdict: "proven",
         proofMethod: "type-erasure",

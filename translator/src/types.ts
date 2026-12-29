@@ -187,7 +187,10 @@ export const typeofUnionType = (branches: TypeofBranch[]): TypeofUnionLeanType =
   kind: "typeofUnion",
   branches: [...branches].sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0)),
 });
-export const opaqueType = (name: string): OpaqueLeanType => ({ kind: "opaque", name });
+export const opaqueType = (name: string): OpaqueLeanType => ({
+  kind: "opaque",
+  name: name.replace(/[^A-Za-z0-9_]/g, "_") || "Opaque",
+});
 export const charCodeType: LeanType = { kind: "charcode" };
 
 export const isProdType = (t: LeanType): t is ProdLeanType => typeof t !== "string" && t.kind === "prod";

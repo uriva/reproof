@@ -1659,8 +1659,9 @@ export function translateSource(
           // Preserve closed record structure when an uninspected sibling field has an
           // unsupported union/advanced type (e.g. `protoPath?: string | string[]`).
           // Encode normalized type text into the opaque name so type changes never collide.
+          const fieldClean = pname.replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "F";
           const sigClean = m.type.getText(typeEnv.sf).replace(/[^A-Za-z0-9_]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "T";
-          ft = opaqueType(`Field_${pname}_${sigClean}`);
+          ft = opaqueType(`Field_${fieldClean}_${sigClean}`);
         } else {
           throw e;
         }
@@ -3167,7 +3168,7 @@ export function translateSource(
     const entryFn = fnLikes.get(entryName)!;
     if (entryFn.typeParameters?.length) {
       for (const tp of entryFn.typeParameters) {
-        const opName = `TParam_${tp.name.text}`;
+        const opName = `TParam_${tp.name.text.replace(/[^A-Za-z0-9_]/g, "_")}`;
         if (tp.constraint) {
           let resolvedConstraint: LeanType | undefined;
           try {
