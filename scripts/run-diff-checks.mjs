@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectUnverifiedDiagnostics } from "../dist/diagnostics.js";
+import { desugarClasses } from "../dist/desugar-classes.js";
 import { extractChangedCallables } from "../dist/diff-extract.js";
 import { fuzzSourcePair } from "../dist/fuzz.js";
 import { loadLibraryExports } from "../dist/libload.js";
@@ -1977,6 +1978,220 @@ export function throwCustom(flag: boolean): number {
     const msgText = (customEntry.reasons ?? []).map((r) => r.message).join("\n");
     assert.ok(!msgText.includes("not found"), `expected accurate ClassDeclaration reason instead of 'not found', got: ${msgText}`);
     assert.ok(msgText.includes("CustomFailure"), `expected CustomFailure diagnostic, got: ${msgText}`);
+  });
+
+  // ---- PR #22 unit checks: cross-file base import hygiene, mutable let/var reject, transitive __self projection ----
+  await test("unit: PR #22 cross-file base import/type propagation is hygienic and rejects mutable/non-exported base let/var", () => {
+    const baseRoot = mkdtempSync(join(tmpdir(), "reproof-pr22-base-"));
+    try {
+      mkdirSync(join(baseRoot, "shared"), { recursive: true });
+      mkdirSync(join(baseRoot, "core"), { recursive: true });
+      mkdirSync(join(baseRoot, "impl", "nested"), { recursive: true });
+      writeFileSync(
+        join(baseRoot, "shared", "codec.ts"),
+        `export interface PacketSpec { id: string; }\nexport function normalizeTag(s: string): string { return s.trim(); }\n`,
+      );
+      writeFileSync(
+        join(baseRoot, "core", "base-worker.ts"),
+        `import { normalizeTag, type PacketSpec } from "../shared/codec.js";
+export abstract class BaseWorker {
+  protected spec: PacketSpec = { id: "a" };
+  protected clean(s: string): string {
+    const t = setTimeout(() => {}, 10);
+    clearTimeout(t);
+    return normalizeTag(s) + ":" + this.spec.id;
+  }
+}
+`,
+      );
+      writeFileSync(
+        join(baseRoot, "core", "mut-base.ts"),
+        `export let sharedCount = 0;
+let localCounter = 0;
+export abstract class MutBase {
+  protected readExported(): number { return sharedCount; }
+  protected readLocal(): number { return localCounter; }
+}
+`,
+      );
+      const childPath = join(baseRoot, "impl", "nested", "child-worker.ts");
+      const childSrc = `import { BaseWorker } from "../../core/base-worker.js";
+const normalizeTag = (_s: string): string => "WRONG_SHADOW";
+export class ChildWorker extends BaseWorker {
+  public run(s: string): string { return this.clean(s) + normalizeTag(s); }
+}
+`;
+      const desugared = desugarClasses(childSrc, childPath, "ChildWorker__run", (_n, msg) => {
+        throw new Error(msg);
+      });
+      // Re-resolved relative specifier from core/base-worker.ts -> impl/nested/child-worker.ts is ../../shared/codec.js
+      assert.ok(desugared.source.includes("../../shared/codec.js"), `expected re-resolved relative path in:\n${desugared.source}`);
+      assert.ok(/import\s+\{\s*normalizeTag\s+as\s+__reproof_base_\d+_normalizeTag\s*\}/.test(desugared.source), `expected hygienic value alias in:\n${desugared.source}`);
+      assert.ok(/import\s+type\s+\{\s*PacketSpec\s+as\s+__reproof_base_\d+_PacketSpec\s*\}/.test(desugared.source), `expected hygienic type alias in:\n${desugared.source}`);
+      // Original subclass local `normalizeTag` call must remain intact (not renamed) while base call uses alias.
+      assert.ok(desugared.source.includes("normalizeTag(s)"), "subclass local normalizeTag call should be preserved");
+      assert.ok(/__reproof_base_\d+_normalizeTag\(s\)/.test(desugared.source), "inherited base call must use hygienic alias");
+
+      // Negative: mutable exported `let` and non-exported `let` in base file MUST be rejected.
+      const mutSubPath = join(baseRoot, "impl", "nested", "mut-child.ts");
+      const mutSubSrc = `import { MutBase } from "../../core/mut-base.js";
+export class MutChild extends MutBase {
+  public a(): number { return this.readExported(); }
+  public b(): number { return this.readLocal(); }
+}
+`;
+      assert.throws(
+        () => desugarClasses(mutSubSrc, mutSubPath, "MutChild__a", (_n, msg) => { throw new Error(msg); }),
+        /mutable base-module binding 'sharedCount'/,
+      );
+      assert.throws(
+        () => desugarClasses(mutSubSrc, mutSubPath, "MutChild__b", (_n, msg) => { throw new Error(msg); }),
+        /mutable base-module binding 'localCounter'/,
+      );
+    } finally {
+      rmSync(baseRoot, { recursive: true, force: true });
+    }
+  });
+
+  await test("unit: PR #22 transitive __self projection allows untouched-field refactors and rejects touched renamed fields & escaping this", async () => {
+    const beforeSrc = `export class Pipeline {
+  private prefix: string = "p:";
+  private count: number = 0;
+  private processedInboundByMessage: Record<string, boolean> = {};
+  private format(s: string): string { return this.prefix + s; }
+  private remember(id: string): boolean {
+    if (this.processedInboundByMessage[id]) return false;
+    this.processedInboundByMessage[id] = true;
+    return true;
+  }
+  public deliver(s: string): string { this.count += 1; return this.format(s); }
+  public accept(id: string): boolean { this.count += 1; return this.remember(id); }
+  public leakArg(fn: (x: unknown) => boolean): boolean { this.count += 1; return fn(this); }
+  public leakRet(): unknown { this.count += 1; return this; }
+  public leakDyn(k: string): unknown { this.count += 1; return (this as any)[k]; }
+}
+`;
+    const afterSrc = `export class Pipeline {
+  private prefix: string = "p:";
+  private count: number = 0;
+  private inboundDeduplicator: Record<string, boolean> = {};
+  private format(s: string): string { return this.prefix + s; }
+  private remember(id: string): boolean {
+    if (this.inboundDeduplicator[id]) return false;
+    this.inboundDeduplicator[id] = true;
+    return true;
+  }
+  public deliver(s: string): string { const out = this.format(s); this.count = this.count + 1; return out; }
+  public accept(id: string): boolean { this.count += 1; return this.remember(id); }
+  public leakArg(fn: (x: unknown) => boolean): boolean { this.count += 1; return fn(this); }
+  public leakRet(): unknown { this.count += 1; return this; }
+  public leakDyn(k: string): unknown { this.count += 1; return (this as any)[k]; }
+}
+`;
+    // Positive: `deliver` transitively touches only `prefix` + `count` (NOT renamed field) -> passes fuzz!
+    const okRes = await fuzzSourcePair(beforeSrc, afterSrc, "pipeline.ts", "pipeline.ts", "Pipeline__deliver", 150);
+    assert.equal(okRes.ok, true, `expected Pipeline__deliver to pass fuzz, got ${JSON.stringify(okRes)}`);
+
+    // Negative: `accept` transitively touches renamed field via `this.remember()` -> MUST fail layout check!
+    const layoutRes = await fuzzSourcePair(beforeSrc, afterSrc, "pipeline.ts", "pipeline.ts", "Pipeline__accept", 150);
+    assert.equal(layoutRes.ok, false);
+    assert.ok(layoutRes.error?.includes("class instance state layout changed"), `expected layout error, got ${JSON.stringify(layoutRes)}`);
+
+    // Negative: escaping `this` (arg, return, dynamic index) MUST be rejected cleanly by desugarClasses!
+    for (const entry of ["Pipeline__leakArg", "Pipeline__leakRet", "Pipeline__leakDyn"]) {
+      assert.throws(
+        () => desugarClasses(beforeSrc, "pipeline.ts", entry, (_n, msg) => { throw new Error(msg); }),
+        /escaping or dynamically-indexed 'this'/,
+        `expected ${entry} to reject escaping/dynamic this`,
+      );
+    }
+
+    // Negative: stateless non-`extends` class swapping `this.a` for `this.b` MUST preserve named `__self` and reject!
+    const statelessBefore = `export class Pair {
+  constructor(private readonly a: number, private readonly b: number) {}
+  public pick(): number { return this.a; }
+}
+`;
+    const statelessAfter = `export class Pair {
+  constructor(private readonly a: number, private readonly b: number) {}
+  public pick(): number { return this.b; }
+}
+`;
+    const swapRes = await fuzzSourcePair(statelessBefore, statelessAfter, "pair.ts", "pair.ts", "Pair__pick", 150);
+    assert.equal(swapRes.ok, false, `expected stateless field swap this.a -> this.b to fail, got ${JSON.stringify(swapRes)}`);
+    assert.ok(swapRes.error?.includes("class instance state layout changed"), `expected layout mismatch, got ${JSON.stringify(swapRes)}`);
+
+    // Negative: `this` inside object-literal method or unbound method tear-off MUST be rejected.
+    const nestedThisSrc = `export class Holder {
+  private x: number = 1;
+  private helper(): number { return this.x; }
+  public objMethod(): number { const o = { x: 2, f() { return this.x; } }; return o.f(); }
+  public tearOff(): unknown { return this.helper; }
+}
+`;
+    assert.throws(
+      () => desugarClasses(nestedThisSrc, "holder.ts", "Holder__objMethod", (_n, msg) => { throw new Error(msg); }),
+      /dynamic 'this' inside a nested function/,
+    );
+    assert.throws(
+      () => desugarClasses(nestedThisSrc, "holder.ts", "Holder__tearOff", (_n, msg) => { throw new Error(msg); }),
+      /unbound method 'this\.helper'/,
+    );
+  });
+
+  await test("unit: PR #22 cross-file switch/case local shadowing and base-module builtin shadowing are sound", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-pr22-scope-"));
+    try {
+      writeFileSync(
+        join(tmpDir, "base.ts"),
+        `export const x = 100;
+export const y = 200;
+export abstract class SwitchBase {
+  protected pick(k: number): number {
+    switch (k) {
+      case 1:
+        const y = 1;
+        return y;
+      default:
+        return x;
+    }
+  }
+}
+`,
+      );
+      writeFileSync(
+        join(tmpDir, "shadow_builtin_base.ts"),
+        `let console = { log: (_s: string) => {} };
+export abstract class ShadowBuiltinBase {
+  protected ping(): number { console.log("hi"); return 1; }
+}
+`,
+      );
+      const subPath = join(tmpDir, "sub.ts");
+      const subSrc = `import { SwitchBase } from "./base.js";
+export class SwitchChild extends SwitchBase {
+  public run(k: number): number { return this.pick(k); }
+}
+`;
+      const desugared = desugarClasses(subSrc, subPath, "SwitchChild__run", (_n, msg) => { throw new Error(msg); });
+      // `const y = 1; return y;` inside `case 1` must keep local `y` (NOT rewritten to base alias),
+      // while `default: return x;` uses the hoisted base alias for `x`.
+      assert.ok(desugared.source.includes("const y = 1;\n        return y;"), `expected local case const y preserved:\n${desugared.source}`);
+      assert.ok(/return __reproof_base_\d+_x;/.test(desugared.source), `expected base export x aliased:\n${desugared.source}`);
+
+      const shadowSubPath = join(tmpDir, "shadow_sub.ts");
+      const shadowSubSrc = `import { ShadowBuiltinBase } from "./shadow_builtin_base.js";
+export class ShadowChild extends ShadowBuiltinBase {
+  public run(): number { return this.ping(); }
+}
+`;
+      assert.throws(
+        () => desugarClasses(shadowSubSrc, shadowSubPath, "ShadowChild__run", (_n, msg) => { throw new Error(msg); }),
+        /mutable base-module binding 'console'/,
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

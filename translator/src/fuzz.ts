@@ -1124,9 +1124,13 @@ export async function fuzzSourcePair(
     if (sigHints.hasSyntheticSelf && sigHintsAfter.hasSyntheticSelf) {
       const pA = sigHints.params[0];
       const pB = sigHintsAfter.params[0];
-      const keysA = pA?.kind === "record" ? (pA.fields ?? []).map((f) => f.name).sort().join(",") : "";
-      const keysB = pB?.kind === "record" ? (pB.fields ?? []).map((f) => f.name).sort().join(",") : "";
-      if (keysA !== keysB) {
+      const hintSig = (h: ParamHint): string =>
+        h.kind === "record"
+          ? `record{${(h.fields ?? []).map((f) => `${f.name}:${hintSig(f.hint)}`).sort().join(",")}}`
+          : h.kind;
+      const layoutA = pA?.kind === "record" ? hintSig(pA) : "";
+      const layoutB = pB?.kind === "record" ? hintSig(pB) : "";
+      if (layoutA !== layoutB) {
         return {
           ok: false,
           tried: 0,

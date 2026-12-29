@@ -488,9 +488,9 @@ export function assertReady<T>(v: T | null | undefined, msg: string): T {
     2,
   );
 
-  // 30. Stateful class internal field layout rename must NOT produce a false-positive fuzz discrepancy (exit 2)
+  // 30. Stateful class unrelated internal field rename passes via transitive `__self` projection
   check(
-    "stateful-class-field-layout-change-no-false-discrepancy",
+    "stateful-class-untouched-field-layout-change-pass",
     `export class WorkerState {
       private count: number = 0;
       private seenMap: Record<string, boolean> = {};
@@ -502,7 +502,7 @@ export function assertReady<T>(v: T | null | undefined, msg: string): T {
       public step(n: number): number { this.count = this.count + n; return this.count; }
     }`,
     "WorkerState__step",
-    1,
+    0,
   );
 
   // 31. Cross-file inherited base-class field & helper method refactor passes fuzz
@@ -574,6 +574,158 @@ export function assertReady<T>(v: T | null | undefined, msg: string): T {
     }`,
     "AsyncWorker__process",
     0,
+  );
+
+  // 34. Cross-file base value & type import propagation (re-resolved relative specifiers) + timer globals + hygiene
+  mkdirSync(join(tmp, "pkg", "base"), { recursive: true });
+  mkdirSync(join(tmp, "pkg", "sub"), { recursive: true });
+  writeFileSync(
+    join(tmp, "pkg", "util.ts"),
+    `export interface ScaleCfg { factor: number; }
+export function scaleValue(n: number, factor: number): number { return n * factor; }
+`,
+  );
+  writeFileSync(
+    join(tmp, "pkg", "base", "base_svc.ts"),
+    `import { scaleValue, type ScaleCfg } from "../util.js";
+export abstract class BaseSvc {
+  protected cfg: ScaleCfg = { factor: 2 };
+  protected applyScale(n: number): number {
+    const t = setTimeout(() => {}, 1000);
+    clearTimeout(t);
+    return scaleValue(n, this.cfg.factor);
+  }
+}
+`,
+  );
+  // Subclass defines a local `scaleValue` shadowing the base file's import — hygienic alias MUST prevent capture!
+  {
+    const subBefore = join(tmp, "pkg", "sub", "child_before.ts");
+    const subAfter = join(tmp, "pkg", "sub", "child_after.ts");
+    writeFileSync(
+      subBefore,
+      `import { BaseSvc } from "../base/base_svc.js";
+const scaleValue = (_n: number, _f: number): number => -999;
+export class ChildSvc extends BaseSvc {
+  public compute(n: number): number {
+    return this.applyScale(n) + (scaleValue(0, 0) > 0 ? 1 : 0);
+  }
+}
+`,
+    );
+    writeFileSync(
+      subAfter,
+      `import { BaseSvc } from "../base/base_svc.js";
+import { scaleValue as realScale } from "../util.js";
+export class ChildSvc extends BaseSvc {
+  public compute(n: number): number {
+    return realScale(n, this.cfg.factor);
+  }
+}
+`,
+    );
+    const res = spawnSync("node", [cli, "fuzz", subBefore, subAfter, "--entry", "ChildSvc__compute", "--timeout-ms", "150"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    if (res.status === 0) {
+      console.log("PASS (cross-file-base-imports-hygiene-and-timers-pass) — exit 0, expected 0");
+    } else {
+      failures += 1;
+      console.log(`FAIL (cross-file-base-imports-hygiene-and-timers-pass) — exit ${res.status}, expected 0\n${out}`);
+    }
+  }
+
+  // 35. Negative: base file with mutable `let`/`var` binding referenced by inherited method MUST be rejected
+  writeFileSync(
+    join(tmp, "pkg", "base", "mutable_base.ts"),
+    `export let mutableScale = 2;
+export abstract class MutableBase {
+  protected scaled(n: number): number { return n * mutableScale; }
+}
+`,
+  );
+  check(
+    "cross-file-mutable-base-let-rejected",
+    `import { MutableBase } from "./pkg/base/mutable_base.js";
+    export class SubMut extends MutableBase {
+      public run(n: number): number { return this.scaled(n); }
+    }`,
+    `import { MutableBase } from "./pkg/base/mutable_base.js";
+    export class SubMut extends MutableBase {
+      public run(n: number): number { return this.scaled(n); }
+    }`,
+    "SubMut__run",
+    1,
+    "does not expose",
+  );
+
+  // 36. Transitive `__self` projection on non-`extends` stateful class: untouched helper graph passes across field rename
+  check(
+    "transitive-self-proj-untouched-field-pass",
+    `export class ChannelRuntime {
+      private prefix: string = "msg:";
+      private delivered: number = 0;
+      private processedInboundByMessage: Record<string, boolean> = {};
+      private formatLine(s: string): string { return this.prefix + s; }
+      public deliver(s: string): string { this.delivered = this.delivered + 1; return this.formatLine(s); }
+    }`,
+    `export class ChannelRuntime {
+      private prefix: string = "msg:";
+      private delivered: number = 0;
+      private inboundDeduplicator: { seen: Record<string, boolean> } = { seen: {} };
+      private formatLine(s: string): string { return this.prefix + s; }
+      public deliver(s: string): string { const out = this.formatLine(s); this.delivered += 1; return out; }
+    }`,
+    "ChannelRuntime__deliver",
+    0,
+  );
+
+  // 37. Negative: transitive `__self` projection MUST reject method transitively touching a renamed field
+  check(
+    "transitive-self-proj-renamed-field-rejected",
+    `export class ChannelRuntime {
+      private count: number = 0;
+      private processedInboundByMessage: Record<string, boolean> = {};
+      private remember(id: string): boolean {
+        if (this.processedInboundByMessage[id]) return false;
+        this.processedInboundByMessage[id] = true;
+        return true;
+      }
+      public accept(id: string): boolean { this.count += 1; return this.remember(id); }
+    }`,
+    `export class ChannelRuntime {
+      private count: number = 0;
+      private inboundDeduplicator: Record<string, boolean> = {};
+      private remember(id: string): boolean {
+        if (this.inboundDeduplicator[id]) return false;
+        this.inboundDeduplicator[id] = true;
+        return true;
+      }
+      public accept(id: string): boolean { this.count += 1; return this.remember(id); }
+    }`,
+    "ChannelRuntime__accept",
+    1,
+    "class instance state layout changed",
+  );
+
+  // 38. Negative: escaping `this` (`fn(this)`, `return this`, `this[k]`) on non-`extends` target MUST be rejected
+  check(
+    "non-extends-escaping-this-rejected",
+    `function inspectSelf(x: unknown): boolean { return Boolean(x); }
+    export class Escaper {
+      private n: number = 0;
+      public touch(): boolean { this.n += 1; return inspectSelf(this); }
+    }`,
+    `function inspectSelf(x: unknown): boolean { return Boolean(x); }
+    export class Escaper {
+      private n: number = 0;
+      public touch(): boolean { this.n += 1; return inspectSelf(this); }
+    }`,
+    "Escaper__touch",
+    1,
+    "does not expose",
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
