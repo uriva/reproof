@@ -181,6 +181,9 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
     const base = allowUndefined ? [undefined, null] : [null];
     return [...base, ...domainFor(t.elem, allowUndefined).slice(0, 5)];
   }
+  if (t.kind === "nullish") {
+    return [undefined, null, ...domainFor(t.elem, allowUndefined).slice(0, 5)];
+  }
   if (t.kind === "async") {
     return domainFor(t.elem, allowUndefined).slice(0, 5);
   }

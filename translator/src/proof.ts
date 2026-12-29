@@ -388,6 +388,12 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "  | err (state : σ) (e : TsErr)",
     "deriving DecidableEq, Repr",
     "",
+    "inductive TsNullish (α : Type) where",
+    "  | val (v : α)",
+    "  | nullVal",
+    "  | undefVal",
+    "deriving DecidableEq, Repr",
+    "",
     "theorem tsFlatten_map_singleton {α β : Type} (f : α → β) (xs : List α) :",
     "    (List.map (fun x => [f x]) xs).flatten = List.map f xs := by",
     "  induction xs with",
@@ -746,6 +752,11 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "    (if (decide (tsListFindIndex p (List.zipIdx xs) ≠ -1)) = true then tsListGetD xs (tsListFindIndex p (List.zipIdx xs)) d else fb) =",
     "    Option.elim (List.find? p (List.zipIdx xs)) fb (fun x => x.1) :=",
     "  tsListFindIndex_zipIdx_getD p xs d id fb",
+    "",
+    "theorem tsListFindIndex_zipIdx_getD_nullish {α : Type} (p : α × Nat → Bool) (xs : List α) (d : α) (fb : TsNullish α) :",
+    "    (if (decide (tsListFindIndex p (List.zipIdx xs) ≠ -1)) = true then TsNullish.val (tsListGetD xs (tsListFindIndex p (List.zipIdx xs)) d) else fb) =",
+    "    Option.elim (List.find? p (List.zipIdx xs)) fb (fun x => TsNullish.val x.1) :=",
+    "  tsListFindIndex_zipIdx_getD p xs d TsNullish.val fb",
     "",
     "theorem tsListFindIndex_ge_zero_iff {α : Type} (p : α → Bool) (xs : List α) :",
     "    decide (tsListFindIndex p xs ≥ 0) = xs.any p := by",
@@ -1144,7 +1155,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
   ].join(", ");
   const constNames = [...oldUnit.consts, ...newUnit.consts].join(", ");
   const zipRewrite = usesZipFind
-    ? "(try repeat rw [tsListFindIndex_zipIdx_getD_some]); (try repeat rw [tsListFindIndex_zipIdx_getD_id]); "
+    ? "(try repeat rw [tsListFindIndex_zipIdx_getD_nullish]); (try repeat rw [tsListFindIndex_zipIdx_getD_some]); (try repeat rw [tsListFindIndex_zipIdx_getD_id]); "
     : "";
   if (usesZipFind) {
     const zipSimp = [
