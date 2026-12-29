@@ -15,7 +15,14 @@ import { dirname, resolve } from "node:path";
 import vm from "node:vm";
 import ts from "typescript";
 import { desugarClasses } from "./desugar-classes.js";
-import { loadLibraryExports, makeImportMeta, transpileToCommonJs } from "./libload.js";
+import {
+  ensureReflectMetadata,
+  loadLibraryExports,
+  makeImportMeta,
+  resolveReflectMetadataEntry,
+  transpileToCommonJs,
+} from "./libload.js";
+import { resolveTsConfigPathTargets } from "./resolve-types.js";
 
 /** Virtual file reader returning file contents at `absPath`, or `null` if absent. */
 export type VirtualFileReader = (absPath: string) => string | null;
@@ -58,6 +65,8 @@ interface ParamHint {
 interface FnSignatureHints {
   params: ParamHint[];
   isCurried: boolean;
+  /** True when the entry is a desugared stateful class method taking a synthetic `__self` state parameter. */
+  hasSyntheticSelf?: boolean;
 }
 
 function isPromiseLike(x: unknown): x is Promise<unknown> {
@@ -115,49 +124,58 @@ function loadSourceInVm(
   const dir = resolveDir ? resolve(resolveDir) : dirname(abs);
   const nodeRequire = createRequire(resolve(dir, "__reproof__.js"));
   const localRequire = (spec: string): unknown => {
-    if (spec.startsWith("./") || spec.startsWith("../")) {
+    const tryLocalBase = (baseAbs: string): { found: true; value: unknown } | { found: false } => {
       const stripped =
-        spec.endsWith(".js")
-          ? spec.slice(0, -3)
-          : spec.endsWith(".mjs") || spec.endsWith(".cjs")
-            ? spec.slice(0, -4)
+        baseAbs.endsWith(".js")
+          ? baseAbs.slice(0, -3)
+          : baseAbs.endsWith(".mjs") || baseAbs.endsWith(".cjs")
+            ? baseAbs.slice(0, -4)
             : undefined;
       const candidates = [
         ...(stripped
-          ? [
-              resolve(dir, `${stripped}.ts`),
-              resolve(dir, `${stripped}.tsx`),
-              resolve(dir, `${stripped}.mts`),
-              resolve(dir, `${stripped}.cts`),
-            ]
+          ? [`${stripped}.ts`, `${stripped}.tsx`, `${stripped}.mts`, `${stripped}.cts`]
           : []),
-        resolve(dir, spec),
-        resolve(dir, `${spec}.ts`),
-        resolve(dir, `${spec}.tsx`),
-        resolve(dir, `${spec}.mts`),
-        resolve(dir, `${spec}.cts`),
-        resolve(dir, `${spec}.js`),
-        resolve(dir, `${spec}.mjs`),
-        resolve(dir, `${spec}.cjs`),
-        resolve(dir, spec, "index.ts"),
-        resolve(dir, spec, "index.tsx"),
-        resolve(dir, spec, "index.js"),
-        resolve(dir, spec, "index.cjs"),
-        resolve(dir, spec, "index.mjs"),
+        baseAbs,
+        `${baseAbs}.ts`,
+        `${baseAbs}.tsx`,
+        `${baseAbs}.mts`,
+        `${baseAbs}.cts`,
+        `${baseAbs}.js`,
+        `${baseAbs}.mjs`,
+        `${baseAbs}.cjs`,
+        resolve(baseAbs, "index.ts"),
+        resolve(baseAbs, "index.tsx"),
+        resolve(baseAbs, "index.js"),
+        resolve(baseAbs, "index.cjs"),
+        resolve(baseAbs, "index.mjs"),
       ];
       for (const c of candidates) {
-        if (cache.has(c)) return cache.get(c);
+        if (cache.has(c)) return { found: true, value: cache.get(c) };
         const text = readFile(c);
         if (text !== null) {
-          return loadSourceInVm(text, c, ctx, cache, undefined, undefined, readFile);
+          return { found: true, value: loadSourceInVm(text, c, ctx, cache, undefined, undefined, readFile) };
         }
       }
+      return { found: false };
+    };
+    if (spec.startsWith("./") || spec.startsWith("../")) {
+      const hit = tryLocalBase(resolve(dir, spec));
+      if (hit.found) return hit.value;
       throw new Error(`cannot resolve relative import '${spec}' from '${dir}'`);
     }
     if (spec.startsWith("node:") || isBuiltin(spec)) {
       return nodeRequire(spec);
     }
-    return loadLibraryExports(spec, dir);
+    try {
+      return loadLibraryExports(spec, dir);
+    } catch (e) {
+      const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(dir, spec, readFile);
+      for (const target of [...pathTargets, ...baseUrlTargets]) {
+        const hit = tryLocalBase(target);
+        if (hit.found) return hit.value;
+      }
+      throw e;
+    }
   };
   const exposeEntry =
     entryName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(entryName)
@@ -305,12 +323,15 @@ function inferParamHints(sourceText: string, fileName: string, entry: string): F
     }
   }
   if (!params) return { params: [], isCurried: false };
+  const hasSyntheticSelf =
+    params.length > 0 && ts.isIdentifier(params[0]!.name) && params[0]!.name.text === "__self";
   return {
     params: params.map((p): ParamHint => {
       const hint = classifyTypeNode(p.type, sf, typeMap);
       return p.questionToken || p.initializer ? { ...hint, nullable: true } : hint;
     }),
     isCurried,
+    hasSyntheticSelf,
   };
 }
 
@@ -897,7 +918,9 @@ function formatVal(v: unknown, depth = 0): string {
   return String(v);
 }
 
-function makeSandboxContext(): { ctx: vm.Context; cleanup: () => void } {
+const reflectSourceCache = new Map<string, string>();
+
+function makeSandboxContext(fromDir?: string): { ctx: vm.Context; cleanup: () => void } {
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const trackedSetTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
     const t = setTimeout(
@@ -918,10 +941,42 @@ function makeSandboxContext(): { ctx: vm.Context; cleanup: () => void } {
       clearTimeout(t);
     }
   }) as typeof clearTimeout;
+  const intervals = new Set<ReturnType<typeof setInterval>>();
+  const trackedSetInterval = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const t = setInterval(() => {
+      try {
+        fn(...args);
+      } catch {
+        // Ignore uncaught errors in fuzzed timers
+      }
+    }, ms);
+    intervals.add(t);
+    return t;
+  }) as typeof setInterval;
+  const trackedClearInterval = ((t?: ReturnType<typeof setInterval>) => {
+    if (t !== undefined) {
+      intervals.delete(t);
+      clearInterval(t);
+    }
+  }) as typeof clearInterval;
+  const silentConsole = {
+    log: () => {},
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+    debug: () => {},
+    trace: () => {},
+    dir: () => {},
+    time: () => {},
+    timeEnd: () => {},
+    assert: () => {},
+  };
   const ctx = vm.createContext({
-    console,
+    console: silentConsole,
     setTimeout: trackedSetTimeout,
     clearTimeout: trackedClearTimeout,
+    setInterval: trackedSetInterval,
+    clearInterval: trackedClearInterval,
     Promise,
     Array,
     Object,
@@ -942,15 +997,52 @@ function makeSandboxContext(): { ctx: vm.Context; cleanup: () => void } {
     Date,
     RegExp,
     URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    Buffer,
     BigInt,
     Uint8Array,
     ArrayBuffer,
+    AbortController: globalThis.AbortController,
+    AbortSignal: globalThis.AbortSignal,
+    Headers: globalThis.Headers,
+    Request: globalThis.Request,
+    Response: globalThis.Response,
+    FormData: globalThis.FormData,
+    Blob: globalThis.Blob,
+    DOMException: globalThis.DOMException,
+    Event: globalThis.Event,
+    EventTarget: globalThis.EventTarget,
+    structuredClone: globalThis.structuredClone,
+    queueMicrotask: globalThis.queueMicrotask,
+    crypto: globalThis.crypto,
+    performance: globalThis.performance,
+    process,
   });
+  if (fromDir) {
+    ensureReflectMetadata(fromDir);
+    const reflectEntry = resolveReflectMetadataEntry(fromDir);
+    if (reflectEntry) {
+      try {
+        let src = reflectSourceCache.get(reflectEntry);
+        if (src === undefined) {
+          src = readFileSync(reflectEntry, "utf8");
+          reflectSourceCache.set(reflectEntry, src);
+        }
+        new vm.Script(src, { filename: reflectEntry }).runInContext(ctx, { timeout: 2000 });
+      } catch {
+        // Non-fatal: let downstream module loading report if Reflect metadata is required.
+      }
+    }
+  }
   return {
     ctx,
     cleanup: () => {
       for (const t of timers) clearTimeout(t);
       timers.clear();
+      for (const t of intervals) clearInterval(t);
+      intervals.clear();
     },
   };
 }
@@ -966,10 +1058,17 @@ export async function fuzzSourcePair(
   resolveDir?: string,
   options?: FuzzSourceOptions,
 ): Promise<FuzzResult> {
-  const sandboxA = makeSandboxContext();
-  const sandboxB = makeSandboxContext();
+  const beforeDir = resolveDir ? resolve(resolveDir) : dirname(resolve(beforePath));
+  const afterDir = resolveDir ? resolve(resolveDir) : dirname(resolve(afterPath));
+  const sandboxA = makeSandboxContext(beforeDir);
+  const sandboxB = makeSandboxContext(afterDir);
   const ctxA = sandboxA.ctx;
   const ctxB = sandboxB.ctx;
+  const swallowUnhandledRejection = (): void => {
+    // Fuzzed async functions may spawn fire-and-forget promises (e.g. background
+    // cleanup tasks) whose rejections are expected under adversarial probes.
+  };
+  process.on("unhandledRejection", swallowUnhandledRejection);
   try {
     let modA: Record<string, unknown>;
     let modB: Record<string, unknown>;
@@ -985,6 +1084,20 @@ export async function fuzzSourcePair(
     if (typeof fnB !== "function") return { ok: false, tried: 0, error: `after file does not expose function '${afterEntry}'` };
 
     const sigHints = inferParamHints(beforeText, beforePath, entry);
+    const sigHintsAfter = inferParamHints(afterText, afterPath, afterEntry);
+    if (sigHints.hasSyntheticSelf && sigHintsAfter.hasSyntheticSelf) {
+      const pA = sigHints.params[0];
+      const pB = sigHintsAfter.params[0];
+      const keysA = pA?.kind === "record" ? (pA.fields ?? []).map((f) => f.name).sort().join(",") : "";
+      const keysB = pB?.kind === "record" ? (pB.fields ?? []).map((f) => f.name).sort().join(",") : "";
+      if (keysA !== keysB) {
+        return {
+          ok: false,
+          tried: 0,
+          error: "class instance state layout changed between before and after (cannot directly fuzz desugared __self state records)",
+        };
+      }
+    }
     const probes = buildProbes(sigHints);
 
     let tried = 0;
@@ -1012,6 +1125,8 @@ export async function fuzzSourcePair(
   } finally {
     sandboxA.cleanup();
     sandboxB.cleanup();
+    await new Promise<void>((r) => setImmediate(r));
+    process.off("unhandledRejection", swallowUnhandledRejection);
   }
 }
 

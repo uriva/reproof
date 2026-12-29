@@ -1478,6 +1478,304 @@ export let mutableCounter = 999;
     assert.ok(unwrap, "expected WorkerChannel.unwrap entry");
     assert.equal(unwrap.verdict, "semantic-change", `expected WorkerChannel.unwrap semantic-change, got ${JSON.stringify(unwrap)}`);
   });
+
+  await test("unit: extractChangedCallables constructor drag narrowing is sound (narrows isolated field writes; taints whole class on suffix read, mutation, setter, this-call change, or unread field)", () => {
+    // 1. Positive: isolated `this.maxBytes = ...` with unchanged `this.getOpt(...)` and suffix `this.init()`
+    const posPairs = extractChangedCallables({
+      file: "src/transport.ts",
+      beforePath: "src/transport.ts",
+      afterPath: "src/transport.ts",
+      beforeText: `export class Transport {
+  private readonly maxBytes: number;
+  private readonly tag: string;
+  constructor(private readonly options: { maxBytes?: number; tag?: string }) {
+    this.tag = this.getOpt(this.options, "tag") ?? "default";
+    const raw = this.getOpt(this.options, "maxBytes");
+    this.maxBytes = raw == null ? 1024 : raw;
+    this.init();
+  }
+  private getOpt(o: any, k: string): any { return o?.[k]; }
+  private init(): void {}
+  public checkSize(n: number): boolean { return n <= this.maxBytes; }
+  public getTag(): string { return this.tag; }
+  public formatName(s: string): string { return s + "/reply"; }
+}`,
+      afterText: `export class Transport {
+  private readonly maxBytes: number;
+  private readonly tag: string;
+  constructor(private readonly options: { maxBytes?: number; tag?: string }) {
+    this.tag = this.getOpt(this.options, "tag") ?? "default";
+    this.maxBytes = parseLimit(this.getOpt(this.options, "maxBytes"), 1024);
+    this.init();
+  }
+  private getOpt(o: any, k: string): any { return o?.[k]; }
+  private init(): void {}
+  public checkSize(n: number): boolean { return n <= this.maxBytes; }
+  public getTag(): string { return this.tag; }
+  public formatName(s: string): string { return s + "/reply"; }
+}`,
+    });
+    const posNames = posPairs.map((p) => p.displayName).sort();
+    assert.deepEqual(posNames, ["Transport.checkSize"], `expected only Transport.checkSize, got ${JSON.stringify(posNames)}`);
+
+    // 2. Negative: suffix reads modified field `this.a` to compute `this.b` -> MUST taint `getB`
+    const suffixPairs = extractChangedCallables({
+      file: "src/suffix.ts",
+      beforePath: "src/suffix.ts",
+      afterPath: "src/suffix.ts",
+      beforeText: `export class Calc {
+  private a: number;
+  private b: number;
+  constructor() { this.a = 1; this.b = this.a + 1; }
+  public getA(): number { return this.a; }
+  public getB(): number { return this.b; }
+}`,
+      afterText: `export class Calc {
+  private a: number;
+  private b: number;
+  constructor() { this.a = 2; this.b = this.a + 1; }
+  public getA(): number { return this.a; }
+  public getB(): number { return this.b; }
+}`,
+    });
+    assert.ok(suffixPairs.some((p) => p.displayName === "Calc.getB"), "expected suffix-dependent Calc.getB to be retained");
+
+    // 3. Negative: constructor mutates another field (`this.items.push(1)`) -> MUST taint `getItems`
+    const mutPairs = extractChangedCallables({
+      file: "src/mut.ts",
+      beforePath: "src/mut.ts",
+      afterPath: "src/mut.ts",
+      beforeText: `export class Queue {
+  private items: number[] = [];
+  private len: number = 0;
+  constructor() { this.len = this.items.push(1); }
+  public getLen(): number { return this.len; }
+  public getItems(): number[] { return this.items; }
+}`,
+      afterText: `export class Queue {
+  private items: number[] = [];
+  private len: number = 0;
+  constructor() { this.len = this.items.push(2); }
+  public getLen(): number { return this.len; }
+  public getItems(): number[] { return this.items; }
+}`,
+    });
+    assert.ok(mutPairs.some((p) => p.displayName === "Queue.getItems"), "expected mutated-field Queue.getItems to be retained");
+
+    // 4. Negative: written field has a setter -> MUST taint all methods
+    const setterPairs = extractChangedCallables({
+      file: "src/setter.ts",
+      beforePath: "src/setter.ts",
+      afterPath: "src/setter.ts",
+      beforeText: `export class Box {
+  private _x = 0;
+  private y = 0;
+  set x(v: number) { this._x = v; this.y = v * 2; }
+  constructor() { this.x = 1; }
+  public getX(): number { return this._x; }
+  public getY(): number { return this.y; }
+}`,
+      afterText: `export class Box {
+  private _x = 0;
+  private y = 0;
+  set x(v: number) { this._x = v; this.y = v * 2; }
+  constructor() { this.x = 2; }
+  public getX(): number { return this._x; }
+  public getY(): number { return this.y; }
+}`,
+    });
+    assert.ok(setterPairs.some((p) => p.displayName === "Box.getY"), "expected setter-affected Box.getY to be retained");
+
+    // 5. Negative: constructor changes `this.<method>()` call -> MUST taint all methods
+    const callPairs = extractChangedCallables({
+      file: "src/thiscall.ts",
+      beforePath: "src/thiscall.ts",
+      afterPath: "src/thiscall.ts",
+      beforeText: `export class Svc {
+  private a = 0;
+  private b = 0;
+  constructor() { this.a = this.initA(); }
+  private initA(): number { this.b = 1; return 1; }
+  private initB(): number { this.b = 2; return 1; }
+  public getA(): number { return this.a; }
+  public getB(): number { return this.b; }
+}`,
+      afterText: `export class Svc {
+  private a = 0;
+  private b = 0;
+  constructor() { this.a = this.initB(); }
+  private initA(): number { this.b = 1; return 1; }
+  private initB(): number { this.b = 2; return 1; }
+  public getA(): number { return this.a; }
+  public getB(): number { return this.b; }
+}`,
+    });
+    assert.ok(callPairs.some((p) => p.displayName === "Svc.getB"), "expected this-call-changed Svc.getB to be retained");
+
+    // 6. Negative: constructor writes an unread field -> MUST NOT silently drop the diff
+    const unreadPairs = extractChangedCallables({
+      file: "src/unread.ts",
+      beforePath: "src/unread.ts",
+      afterPath: "src/unread.ts",
+      beforeText: `export class Holder {
+  public pubTag: string;
+  constructor() { this.pubTag = "a"; }
+  public ping(): number { return 1; }
+}`,
+      afterText: `export class Holder {
+  public pubTag: string;
+  constructor() { this.pubTag = "b"; }
+  public ping(): number { return 1; }
+}`,
+    });
+    assert.ok(unreadPairs.some((p) => p.displayName === "Holder.ping"), "expected unread constructor field edit to retain class methods");
+  });
+
+  // E2E: tsconfig paths (`@shared/*`), chained IndexedAccessType, closed-record Object.entries(),
+  // isObject runtime guard, and constructor drag narrowing all working together.
+  writeRel(
+    "tsconfig.json",
+    JSON.stringify({
+      compilerOptions: {
+        baseUrl: ".",
+        paths: {
+          "@shared/*": ["./src/shared/*"],
+        },
+      },
+    }),
+  );
+  writeRel(
+    "src/shared/guards.ts",
+    `export const isUndefined = (v: unknown): v is undefined => typeof v === "undefined";
+export const isNil = (v: unknown): v is null | undefined => isUndefined(v) || v === null;
+export const isObject = (v: unknown): v is object => !isNil(v) && typeof v === "object";
+`,
+  );
+  writeRel(
+    "src/shared/config.ts",
+    `export interface NetConfig {
+  settings: {
+    url?: string;
+    limits?: {
+      timeoutMs?: number;
+      maxRetries?: number;
+    };
+  };
+}
+`,
+  );
+  writeRel(
+    "src/shared/limit-helper.ts",
+    `import { isObject } from "@shared/guards";
+import type { NetConfig } from "@shared/config";
+
+const LIMIT_KEYS: Record<keyof NonNullable<NetConfig["settings"]["limits"]>, string> = {
+  timeoutMs: "net.timeout_ms",
+  maxRetries: "net.max_retries",
+};
+
+export function extractLimitMap(
+  limits: NetConfig["settings"]["limits"] | undefined,
+): Record<string, any> {
+  if (!isObject(limits)) {
+    return {};
+  }
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(limits)) {
+    const mapped = LIMIT_KEYS[k];
+    if (mapped !== undefined) {
+      out[mapped] = v;
+    }
+  }
+  return out;
+}
+`,
+  );
+  writeRel(
+    "src/net-adapter.ts",
+    `import { isObject } from "@shared/guards";
+import type { NetConfig } from "@shared/config";
+
+abstract class BaseAdapter {}
+
+export class NetAdapter extends BaseAdapter {
+  private readonly maxBytes: number;
+  constructor(private readonly settings: Required<NetConfig>["settings"]) {
+    super();
+    const raw = this.getSetting(this.settings, "url");
+    this.maxBytes = raw ? 2048 : 1024;
+  }
+  private getSetting(s: any, k: string): any { return s?.[k]; }
+  public checkSize(n: number): boolean { return n <= this.maxBytes; }
+  public formatTopic(t: string): string { return t && t.startsWith("group/") ? t.split("/").slice(2).join("/") : t; }
+  public getLimitOptions() {
+    if (!isObject(this.settings.limits)) {
+      return {};
+    }
+    const keys: Record<keyof NonNullable<NetConfig["settings"]["limits"]>, string> = {
+      timeoutMs: "net.timeout_ms",
+      maxRetries: "net.max_retries",
+    };
+    const out = {};
+    for (const [k, v] of Object.entries(this.settings.limits)) {
+      const mapped = keys[k];
+      if (mapped === undefined) {
+        continue;
+      }
+      out[mapped] = v;
+    }
+    return out;
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "pr19 e2e base");
+  const pr19Base = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/net-adapter.ts",
+    `import { extractLimitMap } from "@shared/limit-helper";
+import type { NetConfig } from "@shared/config";
+
+abstract class BaseAdapter {}
+
+export class NetAdapter extends BaseAdapter {
+  private readonly maxBytes: number;
+  constructor(private readonly settings: Required<NetConfig>["settings"]) {
+    super();
+    this.maxBytes = this.getSetting(this.settings, "url") ? 2048 : 1024;
+  }
+  private getSetting(s: any, k: string): any { return s?.[k]; }
+  public checkSize(n: number): boolean { return n <= this.maxBytes; }
+  public formatTopic(t: string): string { return t && t.startsWith("group/") ? t.split("/").slice(2).join("/") : t; }
+  public getLimitOptions() {
+    return extractLimitMap(this.settings.limits);
+  }
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "pr19 e2e clean refactor");
+  const pr19Clean = git("rev-parse", "HEAD");
+
+  await test("e2e: tsconfig paths + closed-record Object.entries + isObject + IndexedAccessType proves Lean-equiv (0 axioms) and narrows constructor drag", () => {
+    const res = runDiff([`${pr19Base}..${pr19Clean}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0, `unexpected semantic-change: ${JSON.stringify(report.entries.filter((e) => e.verdict === "semantic-change"))}`);
+
+    const limitEntry = report.entries.find((e) => e.displayName === "NetAdapter.getLimitOptions");
+    assert.ok(limitEntry, "expected NetAdapter.getLimitOptions entry");
+    assert.equal(limitEntry.verdict, "proven", `expected NetAdapter.getLimitOptions proven, got ${JSON.stringify(limitEntry)}`);
+    assert.equal(limitEntry.proofMethod, "lean");
+    assert.equal(limitEntry.customAxioms, 0);
+    assert.equal(limitEntry.fuzz.status, "passed");
+
+    // Constructor touched `this.maxBytes`, so `checkSize` MUST be included, while untouched `formatTopic` MUST NOT be dragged in.
+    assert.ok(report.entries.some((e) => e.displayName === "NetAdapter.checkSize"), "expected NetAdapter.checkSize to be included");
+    assert.equal(report.entries.some((e) => e.displayName === "NetAdapter.formatTopic"), false, "untouched NetAdapter.formatTopic must not be dragged in by constructor edit");
+  });
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

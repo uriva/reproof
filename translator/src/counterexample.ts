@@ -7,11 +7,12 @@
 //
 // Imports resolve to the real installed library code (libload.ts), the
 // same code the inference engine executes — never to reproof-side shims.
+import { isBuiltin } from "node:module";
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { desugarClasses } from "./desugar-classes.js";
-import { loadLibraryExports } from "./libload.js";
-import { isRelativeSpecifier, resolveRelativeTsFile, type VirtualFileReader } from "./resolve-types.js";
+import { ensureReflectMetadata, loadLibraryExports } from "./libload.js";
+import { resolveTsModuleFile, type VirtualFileReader } from "./resolve-types.js";
 import type { ParamMeta } from "./translate.js";
 import { isExceptType, isOptionType, sameLeanType, type LeanType } from "./types.js";
 
@@ -63,14 +64,16 @@ function loadModuleExports(
   const mod: { exports: Record<string, unknown> } = { exports: {} };
   cache.set(abs, mod.exports);
   const fromDir = dirname(abs);
+  ensureReflectMetadata(fromDir);
   const requireStub = (spec: string): unknown => {
-    if (isRelativeSpecifier(spec)) {
-      const hit = resolveRelativeTsFile([fromDir], spec, readFile);
-      if (hit) {
-        const cached = cache.get(hit.filePath);
-        if (cached) return cached;
-        return loadModuleExports(hit.text, hit.filePath, undefined, readFile, cache);
-      }
+    if (spec.startsWith("node:") || isBuiltin(spec)) {
+      return loadLibraryExports(spec, fromDir);
+    }
+    const hit = resolveTsModuleFile([fromDir], spec, readFile);
+    if (hit) {
+      const cached = cache.get(hit.filePath);
+      if (cached) return cached;
+      return loadModuleExports(hit.text, hit.filePath, undefined, readFile, cache);
     }
     return loadLibraryExports(spec, fromDir);
   };
