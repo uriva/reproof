@@ -3073,6 +3073,7 @@ export function translateSource(
         return typeContainsExcept(t.fst) || typeContainsExcept(t.snd);
       case "list":
       case "option":
+      case "nullish":
       case "async":
         return typeContainsExcept(t.elem);
       case "record":
@@ -3096,6 +3097,7 @@ export function translateSource(
         return typeContainsWorld(t.fst) || typeContainsWorld(t.snd);
       case "list":
       case "option":
+      case "nullish":
       case "async":
       case "except":
         return typeContainsWorld(t.elem);
@@ -3418,21 +3420,21 @@ export function translateSource(
 
   const coerceExpr = (expr: TypedExpr, target: LeanType, at: ts.Node, context: string): TypedExpr => {
     if (sameLeanType(expr.type, target)) return expr;
-    if (isNullLitType(expr.type)) {
-      if (isNullishType(target)) return { code: "TsNullish.nullVal", type: target };
-      if (isExceptType(target) && isNullishType(target.elem)) return { code: "(Except.ok TsNullish.nullVal)", type: target };
-      if (isWorldValType(target) && isNullishType(target.snd)) return { code: `(${WORLD_VAR}, TsNullish.nullVal)`, type: target };
-      if (isOptionType(target)) return { code: "none", type: target };
-      if (isExceptType(target) && isOptionType(target.elem)) return { code: "(Except.ok none)", type: target };
-      if (isWorldValType(target) && isOptionType(target.snd)) return { code: `(${WORLD_VAR}, none)`, type: target };
+    if (isNullishLitType(expr.type)) {
+      if (isNullishType(target)) return { code: expr.code, type: target };
+      if (isExceptType(target) && isNullishType(target.elem)) return { code: `(Except.ok ${expr.code})`, type: target };
+      if (isWorldValType(target) && isNullishType(target.snd)) return { code: `(${WORLD_VAR}, ${expr.code})`, type: target };
+      if (expr.code === "TsNullish.nullVal" || expr.code === "TsNullish.undefVal") {
+        if (isOptionType(target)) return { code: "none", type: target };
+        if (isExceptType(target) && isOptionType(target.elem)) return { code: "(Except.ok none)", type: target };
+        if (isWorldValType(target) && isOptionType(target.snd)) return { code: `(${WORLD_VAR}, none)`, type: target };
+      }
     }
-    if (isUndefLitType(expr.type)) {
-      if (isNullishType(target)) return { code: "TsNullish.undefVal", type: target };
-      if (isExceptType(target) && isNullishType(target.elem)) return { code: "(Except.ok TsNullish.undefVal)", type: target };
-      if (isWorldValType(target) && isNullishType(target.snd)) return { code: `(${WORLD_VAR}, TsNullish.undefVal)`, type: target };
-      if (isOptionType(target)) return { code: "none", type: target };
-      if (isExceptType(target) && isOptionType(target.elem)) return { code: "(Except.ok none)", type: target };
-      if (isWorldValType(target) && isOptionType(target.snd)) return { code: `(${WORLD_VAR}, none)`, type: target };
+    if (isExceptType(expr.type) && isNullishLitType(expr.type.elem) && isExceptType(target) && isNullishType(target.elem)) {
+      return { code: expr.code, type: target };
+    }
+    if (isWorldValType(expr.type) && isNullishLitType(expr.type.snd) && isWorldValType(target) && isNullishType(target.snd)) {
+      return { code: expr.code, type: target };
     }
     if (isNullishType(target)) {
       if (sameLeanType(expr.type, target.elem)) {
@@ -3547,6 +3549,34 @@ export function translateSource(
       return [coerceExpr(a, target, at, what), coerceExpr(b, target, at, what)];
     }
     if (isNullishLitType(b.type) && !isNullishLitType(a.type)) {
+      const [rb, ra] = unifyBranches(b, a, at, what);
+      return [ra, rb];
+    }
+    if (isExceptType(a.type) && isNullishLitType(a.type.elem) && isExceptType(b.type) && !isNullishLitType(b.type.elem)) {
+      const inner = b.type.elem;
+      const lifted = isNullishType(inner)
+        ? inner
+        : isOptionType(inner)
+        ? (b.undefOnly ? nullishType(inner.elem) : fail(at, `${what}: cannot infer nullable return type mixing 'null'/'undefined' with an Option value whose nullish kind is ambiguous (add an explicit return type annotation)`))
+        : nullishType(inner);
+      const exTarget = exceptType(lifted);
+      return [{ code: a.code, type: exTarget }, coerceExpr(b, exTarget, at, what)];
+    }
+    if (isExceptType(b.type) && isNullishLitType(b.type.elem) && isExceptType(a.type) && !isNullishLitType(a.type.elem)) {
+      const [rb, ra] = unifyBranches(b, a, at, what);
+      return [ra, rb];
+    }
+    if (isWorldValType(a.type) && isNullishLitType(a.type.snd) && !isNullishLitType(isWorldValType(b.type) ? b.type.snd : b.type)) {
+      const bInner = isWorldValType(b.type) ? b.type.snd : b.type;
+      const lifted = isNullishType(bInner)
+        ? bInner
+        : isOptionType(bInner)
+        ? (b.undefOnly ? nullishType(bInner.elem) : fail(at, `${what}: cannot infer nullable return type mixing 'null'/'undefined' with an Option value whose nullish kind is ambiguous (add an explicit return type annotation)`))
+        : nullishType(bInner);
+      const wTarget = worldValType(lifted);
+      return [{ code: a.code, type: wTarget }, coerceExpr(b, wTarget, at, what)];
+    }
+    if (isWorldValType(b.type) && isNullishLitType(b.type.snd) && !isNullishLitType(isWorldValType(a.type) ? a.type.snd : a.type)) {
       const [rb, ra] = unifyBranches(b, a, at, what);
       return [ra, rb];
     }
@@ -7874,7 +7904,7 @@ export function translateSource(
         if (t.kind === "opaque") return t.name === "any";
         if (t.kind === "prod") return typeHasAny(t.fst) || typeHasAny(t.snd);
         if (t.kind === "fun") return typeHasAny(t.dom) || typeHasAny(t.cod);
-        if (t.kind === "list" || t.kind === "option" || t.kind === "async" || t.kind === "except") return typeHasAny(t.elem);
+        if (t.kind === "list" || t.kind === "option" || t.kind === "nullish" || t.kind === "async" || t.kind === "except") return typeHasAny(t.elem);
         if (t.kind === "record") return t.fields.some((f) => typeHasAny(f.type));
         if (t.kind === "taggedUnion") return t.branches.some((b) => typeHasAny(b.payload));
         if (t.kind === "typeofUnion") return t.branches.some((b) => typeHasAny(b.type));

@@ -236,6 +236,7 @@ const cases = [
   { dir: "183-typeof-union-callable-host-reject", entry: "isObj", expect: 1 },
   { dir: "184-unannotated-null-vs-undef-return-refute", entry: "maybeLabel", expect: 2 },
   { dir: "185-exported-global-regex-reject", entry: "stripLetters", expect: 1 },
+  { dir: "186-nested-nullish-ternary-refute", entry: "pickTag", expect: 2 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
