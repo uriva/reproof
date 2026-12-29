@@ -2594,6 +2594,120 @@ export function caller(n: number): string { return JSON.stringify(pureCore(n)); 
         { file: "src/fnexpr.ts", name: "caller", displayName: "caller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
       ];
       assert.equal(computeCongruentUnchangedCallers(fnExprFiles, fnExprEntries, tmpDir).size, 0, "const function-expr -> arrow change must block congruence");
+
+      // 13. Negative: unproven class member blocks callers via `new Base()` AND via subclass `Sub extends Base`.
+      const inheritBefore = `function pureCore(x: number): number { return x + 1; }
+class Base {
+  bad(x: number): number { return x + 2; }
+}
+export function instCaller(x: number): string { return JSON.stringify(pureCore(x) + new Base().bad(x)); }
+export class Sub extends Base {
+  good(x: number): number { return x + 1; }
+  subCaller(x: number): string { return JSON.stringify(this.good(x) + this.bad(x)); }
+}
+`;
+      const inheritAfter = `function pureCore(x: number): number { return 1 + x; }
+class Base {
+  bad(x: number): number { return x + 3; }
+}
+export function instCaller(x: number): string { return JSON.stringify(pureCore(x) + new Base().bad(x)); }
+export class Sub extends Base {
+  good(x: number): number { return 1 + x; }
+  subCaller(x: number): string { return JSON.stringify(this.good(x) + this.bad(x)); }
+}
+`;
+      const inheritFiles = [{ status: "M", beforePath: "src/inh.ts", afterPath: "src/inh.ts", beforeText: inheritBefore, afterText: inheritAfter }];
+      const inheritEntries = [
+        { file: "src/inh.ts", name: "pureCore", displayName: "pureCore", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/inh.ts", name: "Base__bad", displayName: "Base.bad", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/inh.ts", name: "instCaller", displayName: "instCaller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/inh.ts", name: "Sub__good", displayName: "Sub.good", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/inh.ts", name: "Sub__subCaller", displayName: "Sub.subCaller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      const inheritCong = computeCongruentUnchangedCallers(inheritFiles, inheritEntries, tmpDir);
+      assert.equal(inheritCong.has("src/inh.ts::instCaller"), false, "caller instantiating class with unproven member must NOT be congruent");
+      assert.equal(inheritCong.has("src/inh.ts::Sub__subCaller"), false, "subclass method inheriting from class with unproven member must NOT be congruent");
+
+      // 14. Negative: impure class static field initializer and computed member name block congruence (added OR referencing unproven helper).
+      const staticAddedAfter = `${cleanAfter}class Evil { static boom = Date.now(); }\n`;
+      const staticAddedFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: staticAddedAfter }];
+      assert.equal(computeCongruentUnchangedCallers(staticAddedFiles, entries, tmpDir).size, 0, "added class with impure static field must block congruence");
+
+      const staticRefBefore = `function goodFn(x: number): number { return x + 1; }
+function badFn(): number { return 1; }
+class Boot { static x = badFn(); }
+export function caller(x: number): string { return JSON.stringify(goodFn(x)); }
+`;
+      const staticRefAfter = `function goodFn(x: number): number { return 1 + x; }
+function badFn(): number { return 2; }
+class Boot { static x = badFn(); }
+export function caller(x: number): string { return JSON.stringify(goodFn(x)); }
+`;
+      const staticRefFiles = [{ status: "M", beforePath: "src/st.ts", afterPath: "src/st.ts", beforeText: staticRefBefore, afterText: staticRefAfter }];
+      const staticRefEntries = [
+        { file: "src/st.ts", name: "goodFn", displayName: "goodFn", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/st.ts", name: "badFn", displayName: "badFn", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/st.ts", name: "caller", displayName: "caller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      assert.equal(computeCongruentUnchangedCallers(staticRefFiles, staticRefEntries, tmpDir).size, 0, "unchanged class static field calling unproven helper must block congruence");
+
+      const compNameAfter = `${cleanAfter}class Comp { [Date.now()]() { return 1; } }\n`;
+      const compNameFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: compNameAfter }];
+      assert.equal(computeCongruentUnchangedCallers(compNameFiles, entries, tmpDir).size, 0, "added class with impure computed member name must block congruence");
+
+      // 15. Negative: cross-file target switch (deleted ext.ts falling back to ext/index.ts), barrel re-export of modified file, and unresolved alias in multi-file diff all block congruence.
+      mkdirSync(join(tmpDir, "src", "ext"), { recursive: true });
+      writeFileSync(join(tmpDir, "src", "ext", "index.ts"), `export function extA(n: number): number { return n + 99; }\n`);
+      const switchFiles = [
+        files[0],
+        { status: "D", beforePath: "src/ext.ts", afterPath: "src/ext.ts", beforeText: `export function extA(n: number): number { return n; }\n`, afterText: null },
+      ];
+      assert.equal(computeCongruentUnchangedCallers(switchFiles, entries, tmpDir).has("src/mod.ts::callerOuter"), false, "import resolution switch (deleted ext.ts -> ext/index.ts) must block congruence");
+
+      writeFileSync(join(tmpDir, "src", "barrel.ts"), `export { leaf } from "./leaf";\n`);
+      const barrelModBefore = `import { leaf } from "./barrel";
+function pureCore(n: number): number { return n + 1; }
+export function callerOuter(n: number): string { return JSON.stringify(pureCore(n) + leaf(n)); }
+`;
+      const barrelModAfter = `import { leaf } from "./barrel";
+function pureCore(n: number): number { return 1 + n; }
+export function callerOuter(n: number): string { return JSON.stringify(pureCore(n) + leaf(n)); }
+`;
+      const barrelFiles = [
+        { status: "M", beforePath: "src/bmod.ts", afterPath: "src/bmod.ts", beforeText: barrelModBefore, afterText: barrelModAfter },
+        { status: "M", beforePath: "src/leaf.ts", afterPath: "src/leaf.ts", beforeText: `export function leaf(n: number): number { return n; }\n`, afterText: `export function leaf(n: number): number { return n + 99; }\n` },
+      ];
+      const barrelEntries = [
+        { file: "src/bmod.ts", name: "pureCore", displayName: "pureCore", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/bmod.ts", name: "callerOuter", displayName: "callerOuter", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/leaf.ts", name: "leaf", displayName: "leaf", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      assert.equal(computeCongruentUnchangedCallers(barrelFiles, barrelEntries, tmpDir).has("src/bmod.ts::callerOuter"), false, "import through unchanged barrel to modified file must block congruence");
+
+      const aliasModBefore = `import { extA } from "@/ext";
+function pureCore(n: number): number { return n + 1; }
+export function callerOuter(n: number): string { return JSON.stringify(pureCore(n) + extA(n)); }
+`;
+      const aliasModAfter = `import { extA } from "@/ext";
+function pureCore(n: number): number { return 1 + n; }
+export function callerOuter(n: number): string { return JSON.stringify(pureCore(n) + extA(n)); }
+`;
+      const aliasFiles = [
+        { status: "M", beforePath: "src/amod.ts", afterPath: "src/amod.ts", beforeText: aliasModBefore, afterText: aliasModAfter },
+        { status: "M", beforePath: "src/other.ts", afterPath: "src/other.ts", beforeText: `export const x = 1;\n`, afterText: `export const x = 2;\n` },
+      ];
+      const aliasEntries = [
+        { file: "src/amod.ts", name: "pureCore", displayName: "pureCore", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/amod.ts", name: "callerOuter", displayName: "callerOuter", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      assert.equal(computeCongruentUnchangedCallers(aliasFiles, aliasEntries, tmpDir).has("src/amod.ts::callerOuter"), false, "unresolved non-external alias in multi-file diff must fail closed");
+
+      // 16. Negative: local `export { ... }` and `export const` surface changes block congruence.
+      const localExpFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: `${cleanAfter}export { SCALE };\n` }];
+      assert.equal(computeCongruentUnchangedCallers(localExpFiles, entries, tmpDir).size, 0, "added local `export { SCALE }` must block congruence");
+
+      const expConstFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: cleanAfter.replace("const SCALE = 2;", "export const SCALE = 2;") }];
+      assert.equal(computeCongruentUnchangedCallers(expConstFiles, entries, tmpDir).size, 0, "changing `const` to `export const` must block congruence");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
