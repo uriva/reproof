@@ -321,6 +321,18 @@ function isThrownOutcome(v: unknown): v is ThrownOutcome {
   return v !== null && typeof v === "object" && (v as { __reproofThrown?: unknown }).__reproofThrown === true;
 }
 
+function isErrorObject(v: unknown): v is { name: string; message: string } {
+  if (v instanceof Error) return true;
+  if (v === null || typeof v !== "object") return false;
+  if (Object.prototype.toString.call(v) === "[object Error]") return true;
+  const rec = v as { name?: unknown; message?: unknown; stack?: unknown };
+  return (
+    typeof rec.name === "string" &&
+    typeof rec.message === "string" &&
+    typeof rec.stack === "string"
+  );
+}
+
 function tagFn<F extends (...args: unknown[]) => unknown>(label: string, fn: F): F {
   (fn as F & { __reproofLabel?: string }).__reproofLabel = label;
   return fn;
@@ -382,14 +394,14 @@ function sameLeanType(a: LeanType, b: LeanType): boolean {
 function formatCxValue(v: unknown): string {
   if (isThrownOutcome(v)) {
     const err = v.error;
-    if (err instanceof Error) return `throws ${err.name}: ${err.message}`;
+    if (isErrorObject(err)) return `throws ${err.name}: ${err.message}`;
     return `throws ${formatCxValue(err)}`;
   }
   if (typeof v === "function") {
     const lbl = (v as { __reproofLabel?: string }).__reproofLabel;
     return lbl ?? "[Function]";
   }
-  if (v instanceof Error) return `${v.name}(${JSON.stringify(v.message)})`;
+  if (isErrorObject(v)) return `${v.name}(${JSON.stringify(v.message)})`;
   if (typeof v === "string" || Array.isArray(v)) return JSON.stringify(v);
   if (v !== null && typeof v === "object") {
     const entries = Object.entries(v as Record<string, unknown>).map(([k, val]) => `${k}: ${formatCxValue(val)}`);
@@ -520,14 +532,16 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
 function valuesEqual(a: unknown, b: unknown): boolean {
   if (isThrownOutcome(a) || isThrownOutcome(b)) {
     if (!isThrownOutcome(a) || !isThrownOutcome(b)) return false;
-    if (a.error instanceof Error && b.error instanceof Error) {
+    if (isErrorObject(a.error) || isErrorObject(b.error)) {
+      if (!isErrorObject(a.error) || !isErrorObject(b.error)) return false;
       return a.error.name === b.error.name && a.error.message === b.error.message;
     }
     return valuesEqual(a.error, b.error);
   }
   if (a === b) return true;
   if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
-  if (a instanceof Error && b instanceof Error) {
+  if (isErrorObject(a) || isErrorObject(b)) {
+    if (!isErrorObject(a) || !isErrorObject(b)) return false;
     return a.name === b.name && a.message === b.message;
   }
   if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
@@ -565,7 +579,7 @@ function serializeCxValue(v: unknown, depth = 0): unknown {
   if (isThrownOutcome(v)) {
     return { __reproofVal: "Thrown", error: serializeCxValue(v.error, depth + 1) };
   }
-  if (v instanceof Error) {
+  if (isErrorObject(v)) {
     return { __reproofVal: "Error", name: v.name, message: v.message };
   }
   if (Array.isArray(v)) {
@@ -648,7 +662,7 @@ function runCounterexampleJob(host: SandboxHostBridge, job: CounterexampleSandbo
       },
     };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: isErrorObject(e) ? e.message : String(e) };
   } finally {
     sbA.cleanup();
     sbB.cleanup();
@@ -1363,7 +1377,7 @@ async function runFuzzJob(host: SandboxHostBridge, job: FuzzSandboxJob): Promise
       modA = loadBundleInVm(host, job.beforeBundle, sbA.ctx);
       modB = loadBundleInVm(host, job.afterBundle, sbB.ctx);
     } catch (e) {
-      return { ok: false, tried: 0, error: `failed to load modules: ${e instanceof Error ? e.message : String(e)}` };
+      return { ok: false, tried: 0, error: `failed to load modules: ${isErrorObject(e) ? e.message : String(e)}` };
     }
     const fnA = modA[job.entry];
     const fnB = modB[job.afterEntry];
