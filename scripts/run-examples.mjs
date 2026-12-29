@@ -210,6 +210,15 @@ const cases = [
   { dir: "157-mutated-export-let-reject", entry: "withinLimit", expect: 1 },
   { dir: "158-invalid-generic-constraint-reject", entry: "badConstraintCall", expect: 1 },
   { dir: "159-constrained-generic-primitive-truthiness-reject", entry: "isPresent", expect: 1 },
+  { dir: "160-imported-helper-world-abstract-equiv", entry: "formatTaskNotice", expect: 0 },
+  { dir: "161-imported-helper-modified-dep-reject", entry: "tagItem", expect: 1 },
+  { dir: "162-imported-helper-reorder-reject", entry: "combineStamps", expect: 3 },
+  { dir: "163-imported-helper-drop-call-reject", entry: "passthrough", expect: 1 },
+  { dir: "164-map-index-and-optional-chain-equiv", entry: "renderChoices", expect: 0 },
+  { dir: "165-map-three-arg-reject", entry: "tagWithLength", expect: 1 },
+  { dir: "166-any-dynamic-index-and-literal-split-equiv", entry: "resolveNode", expect: 0 },
+  { dir: "167-any-dynamic-index-reorder-reject", entry: "readTwoKeys", expect: 2 },
+  { dir: "168-regex-split-metachar-flag-capture-reject", entry: "splitTokens", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

@@ -165,15 +165,24 @@ export function provePair(
   const o = oldUnit.entry;
   const n = newUnit.entry;
   const sigOf = (params: { type: LeanType }[], ret: LeanType) => `(${params.map((p) => leanTypeCode(p.type)).join(", ")}) => ${leanTypeCode(ret)}`;
+  const isWorldOpaque = (t: LeanType): boolean => typeof t !== "string" && t.kind === "opaque" && t.name === "TsWorld";
+  const unwrapWorldRet = (t: LeanType): LeanType =>
+    typeof t !== "string" && t.kind === "prod" && isWorldOpaque(t.fst) ? t.snd : t;
+  const stripWorldParam = <T extends { leanName: string; type: LeanType }>(ps: T[]): T[] =>
+    ps.filter((p) => !(p.leanName === "tsWorld_st" && isWorldOpaque(p.type)));
+  const oUserParams = stripWorldParam(o.params);
+  const nUserParams = stripWorldParam(n.params);
+  const oUserRet = unwrapWorldRet(o.returnType);
+  const nUserRet = unwrapWorldRet(n.returnType);
   if (
-    o.params.length !== n.params.length ||
-    o.params.some((p, i) => !sameLeanType(p.type, n.params[i]!.type)) ||
-    !sameLeanType(o.returnType, n.returnType)
+    oUserParams.length !== nUserParams.length ||
+    oUserParams.some((p, i) => !sameLeanType(p.type, nUserParams[i]!.type)) ||
+    !sameLeanType(oUserRet, nUserRet)
   ) {
     return {
       verdict: "refuted",
       detail:
-        `the signature of '${entry}' changed\n  before: ${sigOf(o.params, o.returnType)}\n  after:  ${sigOf(n.params, n.returnType)}`,
+        `the signature of '${entry}' changed\n  before: ${sigOf(oUserParams, oUserRet)}\n  after:  ${sigOf(nUserParams, nUserRet)}`,
       oldUnit,
       newUnit,
     };
@@ -184,13 +193,17 @@ export function provePair(
   const sameAbstracts =
     oAbs.length === nAbs.length &&
     oAbs.every((p, i) => p.leanName === nAbs[i]!.leanName && sameLeanType(p.type, nAbs[i]!.type));
-  if (!sameAbstracts) {
+  const sameWorldShape =
+    o.params.length === n.params.length &&
+    o.params.every((p, i) => sameLeanType(p.type, n.params[i]!.type)) &&
+    sameLeanType(o.returnType, n.returnType);
+  if (!sameAbstracts || !sameWorldShape) {
     const oNames = oAbs.map((p) => p.leanName).join(", ") || "none";
     const nNames = nAbs.map((p) => p.leanName).join(", ") || "none";
     return {
       verdict: "unsupported",
       detail:
-        `opaque truthiness/cast assumptions differ between before (${oNames}) and after (${nNames}); cannot soundly compare without knowing the runtime type`,
+        `opaque/world-threaded assumptions differ between before (${oNames}) and after (${nNames}); cannot soundly prove equivalence`,
       oldUnit,
       newUnit,
     };
