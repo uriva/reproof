@@ -212,48 +212,62 @@ function splitPkgExtendsSpec(spec: string): { pkgName: string; subpath: string }
   return { pkgName: parts[0]!, subpath: parts.slice(1).join("/") };
 }
 
-function pickJsonExportTarget(val: unknown): string | undefined {
-  if (typeof val === "string" && val.length > 0) return val;
+const EXTENDS_EXPORT_CONDITIONS = new Set(["node", "import", "require", "default"]);
+
+function pickJsonExportTarget(val: unknown): { blocked: boolean; target?: string } {
+  if (val === null) return { blocked: true };
+  if (typeof val === "string") {
+    return val.length > 0 ? { blocked: false, target: val } : { blocked: true };
+  }
   if (Array.isArray(val)) {
     for (const item of val) {
       const hit = pickJsonExportTarget(item);
-      if (hit) return hit;
+      if (hit.target) return hit;
     }
-    return undefined;
+    return { blocked: true };
   }
   if (val && typeof val === "object") {
     const obj = val as Record<string, unknown>;
-    for (const cond of ["default", "import", "require", "node"]) {
-      if (Object.prototype.hasOwnProperty.call(obj, cond)) {
-        const hit = pickJsonExportTarget(obj[cond]);
-        if (hit) return hit;
-      }
+    // Follow Node.js conditional exports key-order semantics: the first matching
+    // active condition decides (and `null` immediately fails closed without fallback).
+    for (const cond of Object.keys(obj)) {
+      if (!EXTENDS_EXPORT_CONDITIONS.has(cond)) continue;
+      const sub = obj[cond];
+      if (sub === null) return { blocked: true };
+      const hit = pickJsonExportTarget(sub);
+      if (hit.blocked || hit.target) return hit;
     }
   }
-  return undefined;
+  return { blocked: false };
 }
 
 function resolvePkgExportTargetForExtends(
   exportsField: unknown,
   expKey: string,
-): { matched: boolean; targetRel?: string } {
-  if (exportsField === null) return { matched: true };
+): { matched: boolean; blocked: boolean; targetRel?: string } {
+  if (exportsField === null) return { matched: true, blocked: true };
   if (typeof exportsField === "string") {
-    return expKey === "." ? { matched: true, targetRel: exportsField } : { matched: false };
+    return expKey === "." ? { matched: true, blocked: false, targetRel: exportsField } : { matched: false, blocked: false };
   }
   if (Array.isArray(exportsField)) {
-    return expKey === "." ? { matched: true, targetRel: pickJsonExportTarget(exportsField) } : { matched: false };
+    if (expKey !== ".") return { matched: false, blocked: false };
+    const hit = pickJsonExportTarget(exportsField);
+    return { matched: true, blocked: hit.blocked, targetRel: hit.target };
   }
-  if (!exportsField || typeof exportsField !== "object") return { matched: false };
+  if (!exportsField || typeof exportsField !== "object") return { matched: false, blocked: false };
   const expMap = exportsField as Record<string, unknown>;
   const keys = Object.keys(expMap);
   const isSubpathMap = keys.some((k) => k === "." || k.startsWith("./"));
   if (!isSubpathMap) {
-    return expKey === "." ? { matched: true, targetRel: pickJsonExportTarget(expMap) } : { matched: false };
+    if (expKey !== ".") return { matched: false, blocked: false };
+    const hit = pickJsonExportTarget(expMap);
+    return { matched: true, blocked: hit.blocked, targetRel: hit.target };
   }
   if (Object.prototype.hasOwnProperty.call(expMap, expKey)) {
     const val = expMap[expKey];
-    return { matched: true, targetRel: val === null ? undefined : pickJsonExportTarget(val) };
+    if (val === null) return { matched: true, blocked: true };
+    const hit = pickJsonExportTarget(val);
+    return { matched: true, blocked: hit.blocked, targetRel: hit.target };
   }
   const wildcardHits: Array<{ prefixLen: number; suffixLen: number; matched: string; val: unknown }> = [];
   for (const [pat, val] of Object.entries(expMap)) {
@@ -270,12 +284,16 @@ function resolvePkgExportTargetForExtends(
       });
     }
   }
-  if (wildcardHits.length === 0) return { matched: false };
+  if (wildcardHits.length === 0) return { matched: false, blocked: false };
   wildcardHits.sort((a, b) => b.prefixLen - a.prefixLen || b.suffixLen - a.suffixLen);
   const best = wildcardHits[0]!;
-  if (best.val === null) return { matched: true };
-  const raw = pickJsonExportTarget(best.val);
-  return { matched: true, targetRel: raw ? raw.replace(/\*/g, best.matched) : undefined };
+  if (best.val === null) return { matched: true, blocked: true };
+  const hit = pickJsonExportTarget(best.val);
+  return {
+    matched: true,
+    blocked: hit.blocked,
+    targetRel: !hit.blocked && hit.target ? hit.target.replace(/\*/g, best.matched) : undefined,
+  };
 }
 
 function resolveExtendsPath(
@@ -303,39 +321,58 @@ function resolveExtendsPath(
   for (;;) {
     if (!isPathWithinRoot(workspaceRoot, dir)) break;
     const pkgDir = join(dir, "node_modules", parsedPkg.pkgName);
-    const pjText = readDiskTsFile(join(pkgDir, "package.json"));
-    let blockedByExports = false;
-    if (pjText !== null) {
+    const pjPath = join(pkgDir, "package.json");
+    let hasPkgJson = false;
+    try {
+      hasPkgJson = lstatSync(pjPath).isFile() || lstatSync(pjPath).isSymbolicLink();
+    } catch {
+      hasPkgJson = false;
+    }
+    if (hasPkgJson) {
+      // Nearest installed package shadows ancestor `node_modules` copies: once `package.json`
+      // exists here, resolve strictly within this package or fail closed (never walk upward
+      // and never fall back to raw file access on blocked `exports` or malformed JSON).
+      if (!isPathWithinRoot(workspaceRoot, pkgDir) || !isPathWithinRoot(workspaceRoot, pjPath)) {
+        return undefined;
+      }
+      const pjText = readDiskTsFile(pjPath);
+      if (pjText === null) return undefined;
+      let pj: Record<string, unknown>;
       try {
-        const pj = JSON.parse(pjText) as Record<string, unknown>;
-        const expKey = parsedPkg.subpath ? `./${parsedPkg.subpath}` : ".";
-        if (Object.prototype.hasOwnProperty.call(pj, "exports") && pj.exports !== undefined) {
-          // Node.js `exports` encapsulation: once `exports` is declared, fail closed if
-          // the subpath is unexported or explicitly mapped to `null` (no fallback to `main` or raw files).
-          blockedByExports = true;
-          const res = resolvePkgExportTargetForExtends(pj.exports, expKey);
-          if (res.matched && res.targetRel) {
-            const cand = resolve(pkgDir, res.targetRel);
-            if (isPathWithinRoot(pkgDir, cand) && isPathWithinRoot(workspaceRoot, cand) && readDiskTsFile(cand) !== null) {
-              return { path: cand, fromNodeModules: true };
-            }
-          }
-        } else if (!parsedPkg.subpath && typeof pj.main === "string" && pj.main) {
-          const cand = resolve(pkgDir, pj.main);
+        const parsed = JSON.parse(pjText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+        pj = parsed as Record<string, unknown>;
+      } catch {
+        return undefined;
+      }
+      const expKey = parsedPkg.subpath ? `./${parsedPkg.subpath}` : ".";
+      if (Object.prototype.hasOwnProperty.call(pj, "exports") && pj.exports !== undefined) {
+        const res = resolvePkgExportTargetForExtends(pj.exports, expKey);
+        if (res.matched && !res.blocked && res.targetRel) {
+          const cand = resolve(pkgDir, res.targetRel);
           if (isPathWithinRoot(pkgDir, cand) && isPathWithinRoot(workspaceRoot, cand) && readDiskTsFile(cand) !== null) {
             return { path: cand, fromNodeModules: true };
           }
         }
-      } catch {
-        // ignore malformed package.json
+        return undefined;
       }
-    }
-    if (!blockedByExports) {
+      if (!parsedPkg.subpath && typeof pj.main === "string" && pj.main) {
+        const cand = resolve(pkgDir, pj.main);
+        if (isPathWithinRoot(pkgDir, cand) && isPathWithinRoot(workspaceRoot, cand) && readDiskTsFile(cand) !== null) {
+          return { path: cand, fromNodeModules: true };
+        }
+      }
       const base = join(dir, "node_modules", extSpec);
       for (const cand of [base, `${base}.json`, join(base, "tsconfig.json")]) {
         if (!isPathWithinRoot(pkgDir, cand) || !isPathWithinRoot(workspaceRoot, cand)) continue;
         if (readDiskTsFile(cand) !== null) return { path: cand, fromNodeModules: true };
       }
+      return undefined;
+    }
+    const base = join(dir, "node_modules", extSpec);
+    for (const cand of [base, `${base}.json`, join(base, "tsconfig.json")]) {
+      if (!isPathWithinRoot(pkgDir, cand) || !isPathWithinRoot(workspaceRoot, cand)) continue;
+      if (readDiskTsFile(cand) !== null) return { path: cand, fromNodeModules: true };
     }
     if (dir === workspaceRoot) break;
     const parent = dirname(dir);

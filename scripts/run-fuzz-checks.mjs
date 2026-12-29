@@ -2369,6 +2369,68 @@ export function tierScore(t: SharedTier, f: LocalFlag): number {
     2,
     "[this]",
   );
+
+  // 61. Wave 4B #598 fix 1a: Direct class readonly instance field initializer change MUST fail closed (never false exit 0)
+  check(
+    "direct-class-readonly-field-init-changed-blocked",
+    `export class ScaleCfg {
+      readonly [Symbol.toStringTag] = "ScaleCfg";
+      readonly factor = 2;
+      scale(x: number): number { return x * this.factor; }
+    }`,
+    `export class ScaleCfg {
+      readonly [Symbol.toStringTag] = "ScaleCfg";
+      readonly factor = 3;
+      scale(x: number): number { return x * this.factor; }
+    }`,
+    "ScaleCfg__scale",
+    1,
+    "instance field initializers changed",
+  );
+
+  // 62. Wave 4B #598 fix 1b: Direct class mutable instance field initializer change MUST fail closed
+  check(
+    "direct-class-mutable-field-init-changed-blocked",
+    `export class MutCfg {
+      readonly [Symbol.toStringTag] = "MutCfg";
+      factor = 2;
+      scale(x: number): number { return x * this.factor; }
+    }`,
+    `export class MutCfg {
+      readonly [Symbol.toStringTag] = "MutCfg";
+      factor = 3;
+      scale(x: number): number { return x * this.factor; }
+    }`,
+    "MutCfg__scale",
+    1,
+    "instance field initializers changed",
+  );
+
+  // 63. Wave 4B #598 fix 1c: Direct class ctor short-circuit `&&` conditional assignment MUST fail closed
+  check(
+    "direct-class-ctor-short-circuit-invariant-blocked",
+    `export class ShortCtor {
+      readonly [Symbol.toStringTag] = "ShortCtor";
+      private val: number;
+      constructor(x: number, enabled: boolean) {
+        this.val = 1;
+        enabled && (this.val = x);
+      }
+      read(): number { return this.val; }
+    }`,
+    `export class ShortCtor {
+      readonly [Symbol.toStringTag] = "ShortCtor";
+      private val: number;
+      constructor(x: number, enabled: boolean) {
+        this.val = 1;
+        enabled && (this.val = x);
+      }
+      read(): number { return this.val + 0; }
+    }`,
+    "ShortCtor__read",
+    1,
+    "constructor enforces invariants",
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

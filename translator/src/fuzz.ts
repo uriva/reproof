@@ -831,6 +831,15 @@ function isTrivialFieldInitExpr(expr: ts.Expression, ctorParamNames: ReadonlySet
   return { ok: false };
 }
 
+function scanCodeTokens(text: string): string {
+  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+  const toks: string[] = [];
+  while (scanner.scan() !== ts.SyntaxKind.EndOfFileToken) {
+    toks.push(scanner.getTokenText());
+  }
+  return toks.join(" ");
+}
+
 interface DirectClassAnalysis {
   kind: "instance" | "static" | "getter";
   className: string;
@@ -839,6 +848,7 @@ interface DirectClassAnalysis {
   isCurried: boolean;
   receiverFields: Array<{ name: string; hint: ParamHint }>;
   ctorTokenSig: string;
+  fieldDeclsSig: string;
 }
 
 function analyzeDirectClassMember(
@@ -1160,6 +1170,16 @@ function analyzeDirectClassMember(
         }
         if (
           ts.isBinaryExpression(n) &&
+          (n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+            n.operatorToken.kind === ts.SyntaxKind.BarBarToken ||
+            n.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+        ) {
+          walkCtor(n.left, inControlFlow);
+          walkCtor(n.right, true);
+          return;
+        }
+        if (
+          ts.isBinaryExpression(n) &&
           n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
           n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
           ts.isPropertyAccessExpression(n.left) &&
@@ -1300,9 +1320,36 @@ function analyzeDirectClassMember(
     return p.questionToken || p.initializer ? { ...h, nullable: true } : h;
   });
 
-  const ctorTokenSig = ctorDecl
-    ? ctorDecl.getText(sf).replace(/\s+/g, " ").trim()
-    : "";
+  const ctorTokenSig = ctorDecl ? scanCodeTokens(ctorDecl.getText(sf)) : "";
+
+  const fieldDeclSigs: string[] = [];
+  for (const m of clsDecl.members) {
+    if (ts.isPropertyDeclaration(m) && !hasMod(m, ts.SyntaxKind.StaticKeyword)) {
+      const nameTok = scanCodeTokens(m.name.getText(sf));
+      const runtimeMods = (ts.getModifiers(m) ?? [])
+        .map((mod) => mod.getText(sf))
+        .filter((k) => k === "readonly" || k === "accessor" || k === "override")
+        .sort()
+        .join(" ");
+      const initTok = m.initializer ? scanCodeTokens(m.initializer.getText(sf)) : "";
+      fieldDeclSigs.push(`prop:${runtimeMods}|${nameTok}${m.questionToken ? "?" : ""}=${initTok}`);
+    }
+  }
+  if (ctorDecl) {
+    for (const p of ctorDecl.parameters) {
+      const isParamProp =
+        hasMod(p, ts.SyntaxKind.PrivateKeyword) ||
+        hasMod(p, ts.SyntaxKind.PublicKeyword) ||
+        hasMod(p, ts.SyntaxKind.ProtectedKeyword) ||
+        hasMod(p, ts.SyntaxKind.ReadonlyKeyword);
+      if (isParamProp && ts.isIdentifier(p.name)) {
+        const initTok = p.initializer ? scanCodeTokens(p.initializer.getText(sf)) : "";
+        fieldDeclSigs.push(`param:${hasMod(p, ts.SyntaxKind.ReadonlyKeyword) ? "readonly" : ""}|${p.name.text}${p.questionToken ? "?" : ""}=${initTok}`);
+      }
+    }
+  }
+  fieldDeclSigs.sort();
+  const fieldDeclsSig = fieldDeclSigs.join("\n");
 
   return {
     ok: true,
@@ -1314,6 +1361,7 @@ function analyzeDirectClassMember(
       isCurried,
       receiverFields,
       ctorTokenSig,
+      fieldDeclsSig,
     },
   };
 }
@@ -1328,6 +1376,9 @@ function hintShapeSig(h: ParamHint): string {
     if (h.tupleHints) return `tuple[${h.tupleHints.map(hintShapeSig).join(",")}]`;
     if (h.elemHint) return `array<${hintShapeSig(h.elemHint)}>`;
     return "array";
+  }
+  if (h.kind === "literal-union") {
+    return `lit(${(h.literals ?? []).map((v) => JSON.stringify(v)).join("|")})`;
   }
   return h.kind;
 }
@@ -1389,6 +1440,13 @@ export async function fuzzSourcePair(
           ok: false,
           tried: 0,
           error: `file does not expose function '${entry}' (direct class invocation blocked: constructor changed between before and after)`,
+        };
+      }
+      if (a.fieldDeclsSig !== b.fieldDeclsSig) {
+        return {
+          ok: false,
+          tried: 0,
+          error: `file does not expose function '${entry}' (direct class invocation blocked: instance field initializers changed between before and after)`,
         };
       }
       const layoutA = hintShapeSig({ kind: "record", fields: a.receiverFields });

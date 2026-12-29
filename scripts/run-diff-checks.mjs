@@ -4693,6 +4693,83 @@ export function computeSum(x: number): number {
       );
       const blockedTargets = resolveTsConfigPathTargets(join(wsRoot, "packages", "pkg-blocked", "src"), "@blocked/x");
       assert.equal(blockedTargets.pathTargets.length, 0, "null-blocked package exports subpath in extends must fail closed without disk fallback");
+
+      // 7. Wave 4B #598 fix 3: null-blocked conditional exports (both key orders) & inner node_modules shadowing + malformed package.json
+      mkdirSync(join(wsRoot, "node_modules", "cond-pkg"), { recursive: true });
+      writeFileSync(
+        join(wsRoot, "node_modules", "cond-pkg", "package.json"),
+        JSON.stringify({
+          name: "cond-pkg",
+          exports: {
+            "./default-null": { default: null, node: "./leaked.json" },
+            "./node-null": { node: null, default: "./leaked.json" },
+          },
+        }),
+      );
+      writeFileSync(
+        join(wsRoot, "node_modules", "cond-pkg", "leaked.json"),
+        JSON.stringify({ compilerOptions: { paths: { "@condleak/*": ["${configDir}/src/*"] } } }),
+      );
+      mkdirSync(join(wsRoot, "packages", "pkg-cond1", "src"), { recursive: true });
+      writeFileSync(join(wsRoot, "packages", "pkg-cond1", "tsconfig.json"), JSON.stringify({ extends: "cond-pkg/default-null" }));
+      assert.equal(
+        resolveTsConfigPathTargets(join(wsRoot, "packages", "pkg-cond1", "src"), "@condleak/x").pathTargets.length,
+        0,
+        "default:null must fail closed without falling through to node",
+      );
+      mkdirSync(join(wsRoot, "packages", "pkg-cond2", "src"), { recursive: true });
+      writeFileSync(join(wsRoot, "packages", "pkg-cond2", "tsconfig.json"), JSON.stringify({ extends: "cond-pkg/node-null" }));
+      assert.equal(
+        resolveTsConfigPathTargets(join(wsRoot, "packages", "pkg-cond2", "src"), "@condleak/x").pathTargets.length,
+        0,
+        "node:null must fail closed without falling through to default",
+      );
+
+      // Inner node_modules package blocking `./internal` MUST NOT walk up to root node_modules
+      mkdirSync(join(wsRoot, "node_modules", "shadow-pkg"), { recursive: true });
+      writeFileSync(
+        join(wsRoot, "node_modules", "shadow-pkg", "package.json"),
+        JSON.stringify({ name: "shadow-pkg" }),
+      );
+      writeFileSync(
+        join(wsRoot, "node_modules", "shadow-pkg", "internal.json"),
+        JSON.stringify({ compilerOptions: { paths: { "@shadowleak/*": ["${configDir}/src/*"] } } }),
+      );
+      mkdirSync(join(wsRoot, "packages", "pkg-shadow", "node_modules", "shadow-pkg"), { recursive: true });
+      mkdirSync(join(wsRoot, "packages", "pkg-shadow", "src"), { recursive: true });
+      writeFileSync(
+        join(wsRoot, "packages", "pkg-shadow", "node_modules", "shadow-pkg", "package.json"),
+        JSON.stringify({ name: "shadow-pkg", exports: { "./internal": null } }),
+      );
+      writeFileSync(
+        join(wsRoot, "packages", "pkg-shadow", "tsconfig.json"),
+        JSON.stringify({ extends: "shadow-pkg/internal" }),
+      );
+      assert.equal(
+        resolveTsConfigPathTargets(join(wsRoot, "packages", "pkg-shadow", "src"), "@shadowleak/x").pathTargets.length,
+        0,
+        "inner node_modules package blocking export must stop walk and never leak root node_modules",
+      );
+
+      // Malformed package.json in inner node_modules must fail closed without raw fallback or parent walk
+      mkdirSync(join(wsRoot, "packages", "pkg-badpj", "node_modules", "shadow-pkg"), { recursive: true });
+      mkdirSync(join(wsRoot, "packages", "pkg-badpj", "src"), { recursive: true });
+      writeFileSync(join(wsRoot, "packages", "pkg-badpj", "node_modules", "shadow-pkg", "package.json"), "{ invalid json");
+      writeFileSync(
+        join(wsRoot, "packages", "pkg-badpj", "node_modules", "shadow-pkg", "internal.json"),
+        JSON.stringify({ compilerOptions: { paths: { "@badpj/*": ["${configDir}/src/*"] } } }),
+      );
+      writeFileSync(join(wsRoot, "packages", "pkg-badpj", "tsconfig.json"), JSON.stringify({ extends: "shadow-pkg/internal" }));
+      assert.equal(
+        resolveTsConfigPathTargets(join(wsRoot, "packages", "pkg-badpj", "src"), "@badpj/x").pathTargets.length,
+        0,
+        "malformed inner package.json must fail closed without raw disk fallback",
+      );
+      assert.equal(
+        resolveTsConfigPathTargets(join(wsRoot, "packages", "pkg-badpj", "src"), "@shadowleak/x").pathTargets.length,
+        0,
+        "malformed inner package.json must fail closed without walking up to root node_modules",
+      );
     } finally {
       rmSync(outerTmp, { recursive: true, force: true });
     }
@@ -4879,6 +4956,73 @@ export class RootSub extends RootBase {
         tmpDir,
       );
       assert.equal(rootOvCong.has("src/root-ov.ts::RootBase__wrap"), false, "unchanged RootBase.wrap MUST stay unverified when RootSub.wrap override is unproven");
+
+      // 6. Wave 4B #598 fix 2a: Non-callable subclass field override (`Sub.v = 10 -> 99` overriding `Base.get v()`)
+      //    MUST extract Base.run AND block congruence!
+      const fieldOvBefore = `export class FieldBase {
+  get v(): number { return 1; }
+  helper(x: number): number { return x + x; }
+  run(x: number): number { return this.v + this.helper(x); }
+}
+export class FieldSub extends FieldBase {
+  v = 10;
+}
+`;
+      const fieldOvAfter = `export class FieldBase {
+  get v(): number { return 1; }
+  helper(x: number): number { return x * 2; }
+  run(x: number): number { return this.v + this.helper(x); }
+}
+export class FieldSub extends FieldBase {
+  v = 99;
+}
+`;
+      const fieldOvPairs = extractChangedCallables({
+        status: "M",
+        beforePath: "src/field-ov.ts",
+        afterPath: "src/field-ov.ts",
+        beforeText: fieldOvBefore,
+        afterText: fieldOvAfter,
+      });
+      assert.ok(fieldOvPairs.some((p) => p.afterName === "FieldBase__run"), "FieldBase.run must be extracted when subclass field override FieldSub.v changes");
+      const fieldOvCong = computeCongruentUnchangedCallers(
+        [{ status: "M", beforePath: "src/field-ov.ts", afterPath: "src/field-ov.ts", beforeText: fieldOvBefore, afterText: fieldOvAfter }],
+        [
+          { file: "src/field-ov.ts", name: "FieldBase__helper", displayName: "FieldBase.helper", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/field-ov.ts", name: "FieldBase__run", displayName: "FieldBase.run", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(fieldOvCong.has("src/field-ov.ts::FieldBase__run"), false, "FieldBase.run MUST NOT prove via congruence when FieldSub.v field override changed");
+
+      // 7. Wave 4B #598 fix 2b: Static subclass method calling inherited `this.foo()` MUST resolve to ancestor
+      //    static `foo` (`Base__static__foo`), never confusing it with ancestor instance `Base__foo`!
+      const staticInhBefore = `export class StatBase {
+  static foo(x: number): number { return x + 1; }
+  foo(x: number): number { return x + x; }
+}
+export class StatSub extends StatBase {
+  static run(x: number): string { return JSON.stringify(this.foo(x)); }
+}
+`;
+      const staticInhAfter = `export class StatBase {
+  static foo(x: number): number { return x + 99; }
+  foo(x: number): number { return x * 2; }
+}
+export class StatSub extends StatBase {
+  static run(x: number): string { return JSON.stringify(this.foo(x)); }
+}
+`;
+      const staticInhCong = computeCongruentUnchangedCallers(
+        [{ status: "M", beforePath: "src/stat-inh.ts", afterPath: "src/stat-inh.ts", beforeText: staticInhBefore, afterText: staticInhAfter }],
+        [
+          { file: "src/stat-inh.ts", name: "StatBase__foo", displayName: "StatBase.foo", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/stat-inh.ts", name: "StatBase__static__foo", displayName: "StatBase.static.foo", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/stat-inh.ts", name: "StatSub__run", displayName: "StatSub.run", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(staticInhCong.has("src/stat-inh.ts::StatSub__run"), false, "static StatSub.run calling inherited this.foo() MUST stay unverified when StatBase.static.foo is unproven");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

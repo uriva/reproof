@@ -967,6 +967,9 @@ interface NonFnDeclInfo {
   tokens: string[];
   referencedIds: Set<string>;
   classFieldOwner?: string;
+  isStatic?: boolean;
+  setterAccessorNames?: Set<string>;
+  hasComputedHeaderMember?: boolean;
 }
 
 interface ConstructorDeclInfo {
@@ -1315,10 +1318,21 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
         }
       }
       const setterNames = new Set<string>();
+      const setterAccessorNames = new Set<string>();
+      let hasComputedHeaderMember = false;
       for (const m of stmt.members) {
         if (ts.isSetAccessorDeclaration(m)) {
           const sn = propMemberName(m.name);
-          if (sn) setterNames.add(sn);
+          if (sn) {
+            setterNames.add(sn);
+            setterAccessorNames.add(sn);
+          } else {
+            hasComputedHeaderMember = true;
+          }
+        } else if (ts.isPropertyDeclaration(m) && hasModifier(m, ts.SyntaxKind.AccessorKeyword)) {
+          const pn = propMemberName(m.name);
+          if (pn) setterAccessorNames.add(pn);
+          else hasComputedHeaderMember = true;
         }
       }
       for (const m of stmt.members) {
@@ -1341,13 +1355,18 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
           collectReferencedIds(m, headerRefs, undefined, clsName);
         } else if (ts.isPropertyDeclaration(m) && !(m.initializer && ts.isArrowFunction(m.initializer))) {
           const propName = propMemberName(m.name);
+          const isStatic = hasModifier(m, ts.SyntaxKind.StaticKeyword);
           if (propName && !hasModifier(m, ts.SyntaxKind.AccessorKeyword)) {
-            map.set(`${clsName}__${propName}`, {
+            const baseKey = `${clsName}__${propName}`;
+            const fieldKey = isStatic && map.has(baseKey) ? `${clsName}__static__${propName}` : baseKey;
+            map.set(fieldKey, {
               tokens: scanNormalizedTokens(m.getText(sf)),
-              referencedIds: collectReferencedIds(m, undefined, undefined, clsName),
+              referencedIds: collectReferencedIds(m, undefined, undefined, clsName, undefined, isStatic),
               classFieldOwner: clsName,
+              isStatic,
             });
           } else {
+            if (!propName) hasComputedHeaderMember = true;
             headerParts.push(m.getText(sf));
             collectReferencedIds(m, headerRefs, undefined, clsName);
           }
@@ -1359,11 +1378,17 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
           // Extracted separately as CallableUnit(s) in `extractCallables`.
         } else {
           // Setters, computed-name methods/getters/arrows, auto-accessors, etc.
+          if (m.name && !propMemberName(m.name)) hasComputedHeaderMember = true;
           headerParts.push(m.getText(sf));
           collectReferencedIds(m, headerRefs, undefined, clsName);
         }
       }
-      map.set(clsName, { tokens: scanNormalizedTokens(headerParts.join("\n")), referencedIds: headerRefs });
+      map.set(clsName, {
+        tokens: scanNormalizedTokens(headerParts.join("\n")),
+        referencedIds: headerRefs,
+        ...(setterAccessorNames.size > 0 ? { setterAccessorNames } : {}),
+        ...(hasComputedHeaderMember ? { hasComputedHeaderMember: true } : {}),
+      });
     } else if (ts.isExportAssignment(stmt) || ts.isExpressionStatement(stmt)) {
       const key = ts.isExportAssignment(stmt) ? "<export-default>" : `<top-expr:${topExprIdx++}>`;
       map.set(key, {
@@ -1625,6 +1650,44 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
   for (const name of directlyModified) propagateOverrideToBase(name);
   for (const name of beforeMap.keys()) if (!afterMap.has(name)) propagateOverrideToBase(name);
   for (const name of afterMap.keys()) if (!beforeMap.has(name)) propagateOverrideToBase(name);
+  // Propagate changed/added/removed non-callable subclass members (fields, setters, auto-accessors,
+  // computed members, constructors) up to ancestor bases so base methods reading `this.<m>` are extracted.
+  for (const key of new Set([...beforeNonFns.keys(), ...afterNonFns.keys()])) {
+    const bInfo = beforeNonFns.get(key);
+    const aInfo = afterNonFns.get(key);
+    if (bInfo && aInfo && arraysEqual(bInfo.tokens, aInfo.tokens)) continue;
+    const owner = bInfo?.classFieldOwner ?? aInfo?.classFieldOwner;
+    if (owner) {
+      const m = memberSuffixOf(key);
+      if (m) {
+        for (const anc of collectAncestorBases(owner, allBaseBySub)) {
+          changedSymbols.add(`${anc}__${m}`);
+          if (bInfo?.isStatic || aInfo?.isStatic) changedSymbols.add(`${anc}__static__${m}`);
+        }
+      }
+    } else if (allBaseBySub.has(key)) {
+      const ancs = collectAncestorBases(key, allBaseBySub);
+      for (const sn of new Set([...(bInfo?.setterAccessorNames ?? []), ...(aInfo?.setterAccessorNames ?? [])])) {
+        for (const anc of ancs) changedSymbols.add(`${anc}__${sn}`);
+      }
+      if (bInfo?.hasComputedHeaderMember || aInfo?.hasComputedHeaderMember) {
+        for (const anc of ancs) changedSymbols.add(`${anc}__*`);
+      }
+    }
+  }
+  for (const subCls of allBaseBySub.keys()) {
+    const bCtor = beforeNonFnCol.constructors.get(subCls);
+    const aCtor = afterNonFnCol.constructors.get(subCls);
+    if ((!bCtor && !aCtor) || (bCtor && aCtor && arraysEqual(bCtor.tokens, aCtor.tokens))) continue;
+    const ancs = collectAncestorBases(subCls, allBaseBySub);
+    const prefix = `${subCls}__`;
+    for (const r of new Set([...(bCtor?.referencedIds ?? []), ...(aCtor?.referencedIds ?? [])])) {
+      if (r.startsWith(prefix)) {
+        const suffix = r.slice(prefix.length);
+        for (const anc of ancs) changedSymbols.add(`${anc}__${suffix}`);
+      }
+    }
+  }
 
   // Propagate transitive impact within the file (e.g., modified const table, field, or helper).
   const affectedNames = new Set<string>(directlyModified);
@@ -4103,6 +4166,46 @@ export function computeCongruentUnchangedCallers(
         }
         taintTargetBaseOverridesFor(name);
       }
+      // Also taint base members when a subclass modifies/adds/removes a non-callable override
+      // (fields, setters, auto-accessors, computed members, or constructor field writes).
+      const tBeforeNonFns = delta.beforeNonFnCol.decls;
+      const tAfterNonFnsPre = delta.afterNonFnCol.decls;
+      for (const key of new Set([...tBeforeNonFns.keys(), ...tAfterNonFnsPre.keys()])) {
+        const bInfo = tBeforeNonFns.get(key);
+        const aInfo = tAfterNonFnsPre.get(key);
+        if (bInfo && aInfo && arraysEqual(bInfo.tokens, aInfo.tokens)) continue;
+        const owner = bInfo?.classFieldOwner ?? aInfo?.classFieldOwner;
+        if (owner) {
+          const m = memberSuffixOf(key);
+          if (m) {
+            for (const anc of collectAncestorBases(owner, tAllBaseBySub)) {
+              tTainted.add(`${anc}__${m}`);
+              if (bInfo?.isStatic || aInfo?.isStatic) tTainted.add(`${anc}__static__${m}`);
+            }
+          }
+        } else if (tAllBaseBySub.has(key)) {
+          const ancs = collectAncestorBases(key, tAllBaseBySub);
+          for (const sn of new Set([...(bInfo?.setterAccessorNames ?? []), ...(aInfo?.setterAccessorNames ?? [])])) {
+            for (const anc of ancs) tTainted.add(`${anc}__${sn}`);
+          }
+          if (bInfo?.hasComputedHeaderMember || aInfo?.hasComputedHeaderMember) {
+            for (const anc of ancs) tTainted.add(`${anc}__*`);
+          }
+        }
+      }
+      for (const subCls of tAllBaseBySub.keys()) {
+        const bCtor = delta.beforeNonFnCol.constructors.get(subCls);
+        const aCtor = delta.afterNonFnCol.constructors.get(subCls);
+        if ((!bCtor && !aCtor) || (bCtor && aCtor && arraysEqual(bCtor.tokens, aCtor.tokens))) continue;
+        const ancs = collectAncestorBases(subCls, tAllBaseBySub);
+        const prefix = `${subCls}__`;
+        for (const r of new Set([...(bCtor?.referencedIds ?? []), ...(aCtor?.referencedIds ?? [])])) {
+          if (r.startsWith(prefix)) {
+            const suffix = r.slice(prefix.length);
+            for (const anc of ancs) tTainted.add(`${anc}__${suffix}`);
+          }
+        }
+      }
       if (
         !areImpureTopRefsClean(
           delta.afterSafety.impureTopRefs,
@@ -4146,53 +4249,46 @@ export function computeCongruentUnchangedCallers(
         const st: Array<{ kind: "callable" | "nonfn"; name: string; ownClassOnly?: boolean }> = [
           { kind: rootKind, name: rootName },
         ];
-        const checkR = (r: string, owner: string, ownerCls?: string): boolean => {
+        const resolveTargetAncestorMember = (ownerCls: string, m: string, wantStatic: boolean): string | undefined => {
+          for (const anc of collectAncestorBases(ownerCls, tAllBaseBySub)) {
+            const staticCand = `${anc}__static__${m}`;
+            const cand = `${anc}__${m}`;
+            if (wantStatic) {
+              if (aMap.has(staticCand) || tAfterNonFns.has(staticCand)) return staticCand;
+              const u = aMap.get(cand);
+              if (u && u.kind === "static-method") return cand;
+              const nf = tAfterNonFns.get(cand);
+              if (nf && nf.isStatic) return cand;
+            } else {
+              const u = aMap.get(cand);
+              if (u && u.kind !== "static-method") return cand;
+              const nf = tAfterNonFns.get(cand);
+              if (nf && !nf.isStatic) return cand;
+            }
+          }
+          return undefined;
+        };
+        const checkR = (r: string, owner: string, ownerCls?: string, ownerIsStatic = false): boolean => {
           if (r === owner) return true;
           if (ownerCls && r.startsWith(`${ownerCls}__superstatic__`)) {
             const m = r.slice(`${ownerCls}__superstatic__`.length);
-            let resolved: string | undefined;
-            for (const anc of collectAncestorBases(ownerCls, tAllBaseBySub)) {
-              const staticCand = `${anc}__static__${m}`;
-              if (aMap.has(staticCand)) {
-                resolved = staticCand;
-                break;
-              }
-              const cand = `${anc}__${m}`;
-              if (aMap.has(cand) || tAfterNonFns.has(cand)) {
-                resolved = cand;
-                break;
-              }
-            }
+            const resolved = resolveTargetAncestorMember(ownerCls, m, true);
             if (!resolved) return false;
-            return checkR(resolved, owner, ownerCls);
+            return checkR(resolved, owner, ownerCls, true);
           }
           if (ownerCls && r.startsWith(`${ownerCls}__super__`)) {
             const m = r.slice(`${ownerCls}__super__`.length);
-            let resolved: string | undefined;
-            for (const anc of collectAncestorBases(ownerCls, tAllBaseBySub)) {
-              const cand = `${anc}__${m}`;
-              if (aMap.has(cand) || tAfterNonFns.has(cand)) {
-                resolved = cand;
-                break;
-              }
-            }
+            const resolved = resolveTargetAncestorMember(ownerCls, m, false);
             if (!resolved) return false;
-            return checkR(resolved, owner, ownerCls);
+            return checkR(resolved, owner, ownerCls, false);
           }
           if (ownerCls && r.startsWith(`${ownerCls}__`) && !r.endsWith("__*") && !aMap.has(r) && !tAfterNonFns.has(r)) {
             const isStaticRef = r.startsWith(`${ownerCls}__static__`);
             const m = isStaticRef ? r.slice(`${ownerCls}__static__`.length) : r.slice(`${ownerCls}__`.length);
-            for (const anc of collectAncestorBases(ownerCls, tAllBaseBySub)) {
-              const staticCand = `${anc}__static__${m}`;
-              const cand = `${anc}__${m}`;
-              if (isStaticRef && aMap.has(staticCand)) {
-                if (!checkR(staticCand, owner, ownerCls)) return false;
-                break;
-              }
-              if (aMap.has(cand) || tAfterNonFns.has(cand)) {
-                if (!checkR(cand, owner, ownerCls)) return false;
-                break;
-              }
+            const wantStatic = isStaticRef || ownerIsStatic;
+            const resolved = resolveTargetAncestorMember(ownerCls, m, wantStatic);
+            if (resolved) {
+              if (!checkR(resolved, owner, ownerCls, wantStatic)) return false;
             }
           }
           if (tTainted.has(r) || tTaintedClasses.has(r) || tSemChange.has(r)) return false;
@@ -4220,8 +4316,9 @@ export function computeCongruentUnchangedCallers(
             if (cls && tAfterNonFns.has(cls) && !vNon.has(cls)) {
               st.push({ kind: "nonfn", name: cls, ownClassOnly: true });
             }
+            const isStaticU = u.kind === "static-method";
             for (const r of u.referencedIds) {
-              if (!checkR(r, item.name, cls)) return false;
+              if (!checkR(r, item.name, cls, isStaticU)) return false;
             }
           } else {
             if (!vNon.has(item.name)) {
@@ -4536,6 +4633,45 @@ export function computeCongruentUnchangedCallers(
       }
       taintBaseOverridesFor(name);
     }
+    // Also taint base members when a subclass modifies/adds/removes a non-callable override
+    // (fields, setters, auto-accessors, computed members, or constructor field writes).
+    const beforeNonFns = delta.beforeNonFnCol.decls;
+    for (const key of new Set([...beforeNonFns.keys(), ...afterNonFns.keys()])) {
+      const bInfo = beforeNonFns.get(key);
+      const aInfo = afterNonFns.get(key);
+      if (bInfo && aInfo && arraysEqual(bInfo.tokens, aInfo.tokens)) continue;
+      const owner = bInfo?.classFieldOwner ?? aInfo?.classFieldOwner;
+      if (owner) {
+        const m = memberSuffixOf(key);
+        if (m) {
+          for (const anc of collectAncestorBases(owner, allBaseBySub)) {
+            taintedSymbols.add(`${anc}__${m}`);
+            if (bInfo?.isStatic || aInfo?.isStatic) taintedSymbols.add(`${anc}__static__${m}`);
+          }
+        }
+      } else if (allBaseBySub.has(key)) {
+        const ancs = collectAncestorBases(key, allBaseBySub);
+        for (const sn of new Set([...(bInfo?.setterAccessorNames ?? []), ...(aInfo?.setterAccessorNames ?? [])])) {
+          for (const anc of ancs) taintedSymbols.add(`${anc}__${sn}`);
+        }
+        if (bInfo?.hasComputedHeaderMember || aInfo?.hasComputedHeaderMember) {
+          for (const anc of ancs) taintedSymbols.add(`${anc}__*`);
+        }
+      }
+    }
+    for (const subCls of allBaseBySub.keys()) {
+      const bCtor = delta.beforeNonFnCol.constructors.get(subCls);
+      const aCtor = afterNonFnCol.constructors.get(subCls);
+      if ((!bCtor && !aCtor) || (bCtor && aCtor && arraysEqual(bCtor.tokens, aCtor.tokens))) continue;
+      const ancs = collectAncestorBases(subCls, allBaseBySub);
+      const prefix = `${subCls}__`;
+      for (const r of new Set([...(bCtor?.referencedIds ?? []), ...(aCtor?.referencedIds ?? [])])) {
+        if (r.startsWith(prefix)) {
+          const suffix = r.slice(prefix.length);
+          for (const anc of ancs) taintedSymbols.add(`${anc}__${suffix}`);
+        }
+      }
+    }
 
     // Check that no unchanged impure top-level runtime code (e.g. `const _boot = badHelper()`,
     // `static x = badHelper()`, computed class member names, static blocks, decorators)
@@ -4584,56 +4720,50 @@ export function computeCongruentUnchangedCallers(
       const provenCallees = new Set<string>();
       let ok = true;
 
-      const visitRef = (r: string, ownerName: string, ownerCls?: string): boolean => {
+      const resolveAncestorMember = (ownerCls: string, m: string, wantStatic: boolean): string | undefined => {
+        for (const anc of collectAncestorBases(ownerCls, allBaseBySub)) {
+          const staticCand = `${anc}__static__${m}`;
+          const cand = `${anc}__${m}`;
+          if (wantStatic) {
+            if (afterMap.has(staticCand) || afterNonFns.has(staticCand)) return staticCand;
+            const u = afterMap.get(cand);
+            if (u && u.kind === "static-method") return cand;
+            const nf = afterNonFns.get(cand);
+            if (nf && nf.isStatic) return cand;
+          } else {
+            const u = afterMap.get(cand);
+            if (u && u.kind !== "static-method") return cand;
+            const nf = afterNonFns.get(cand);
+            if (nf && !nf.isStatic) return cand;
+          }
+        }
+        return undefined;
+      };
+      const visitRef = (r: string, ownerName: string, ownerCls?: string, ownerIsStatic = false): boolean => {
         if (r === ownerName) return true;
         // Resolve `super.m` (`Sub__super__m` / `Sub__superstatic__m`) strictly to nearest ancestor
-        // declaring `anc__m` (or `anc__static__m`); fail closed if unresolved (e.g. imported base class).
+        // declaring a matching static/instance member; fail closed if unresolved (e.g. imported base class).
         if (ownerCls && r.startsWith(`${ownerCls}__superstatic__`)) {
           const m = r.slice(`${ownerCls}__superstatic__`.length);
-          let resolved: string | undefined;
-          for (const anc of collectAncestorBases(ownerCls, allBaseBySub)) {
-            const staticCand = `${anc}__static__${m}`;
-            if (afterMap.has(staticCand)) {
-              resolved = staticCand;
-              break;
-            }
-            const cand = `${anc}__${m}`;
-            if (afterMap.has(cand) || afterNonFns.has(cand)) {
-              resolved = cand;
-              break;
-            }
-          }
+          const resolved = resolveAncestorMember(ownerCls, m, true);
           if (!resolved) return false;
-          return visitRef(resolved, ownerName, ownerCls);
+          return visitRef(resolved, ownerName, ownerCls, true);
         }
         if (ownerCls && r.startsWith(`${ownerCls}__super__`)) {
           const m = r.slice(`${ownerCls}__super__`.length);
-          let resolved: string | undefined;
-          for (const anc of collectAncestorBases(ownerCls, allBaseBySub)) {
-            const cand = `${anc}__${m}`;
-            if (afterMap.has(cand) || afterNonFns.has(cand)) {
-              resolved = cand;
-              break;
-            }
-          }
+          const resolved = resolveAncestorMember(ownerCls, m, false);
           if (!resolved) return false;
-          return visitRef(resolved, ownerName, ownerCls);
+          return visitRef(resolved, ownerName, ownerCls, false);
         }
-        // Resolve inherited `this.m()` (`Sub__m` / `Sub__static__m` not declared on `Sub`) to nearest ancestor.
+        // Resolve inherited `this.m()` (`Sub__m` / `Sub__static__m` not declared on `Sub`) strictly
+        // respecting static vs instance dispatch context.
         if (ownerCls && r.startsWith(`${ownerCls}__`) && !r.endsWith("__*") && !afterMap.has(r) && !afterNonFns.has(r)) {
           const isStaticRef = r.startsWith(`${ownerCls}__static__`);
           const m = isStaticRef ? r.slice(`${ownerCls}__static__`.length) : r.slice(`${ownerCls}__`.length);
-          for (const anc of collectAncestorBases(ownerCls, allBaseBySub)) {
-            const staticCand = `${anc}__static__${m}`;
-            const cand = `${anc}__${m}`;
-            if (isStaticRef && afterMap.has(staticCand)) {
-              if (!visitRef(staticCand, ownerName, ownerCls)) return false;
-              break;
-            }
-            if (afterMap.has(cand) || afterNonFns.has(cand)) {
-              if (!visitRef(cand, ownerName, ownerCls)) return false;
-              break;
-            }
+          const wantStatic = isStaticRef || ownerIsStatic;
+          const resolved = resolveAncestorMember(ownerCls, m, wantStatic);
+          if (resolved) {
+            if (!visitRef(resolved, ownerName, ownerCls, wantStatic)) return false;
           }
         }
         if (taintedSymbols.has(r) || taintedClassRefs.has(r)) return false;
@@ -4681,8 +4811,9 @@ export function computeCongruentUnchangedCallers(
           if (cls && afterNonFns.has(cls) && !visitedNonFns.has(cls)) {
             stack.push({ kind: "nonfn", name: cls, ownClassOnly: true });
           }
+          const isStaticU = u.kind === "static-method";
           for (const r of u.referencedIds) {
-            if (!visitRef(r, item.name, cls)) {
+            if (!visitRef(r, item.name, cls, isStaticU)) {
               ok = false;
               break;
             }
