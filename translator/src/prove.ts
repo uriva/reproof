@@ -136,8 +136,12 @@ function isModuleOrStrict(sf: ts.SourceFile): boolean {
   return false;
 }
 
-function collectModuleScopeNames(sf: ts.SourceFile): Set<string> {
-  const names = new Set<string>();
+/** Count runtime module-scope declarations per bound name (body-less function overload
+ *  signatures register the name with 0 extra declarations). Any name whose count != 1 is
+ *  ambiguous (declaration merging, duplicate `var`, overload + namespace, ...). */
+function collectModuleScopeNameCounts(sf: ts.SourceFile): Map<string, number> {
+  const counts = new Map<string, number>();
+  const names = { add: (n: string, k = 1): void => void counts.set(n, (counts.get(n) ?? 0) + k) };
   const addBinding = (b: ts.BindingName): void => {
     if (ts.isIdentifier(b)) names.add(b.text);
     else if (ts.isObjectBindingPattern(b)) {
@@ -153,7 +157,7 @@ function collectModuleScopeNames(sf: ts.SourceFile): Set<string> {
   // into functions/classes).
   const collectHoistedVars = (node: ts.Node): void => {
     if (ts.isFunctionDeclaration(node)) {
-      if (node.name) names.add(node.name.text);
+      if (node.name) names.add(node.name.text, node.body ? 1 : 0);
       return;
     }
     if (
@@ -170,7 +174,7 @@ function collectModuleScopeNames(sf: ts.SourceFile): Set<string> {
     ts.forEachChild(node, collectHoistedVars);
   };
   for (const stmt of sf.statements) {
-    if (ts.isFunctionDeclaration(stmt) && stmt.name) names.add(stmt.name.text);
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) names.add(stmt.name.text, stmt.body ? 1 : 0);
     else if (ts.isClassDeclaration(stmt) && stmt.name) names.add(stmt.name.text);
     else if (ts.isEnumDeclaration(stmt)) names.add(stmt.name.text);
     else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) names.add(stmt.name.text);
@@ -191,7 +195,68 @@ function collectModuleScopeNames(sf: ts.SourceFile): Set<string> {
       collectHoistedVars(stmt);
     }
   }
-  return names;
+  return counts;
+}
+
+/** Conservatively detect whether `name` is ever the target of an assignment, update, or
+ *  destructuring/for-in/of assignment ANYWHERE in `sf` (regardless of lexical scope). */
+function fileMayReassignName(sf: ts.SourceFile, name: string): boolean {
+  const lhsMentions = (e: ts.Node): boolean => {
+    if (ts.isIdentifier(e)) return e.text === name;
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isSatisfiesExpression(e) ||
+      ts.isNonNullExpression(e) ||
+      ts.isTypeAssertionExpression(e)
+    ) {
+      return lhsMentions(e.expression);
+    }
+    if (ts.isArrayLiteralExpression(e)) return e.elements.some(lhsMentions);
+    if (ts.isSpreadElement(e) || ts.isSpreadAssignment(e)) return lhsMentions(e.expression);
+    if (ts.isObjectLiteralExpression(e)) {
+      return e.properties.some((p) => {
+        if (ts.isShorthandPropertyAssignment(p)) return p.name.text === name;
+        if (ts.isPropertyAssignment(p)) return lhsMentions(p.initializer);
+        if (ts.isSpreadAssignment(p)) return lhsMentions(p.expression);
+        return false;
+      });
+    }
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken) return lhsMentions(e.left);
+    return false;
+  };
+  let hit = false;
+  const walk = (n: ts.Node): void => {
+    if (hit) return;
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      n.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+      lhsMentions(n.left)
+    ) {
+      hit = true;
+      return;
+    }
+    if (
+      (ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+      (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken) &&
+      lhsMentions(n.operand)
+    ) {
+      hit = true;
+      return;
+    }
+    if (
+      (ts.isForInStatement(n) || ts.isForOfStatement(n)) &&
+      !ts.isVariableDeclarationList(n.initializer) &&
+      lhsMentions(n.initializer)
+    ) {
+      hit = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(sf);
+  return hit;
 }
 
 function findTopLevelCallableDecl(
@@ -228,6 +293,7 @@ function nodeUsesModuleOrThisSyntax(root: ts.Node): boolean {
       n.kind === ts.SyntaxKind.SuperKeyword ||
       n.kind === ts.SyntaxKind.ImportKeyword ||
       ts.isMetaProperty(n) ||
+      ts.isDecorator(n) ||
       ts.isWithStatement(n)
     ) {
       bad = true;
@@ -239,21 +305,22 @@ function nodeUsesModuleOrThisSyntax(root: ts.Node): boolean {
   return bad;
 }
 
-/** Block-accurate lexical free-reference check: returns true if `root` contains any
- *  value-position identifier in `forbidden` that is NOT bound in an enclosing lexical
- *  scope at the exact point of reference (handling left-to-right parameter defaults,
- *  block-scoped `let`/`const`, and body-hoisted `var`/`function` without leaking inner
- *  block bindings into earlier statements or parameter initializers). */
-function hasForbiddenFreeRef(
+/** Block-accurate lexical free-reference walker: invokes `onFree` for every value-position
+ *  identifier in `names` that is NOT bound in an enclosing lexical scope (inside `root`) at
+ *  the exact point of reference (handling left-to-right parameter defaults, block-scoped
+ *  `let`/`const`, and body-hoisted `var`/`function` without leaking inner block bindings into
+ *  earlier statements or parameter initializers). A top-level function declaration's own name
+ *  is NOT bound inside its body (it lives in the enclosing module scope). Returns true iff
+ *  `onFree` rejected some reference. */
+function forEachFreeRef(
   root: ts.Node,
-  forbidden: ReadonlySet<string>,
-  selfName: string,
+  names: ReadonlySet<string>,
+  onFree: (id: ts.Identifier) => boolean,
 ): boolean {
   const scopes: Set<string>[] = [];
   let found = false;
 
   const isBound = (name: string): boolean => {
-    if (name === selfName) return true;
     for (let i = scopes.length - 1; i >= 0; i--) {
       if (scopes[i]!.has(name)) return true;
     }
@@ -319,7 +386,9 @@ function hasForbiddenFreeRef(
     fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration | ts.GetAccessorDeclaration | ts.SetAccessorDeclaration | ts.ConstructorDeclaration,
   ): void => {
     const paramScope = new Set<string>();
-    if ((ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn)) && fn.name) {
+    // Only a named function EXPRESSION binds its own name in its inner scope; declaration
+    // names are bound in the enclosing scope (hoisted via `hoistDirectBlockFunctions`).
+    if (ts.isFunctionExpression(fn) && fn.name) {
       paramScope.add(fn.name.text);
     }
     scopes.push(paramScope);
@@ -362,6 +431,16 @@ function hasForbiddenFreeRef(
 
   const walk = (n: ts.Node): void => {
     if (found) return;
+    // `ExpressionWithTypeArguments` is BOTH a type node and (in heritage clauses / TS
+    // instantiation expressions `f<T>`) a runtime reference: always walk its expression.
+    if (ts.isExpressionWithTypeArguments(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (ts.isDecorator(n)) {
+      found = true;
+      return;
+    }
     if (
       ts.isTypeNode(n) ||
       ts.isTypeAliasDeclaration(n) ||
@@ -375,7 +454,7 @@ function hasForbiddenFreeRef(
       return;
     }
     if (ts.isIdentifier(n)) {
-      if (forbidden.has(n.text) && !isBound(n.text)) found = true;
+      if (names.has(n.text) && !isBound(n.text) && !onFree(n)) found = true;
       return;
     }
     if (ts.isPropertyAccessExpression(n)) {
@@ -525,9 +604,38 @@ function hasForbiddenFreeRef(
   return found;
 }
 
+/** Type-erase a whole TS module to plain ES2022 JavaScript (decorators, enums, namespaces,
+ *  parameter properties lowered; type arguments of instantiation expressions, type-only
+ *  imports, and all type positions removed) and parse it, so lexical scope analysis runs on
+ *  exactly the runtime syntax that executes. */
+function parseErasedJs(text: string, fileName: string): ts.SourceFile {
+  const { outputText } = ts.transpileModule(text, {
+    fileName,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      removeComments: true,
+      verbatimModuleSyntax: false,
+      useDefineForClassFields: true,
+    },
+  });
+  return ts.createSourceFile(
+    fileName.replace(/\.[cm]?tsx?$/i, ".js"),
+    outputText,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS,
+  );
+}
+
 /** Soundly verify that a top-level function/const-function moved verbatim across two
- *  files has identical type-erased JavaScript tokens and zero free references to any
- *  module-scope binding (or module-sensitive syntax like `import.meta`/`import()`/`eval`/`this`). */
+ *  files has identical type-erased JavaScript tokens and that its free module-scope
+ *  references form a closed, verbatim-identical call graph: every free reference to a
+ *  module-scope binding (including itself) must be a direct call `g(...)` of a top-level
+ *  function/const-function `g` that is declared exactly once and never reassigned in BOTH
+ *  files, has identical erased tokens in both files, and recursively satisfies the same
+ *  condition. Module-sensitive syntax (`import.meta`, `import()`, `eval`, `this`, `with`,
+ *  `require`, `module`, ...) is rejected outright. */
 function isSelfContainedVerbatimMove(
   beforeText: string,
   beforeName: string,
@@ -537,27 +645,56 @@ function isSelfContainedVerbatimMove(
   afterEntry: string,
 ): boolean {
   if (beforeEntry !== afterEntry) return false;
-  const bSf = ts.createSourceFile(beforeName, beforeText, ts.ScriptTarget.Latest, true);
-  const aSf = ts.createSourceFile(afterName, afterText, ts.ScriptTarget.Latest, true);
-  if (isModuleOrStrict(bSf) !== isModuleOrStrict(aSf)) return false;
+  const bTsSf = ts.createSourceFile(beforeName, beforeText, ts.ScriptTarget.Latest, true);
+  const aTsSf = ts.createSourceFile(afterName, afterText, ts.ScriptTarget.Latest, true);
+  if (isModuleOrStrict(bTsSf) !== isModuleOrStrict(aTsSf)) return false;
+  // All scope analysis below runs on the type-erased runtime JavaScript.
+  const bSf = parseErasedJs(beforeText, beforeName);
+  const aSf = parseErasedJs(afterText, afterName);
 
-  const bDecl = findTopLevelCallableDecl(bSf, beforeEntry);
-  const aDecl = findTopLevelCallableDecl(aSf, afterEntry);
-  if (!bDecl || !aDecl) return false;
-  if (nodeUsesModuleOrThisSyntax(bDecl.node) || nodeUsesModuleOrThisSyntax(aDecl.node)) return false;
+  const bCounts = collectModuleScopeNameCounts(bSf);
+  const aCounts = collectModuleScopeNameCounts(aSf);
+  const bTsCounts = collectModuleScopeNameCounts(bTsSf);
+  const aTsCounts = collectModuleScopeNameCounts(aTsSf);
+  const moduleNames = new Set<string>([...MODULE_SENSITIVE_IDS, ...bCounts.keys(), ...aCounts.keys()]);
 
-  if (!erasedJsTokensEqual(bDecl.strippedText, aDecl.strippedText, beforeName, afterName)) {
-    return false;
+  const verified = new Set<string>();
+  const worklist: string[] = [beforeEntry];
+  while (worklist.length > 0) {
+    const name = worklist.pop()!;
+    if (verified.has(name)) continue;
+    verified.add(name);
+    if (MODULE_SENSITIVE_IDS.has(name)) return false;
+    if (
+      bCounts.get(name) !== 1 ||
+      aCounts.get(name) !== 1 ||
+      bTsCounts.get(name) !== 1 ||
+      aTsCounts.get(name) !== 1
+    ) {
+      return false;
+    }
+    const bDecl = findTopLevelCallableDecl(bSf, name);
+    const aDecl = findTopLevelCallableDecl(aSf, name);
+    if (!bDecl || !aDecl) return false;
+    // Belt and braces: also reject decorators / module syntax in the original TS declarations.
+    const bTsDecl = findTopLevelCallableDecl(bTsSf, name);
+    const aTsDecl = findTopLevelCallableDecl(aTsSf, name);
+    if (!bTsDecl || !aTsDecl) return false;
+    if (nodeUsesModuleOrThisSyntax(bTsDecl.node) || nodeUsesModuleOrThisSyntax(aTsDecl.node)) return false;
+    if (fileMayReassignName(bSf, name) || fileMayReassignName(aSf, name)) return false;
+    if (nodeUsesModuleOrThisSyntax(bDecl.node) || nodeUsesModuleOrThisSyntax(aDecl.node)) return false;
+    if (!erasedJsTokensEqual(bDecl.strippedText, aDecl.strippedText, beforeName, afterName)) return false;
+
+    const onFree = (id: ts.Identifier): boolean => {
+      if (MODULE_SENSITIVE_IDS.has(id.text)) return false;
+      const parent = id.parent;
+      if (!parent || !ts.isCallExpression(parent) || parent.expression !== id) return false;
+      if (!verified.has(id.text)) worklist.push(id.text);
+      return true;
+    };
+    if (forEachFreeRef(bDecl.node, moduleNames, onFree)) return false;
+    if (forEachFreeRef(aDecl.node, moduleNames, onFree)) return false;
   }
-
-  const bScope = collectModuleScopeNames(bSf);
-  const aScope = collectModuleScopeNames(aSf);
-  bScope.delete(beforeEntry);
-  aScope.delete(afterEntry);
-
-  const forbidden = new Set<string>([...MODULE_SENSITIVE_IDS, ...bScope, ...aScope]);
-  if (hasForbiddenFreeRef(bDecl.node, forbidden, beforeEntry)) return false;
-  if (hasForbiddenFreeRef(aDecl.node, forbidden, afterEntry)) return false;
   return true;
 }
 

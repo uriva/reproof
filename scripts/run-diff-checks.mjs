@@ -3704,6 +3704,94 @@ export function matchesFlags(
       );
       assert.equal(verbatimParamShadow.verdict, "proven", "parameter shadowing module binding is self-contained");
 
+      // 3a'. Instantiation expressions and decorators are runtime references and MUST NOT be skipped as type positions.
+      const verbatimInstDecoCases = [
+        {
+          label: "instantiation expression pick<number> references module binding",
+          before: `const pick = <T,>(x: T): T => x;\nfunction helper(n: number): number { const f = pick<number>; return new Date(f(n)).getTime(); }\n`,
+          after: `const pick = <T,>(x: T): T => (x === (7 as unknown as T) ? (0 as unknown as T) : x);\nexport function helper(n: number): number { const f = pick<number>; return new Date(f(n)).getTime(); }\n`,
+        },
+        {
+          label: "method decorator references module binding",
+          before: `function tag(t: unknown, _c: unknown): unknown { return t; }\nfunction helper(n: number): number { class Box { @tag get(x: number) { return x + 1; } } return new Date(new Box().get(n)).getTime(); }\n`,
+          after: `function tag(_t: unknown, _c: unknown): unknown { return () => 0; }\nexport function helper(n: number): number { class Box { @tag get(x: number) { return x + 1; } } return new Date(new Box().get(n)).getTime(); }\n`,
+        },
+        {
+          label: "class decorator references module binding",
+          before: `function tag<T>(t: T, _c: unknown): T { return t; }\nfunction helper(n: number): number { @tag class Box { get(x: number) { return x + 1; } } return new Date(new Box().get(n)).getTime(); }\n`,
+          after: `function tag<T>(_t: T, _c: unknown): T { return class { get() { return 0; } } as T; }\nexport function helper(n: number): number { @tag class Box { get(x: number) { return x + 1; } } return new Date(new Box().get(n)).getTime(); }\n`,
+        },
+      ];
+      for (const vc of verbatimInstDecoCases) {
+        const res = provePair(
+          `export const KEEP = 1;\n${vc.before}`,
+          vc.after,
+          join(uWork, "src/a.ts"),
+          join(uWork, "src/b.ts"),
+          "helper",
+          { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+        );
+        assert.notEqual(res.verdict, "proven", `verbatim move case '${vc.label}' MUST NOT prove, got ${JSON.stringify(res)}`);
+      }
+
+      // 3a''. Verbatim-moved call-graph closure: entry + verbatim-identical, never-reassigned, uniquely-declared
+      //       top-level callees referenced ONLY as direct calls prove; every deviation is rejected.
+      const innerFn = `function inner(s: string): string { return s.trim(); }\n`;
+      const stampFn = (exp) => `${exp}function stamp(s: string): number { return new Date(inner(s)).getTime(); }\n`;
+      const closureOk = provePair(
+        `const OTHER = 1;\n${innerFn}${stampFn("")}export function use(s: string): number { return stamp(s) + OTHER; }\n`,
+        `${innerFn}${stampFn("export ")}`,
+        join(uWork, "src/a.ts"),
+        join(uWork, "src/b.ts"),
+        "stamp",
+        { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+      );
+      assert.equal(closureOk.verdict, "proven", `expected verbatim call-graph closure move to prove, got ${JSON.stringify(closureOk)}`);
+      assert.equal(closureOk.proofMethod, "type-erasure");
+      const closureBadCases = [
+        {
+          label: "callee body differs",
+          before: `${innerFn}${stampFn("")}`,
+          after: `function inner(s: string): string { return s.trimStart(); }\n${stampFn("export ")}`,
+        },
+        {
+          label: "callee referenced as a value",
+          before: `${innerFn}function stamp(s: string): number { const g = inner; return new Date(g(s)).getTime(); }\n`,
+          after: `${innerFn}export function stamp(s: string): number { const g = inner; return new Date(g(s)).getTime(); }\n`,
+        },
+        {
+          label: "callee reassigned in target module",
+          before: `${innerFn}${stampFn("")}`,
+          after: `${innerFn}${stampFn("export ")}export function swap(): void { (inner as unknown) = (s: string) => s; }\n`,
+        },
+        {
+          label: "callee merged with namespace in target module",
+          before: `${innerFn}${stampFn("")}`,
+          after: `${innerFn}namespace inner { export const k = 1; }\n${stampFn("export ")}`,
+        },
+        {
+          label: "callee imported instead of declared in target module",
+          before: `${innerFn}${stampFn("")}`,
+          after: `import { inner } from "./other";\n${stampFn("export ")}`,
+        },
+        {
+          label: "self reference used as a value",
+          before: `${innerFn}function stamp(s: string): number { return new Date(inner(s)).getTime() + stamp.length; }\n`,
+          after: `${innerFn}export function stamp(s: string): number { return new Date(inner(s)).getTime() + stamp.length; }\nObject.defineProperty(stamp, "length", { value: 9 });\n`,
+        },
+      ];
+      for (const vc of closureBadCases) {
+        const res = provePair(
+          `export const KEEP = 1;\n${vc.before}`,
+          vc.after,
+          join(uWork, "src/a.ts"),
+          join(uWork, "src/b.ts"),
+          "stamp",
+          { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+        );
+        assert.notEqual(res.verdict, "proven", `verbatim closure case '${vc.label}' MUST NOT prove, got ${JSON.stringify(res)}`);
+      }
+
       // 3b. Import-order, import-equals, and unreadable transitive-dep guards in resolveCrossFileImportReplacements.
       const orderNegCases = [
         {
@@ -3746,6 +3834,20 @@ export function matchesFlags(
           },
           consumerBefore: `import "./u";\nimport "./a";\nfunction h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
           consumerAfter: `import "./a";\nimport { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+        },
+        {
+          label: "new predecessor import reaching pre-existing impure target",
+          filesMapBefore: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          filesMapAfter: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/n.ts": `import "./u";\nexport const N = 1;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          consumerBefore: `import "./a";\nimport "./u";\nfunction h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import "./n";\nimport "./a";\nimport { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
         },
         {
           label: "target using import = require() of impure module",

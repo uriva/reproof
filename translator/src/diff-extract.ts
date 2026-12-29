@@ -2834,7 +2834,25 @@ function isImportReplacementTargetSafe(
     }
   }
 
+  let newPredecessorReachesTarget = false;
   if (sameDirectOrder || strictlyPrecedingLocal.has(targetAbs)) {
+    // A NEW direct import inserted ahead of `targetAbs` whose after-closure reaches
+    // `targetAbs` would evaluate the target's pre-existing effects earlier than before:
+    // disqualify both fast paths and fall through to the strict zero-effects check
+    // (which then checks `targetAbs` itself unconditionally).
+    for (let i = 0; i < aIdx && !newPredecessorReachesTarget; i++) {
+      const entry = afterDirect.ordered[i]!;
+      if (entry.kind !== "local" || beforePos.has(entry.key)) continue;
+      const txt = afterReader(entry.abs);
+      if (txt === null) {
+        newPredecessorReachesTarget = true;
+        break;
+      }
+      const cl = collectTransitiveRuntimeImports(entry.abs, txt, afterReader);
+      if (cl.hasUnreadable || cl.local.has(targetAbs)) newPredecessorReachesTarget = true;
+    }
+  }
+  if ((sameDirectOrder || strictlyPrecedingLocal.has(targetAbs)) && !newPredecessorReachesTarget) {
     // `targetAbs` already evaluated at this point (or earlier inside an unchanged preceding
     // direct import) in both `before` and `after`; ensure it added no new top-level side
     // effects and any newly added runtime imports are strictly pure.
@@ -2878,7 +2896,7 @@ function isImportReplacementTargetSafe(
   const queue: Array<{ abs: string; text: string }> = [{ abs: targetAbs, text: targetAfterText }];
   while (queue.length > 0) {
     const cur = queue.pop()!;
-    if (checked.has(cur.abs) || strictlyPrecedingLocal.has(cur.abs)) continue;
+    if (checked.has(cur.abs) || (cur.abs !== targetAbs && strictlyPrecedingLocal.has(cur.abs))) continue;
     checked.add(cur.abs);
     if (!hasNoAddedTopLevelEffects(cur.text, cur.abs, null)) return false;
     const direct = collectDirectRuntimeImports(cur.text, cur.abs, afterReader);
