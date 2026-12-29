@@ -651,6 +651,228 @@ export interface DesugarClassesResult {
   skippedClasses: Map<string, string>;
 }
 
+function unwrapObjectLiteralExpr(expr: ts.Expression): ts.ObjectLiteralExpression | undefined {
+  let cur: ts.Expression = expr;
+  for (;;) {
+    if (ts.isParenthesizedExpression(cur) || ts.isSatisfiesExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    if (
+      ts.isAsExpression(cur) &&
+      ts.isTypeReferenceNode(cur.type) &&
+      ts.isIdentifier(cur.type.typeName) &&
+      cur.type.typeName.text === "const"
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    break;
+  }
+  return ts.isObjectLiteralExpression(cur) ? cur : undefined;
+}
+
+function nodeContainsThisSuperOrArguments(root: ts.Node): boolean {
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (
+      n.kind === ts.SyntaxKind.ThisKeyword ||
+      n.kind === ts.SyntaxKind.SuperKeyword ||
+      ts.isMetaProperty(n)
+    ) {
+      found = true;
+      return;
+    }
+    if (ts.isIdentifier(n) && n.text === "arguments") {
+      const p = n.parent;
+      const isPropName =
+        p &&
+        ((ts.isPropertyAccessExpression(p) && p.name === n) ||
+          (ts.isPropertyAssignment(p) && p.name === n) ||
+          (ts.isPropertySignature(p) && p.name === n));
+      if (!isPropName) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(root);
+  return found;
+}
+
+/** Soundly desugar a targeted stateless method/getter inside a top-level `const`
+ *  object literal (`export const obj = { async m(x: T): R { ... } }`) into a
+ *  standalone exported function `obj__m` when `entryName` is `obj__m`. Rejects
+ *  spreads, setters/duplicates on the target name, generators, `this`/`super`/
+ *  `arguments`/`new.target`, and self-references to `obj`. */
+function desugarTargetedObjectLiteralMethod(
+  sf: ts.SourceFile,
+  sourceText: string,
+  entryName: string,
+  fail: (node: ts.Node, msg: string) => never,
+): string | undefined {
+  const sepIdx = entryName.indexOf("__");
+  if (sepIdx <= 0) return undefined;
+  const objName = entryName.slice(0, sepIdx);
+  const memberName = entryName.slice(sepIdx + 2);
+  if (!objName || !memberName || memberName.includes("__")) return undefined;
+
+  // Do not intercept if `objName` is declared as a class.
+  for (const stmt of sf.statements) {
+    if (ts.isClassDeclaration(stmt) && stmt.name?.text === objName) return undefined;
+  }
+
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    const decl = stmt.declarationList.declarations.find(
+      (d) => ts.isIdentifier(d.name) && d.name.text === objName && d.initializer !== undefined,
+    );
+    if (!decl || !decl.initializer) continue;
+    const obj = unwrapObjectLiteralExpr(decl.initializer);
+    if (!obj) return undefined;
+    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) {
+      fail(stmt, `mutable object literal '${objName}' cannot be desugared into a standalone function`);
+    }
+
+    let matchedProp: ts.ObjectLiteralElementLike | undefined;
+    let matchCount = 0;
+    const objPropKey = (name: ts.PropertyName | undefined): string | undefined => {
+      if (!name) return undefined;
+      if (ts.isIdentifier(name)) return name.text;
+      if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name) || ts.isNumericLiteral(name)) return name.text;
+      return undefined;
+    };
+    for (const prop of obj.properties) {
+      if (ts.isSpreadAssignment(prop)) {
+        fail(prop, `object literal '${objName}' with spread property cannot be desugared`);
+      }
+      if ("name" in prop && prop.name && ts.isComputedPropertyName(prop.name)) {
+        fail(prop, `object literal '${objName}' with computed property name cannot be desugared`);
+      }
+      if (ts.isSetAccessorDeclaration(prop) && objPropKey(prop.name) === memberName) {
+        fail(prop, `object literal setter '${objName}.${memberName}' is not supported`);
+      }
+      if (ts.isGetAccessorDeclaration(prop) && objPropKey(prop.name) === memberName) {
+        fail(prop, `object literal getter '${objName}.${memberName}' is not supported`);
+      }
+      const pName =
+        (ts.isMethodDeclaration(prop) ||
+          ts.isGetAccessorDeclaration(prop) ||
+          ts.isPropertyAssignment(prop) ||
+          ts.isShorthandPropertyAssignment(prop))
+          ? objPropKey(prop.name)
+          : undefined;
+      if (pName === memberName) {
+        matchCount += 1;
+        matchedProp = prop;
+      }
+    }
+    if (!matchedProp) return undefined;
+    if (matchCount > 1) {
+      fail(matchedProp, `duplicate property '${memberName}' in object literal '${objName}' is not supported`);
+    }
+
+    let isAsync = false;
+    let typeParamsText = "";
+    let paramsText = "";
+    let retAnn = "";
+    let bodyText = "";
+
+    if (ts.isMethodDeclaration(matchedProp)) {
+      if (!ts.isIdentifier(matchedProp.name)) return undefined;
+      if (matchedProp.asteriskToken) fail(matchedProp, `generator method '${objName}.${memberName}' is not supported`);
+      if (!matchedProp.body) fail(matchedProp, `object literal method '${objName}.${memberName}' has no body`);
+      isAsync = hasModifier(matchedProp, ts.SyntaxKind.AsyncKeyword);
+      typeParamsText = matchedProp.typeParameters?.length
+        ? `<${matchedProp.typeParameters.map((tp) => tp.getText(sf)).join(", ")}>`
+        : "";
+      paramsText = matchedProp.parameters.map((p) => p.getText(sf)).join(", ");
+      retAnn = matchedProp.type ? `: ${matchedProp.type.getText(sf)}` : "";
+      bodyText = matchedProp.body.getText(sf);
+    } else if (
+      ts.isPropertyAssignment(matchedProp) &&
+      ts.isIdentifier(matchedProp.name) &&
+      (ts.isArrowFunction(matchedProp.initializer) || ts.isFunctionExpression(matchedProp.initializer))
+    ) {
+      const fn = matchedProp.initializer;
+      if (ts.isFunctionExpression(fn) && fn.asteriskToken) {
+        fail(matchedProp, `generator property '${objName}.${memberName}' is not supported`);
+      }
+      isAsync = hasModifier(fn, ts.SyntaxKind.AsyncKeyword);
+      typeParamsText = fn.typeParameters?.length
+        ? `<${fn.typeParameters.map((tp) => tp.getText(sf)).join(", ")}>`
+        : "";
+      paramsText = fn.parameters.map((p) => p.getText(sf)).join(", ");
+      retAnn = fn.type ? `: ${fn.type.getText(sf)}` : "";
+      bodyText = ts.isBlock(fn.body) ? fn.body.getText(sf) : `{\n  return (${fn.body.getText(sf)});\n}`;
+    } else {
+      return undefined;
+    }
+
+    if (nodeContainsThisSuperOrArguments(matchedProp)) {
+      fail(
+        matchedProp,
+        `object literal member '${objName}.${memberName}' referencing 'this', 'super', 'arguments', or 'new.target' is not supported`,
+      );
+    }
+    // Reject if `matchedProp` directly OR transitively (through in-file top-level functions/consts/classes)
+    // references `objName`, since replacing `const objName = { ... }` would unbind or rebind it to a global.
+    const topDecls = new Map<string, ts.Node[]>();
+    const addTopDecl = (name: string, n: ts.Node): void => {
+      const arr = topDecls.get(name);
+      if (arr) arr.push(n);
+      else topDecls.set(name, [n]);
+    };
+    for (const s of sf.statements) {
+      if (ts.isFunctionDeclaration(s) && s.name) {
+        addTopDecl(s.name.text, s);
+      } else if (ts.isVariableStatement(s)) {
+        for (const vd of s.declarationList.declarations) {
+          if (ts.isIdentifier(vd.name) && vd !== decl) addTopDecl(vd.name.text, vd);
+        }
+      } else if (ts.isClassDeclaration(s) && s.name) {
+        addTopDecl(s.name.text, s);
+      }
+    }
+    const visitedRefs = new Set<string>();
+    const refQueue = [...collectReferencedIds(matchedProp)];
+    while (refQueue.length > 0) {
+      const ref = refQueue.pop()!;
+      if (ref === objName) {
+        fail(
+          matchedProp,
+          `object literal member '${objName}.${memberName}' referencing enclosing object '${objName}' is not supported`,
+        );
+      }
+      if (visitedRefs.has(ref)) continue;
+      visitedRefs.add(ref);
+      for (const targetNode of topDecls.get(ref) ?? []) {
+        for (const nextRef of collectReferencedIds(targetNode)) {
+          if (!visitedRefs.has(nextRef)) refQueue.push(nextRef);
+        }
+      }
+    }
+
+    const asyncKw = isAsync ? "async " : "";
+    const emittedFn = `export ${asyncKw}function ${objName}__${memberName}${typeParamsText}(${paramsText})${retAnn} ${bodyText}`;
+    const start = stmt.getStart(sf);
+    const end = stmt.getEnd();
+
+    if (stmt.declarationList.declarations.length === 1) {
+      return sourceText.slice(0, start) + emittedFn + sourceText.slice(end);
+    }
+    const remaining = stmt.declarationList.declarations
+      .filter((d) => d !== decl)
+      .map((d) => d.getText(sf))
+      .join(", ");
+    const expKw = hasModifier(stmt, ts.SyntaxKind.ExportKeyword) ? "export " : "";
+    return sourceText.slice(0, start) + `${expKw}const ${remaining};\n${emittedFn}` + sourceText.slice(end);
+  }
+  return undefined;
+}
+
 export function desugarClasses(
   sourceText: string,
   fileName: string,
@@ -659,9 +881,15 @@ export function desugarClasses(
   opts?: DesugarClassesOptions,
 ): DesugarClassesResult {
   const skippedClasses = new Map<string, string>();
-  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  let effectiveText = sourceText;
+  let sf = ts.createSourceFile(fileName, effectiveText, ts.ScriptTarget.Latest, true);
+  const objDesugared = desugarTargetedObjectLiteralMethod(sf, effectiveText, entryName, fail);
+  if (objDesugared !== undefined) {
+    effectiveText = objDesugared;
+    sf = ts.createSourceFile(fileName, effectiveText, ts.ScriptTarget.Latest, true);
+  }
   const hasClass = sf.statements.some((s) => ts.isClassDeclaration(s));
-  if (!hasClass) return { source: sourceText, skippedClasses };
+  if (!hasClass) return { source: effectiveText, skippedClasses };
   const rootDir = dirname(resolve(fileName));
   const rootTypeEnv = collectModuleTypes(sf, rootDir);
   const typeLoader = new CrossFileTypeLoader([rootDir, ...(opts?.resolveDirs ?? [])], opts?.readFile);

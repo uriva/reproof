@@ -12,7 +12,15 @@ import { computeCongruentUnchangedCallers, computeCrossFileCoveredAddedCallables
 import { fuzzSourcePair } from "../dist/fuzz.js";
 import { loadLibraryExports } from "../dist/libload.js";
 import { parseLeanAxioms } from "../dist/proof.js";
-import { CrossFileTypeLoader, resolveConstInitCrossFile, resolvePackageDtsExport } from "../dist/resolve-types.js";
+import {
+  CrossFileTypeLoader,
+  resolveAmbientGlobalDecls,
+  resolveConstInitCrossFile,
+  resolveEnumCrossFile,
+  resolveLocalImportExport,
+  resolveNamespaceMemberTypeCrossFile,
+  resolvePackageDtsExport,
+} from "../dist/resolve-types.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(repoRoot, "dist", "cli.js");
@@ -2767,6 +2775,272 @@ export function serializeBatch(xs: number[]): string {
     const caller = report.entries.find((e) => e.displayName === "serializeBatch");
     assert.ok(caller && caller.verdict === "proven" && caller.customAxioms === 0);
     assert.ok(caller.summary.includes("congruence:"), `expected congruence summary, got ${caller.summary}`);
+  });
+
+  // ---- Wave 3: Object-literal methods, cross-file enum/namespace/local-export resolution, and ambient globals ----
+  await test("unit: const object-literal method extraction & desugaring are sound (isolates methods, flags data-prop changes, rejects this/spread/computed/getter/let)", () => {
+    const beforeObj = `export const storeAdapter = {
+  tag: "v1",
+  async detect(dir: string): Promise<string> {
+    return dir + "/cfg";
+  },
+  lookup(key: string): number {
+    return key.length;
+  },
+};
+export function useStore(d: string): Promise<string> {
+  return storeAdapter.detect(d);
+}
+`;
+    const afterMethodOnly = `export const storeAdapter = {
+  tag: "v1",
+  async detect(dir: string): Promise<string> {
+    const suffix = "/cfg";
+    return dir + suffix;
+  },
+  lookup(key: string): number {
+    return key.length;
+  },
+};
+export function useStore(d: string): Promise<string> {
+  return storeAdapter.detect(d);
+}
+`;
+    // 1. Positive: changing only `detect` extracts `storeAdapter__detect` and transitively impacts `useStore`,
+    //    without dragging in untouched sibling `storeAdapter.lookup` or emitting top-level property noise.
+    const pairs1 = extractChangedCallables({
+      status: "M",
+      beforePath: "src/adapter.ts",
+      afterPath: "src/adapter.ts",
+      beforeText: beforeObj,
+      afterText: afterMethodOnly,
+    });
+    const names1 = pairs1.map((p) => p.displayName).sort();
+    assert.deepEqual(names1, ["storeAdapter.detect", "useStore"], `unexpected pairs: ${JSON.stringify(names1)}`);
+
+    // 2. Desugar emits standalone exported async function `storeAdapter__detect`.
+    const desugared = desugarClasses(afterMethodOnly, "src/adapter.ts", "storeAdapter__detect", (_n, msg) => {
+      throw new Error(msg);
+    });
+    assert.ok(desugared.source.includes("export async function storeAdapter__detect(dir: string): Promise<string>"));
+
+    // 3. Negative: modifying non-callable data prop `tag` alongside method MUST emit `storeAdapter (object properties)` top-level pair.
+    const afterDataChange = afterMethodOnly.replace(`tag: "v1"`, `tag: "v2"`);
+    const pairsData = extractChangedCallables({
+      status: "M",
+      beforePath: "src/adapter.ts",
+      afterPath: "src/adapter.ts",
+      beforeText: beforeObj,
+      afterText: afterDataChange,
+    });
+    assert.ok(
+      pairsData.some((p) => p.changeKind === "top-level" && p.displayName === "storeAdapter (object properties)"),
+      `expected top-level object property entry, got ${JSON.stringify(pairsData.map((p) => [p.changeKind, p.displayName]))}`,
+    );
+
+    // 3b. Negative: two-step re-export via object property alias (`export const api = { scale: sharedScale }`) MUST stay publicly exposed.
+    const twoStepObjFiles = [
+      { status: "M", beforePath: "src/provider.ts", afterPath: "src/provider.ts", beforeText: `export const api = { f(n: number): number { return n; } };\n`, afterText: `import { sharedScale } from "./shared/scale";\nexport const api = { f(n: number): number { return n; }, scale: sharedScale };\n` },
+      { status: "A", beforePath: "src/shared/scale.ts", afterPath: "src/shared/scale.ts", beforeText: null, afterText: `export function sharedScale(n: number): number { return n * 2; }\n` },
+    ];
+    const twoStepAdded = extractChangedCallables(twoStepObjFiles[1]);
+    const twoStepAudited = [{ file: "src/provider.ts", name: "api__f", displayName: "api.f", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0 }];
+    assert.equal(
+      computeCrossFileCoveredAddedCallables(twoStepObjFiles, twoStepAdded, twoStepAudited, work).size,
+      0,
+      "object property re-exporting helper (`{ scale: sharedScale }`) must stay publicly exposed",
+    );
+
+    // 4. Negative: changing method `lookup()` -> getter `get lookup()` MUST NOT pair as modified method (emits removed + top-level).
+    const afterGetter = beforeObj.replace("lookup(key: string): number {\n    return key.length;\n  }", "get lookup(): number {\n    return 1;\n  }");
+    const pairsGetter = extractChangedCallables({
+      status: "M",
+      beforePath: "src/adapter.ts",
+      afterPath: "src/adapter.ts",
+      beforeText: beforeObj,
+      afterText: afterGetter,
+    });
+    assert.ok(pairsGetter.some((p) => p.changeKind === "removed" && p.displayName === "storeAdapter.lookup"));
+    assert.ok(pairsGetter.some((p) => p.changeKind === "top-level" && p.displayName === "storeAdapter (object properties)"));
+
+    // 4b. Negative: dropping `export { obj }` or `export default obj` while refactoring a method MUST emit a top-level entry.
+    const reExpBefore = `const box = { calc(n: number): number { return n + 1; } };\nexport { box };\n`;
+    const reExpAfter = `const box = { calc(n: number): number { return 1 + n; } };\n`;
+    const pairsReExp = extractChangedCallables({
+      status: "M",
+      beforePath: "src/reexp.ts",
+      afterPath: "src/reexp.ts",
+      beforeText: reExpBefore,
+      afterText: reExpAfter,
+    });
+    assert.ok(
+      pairsReExp.some((p) => p.changeKind === "top-level" && p.displayName === "box (object properties)"),
+      `dropping \`export { box }\` must emit top-level object property entry, got ${JSON.stringify(pairsReExp.map((p) => [p.changeKind, p.displayName]))}`,
+    );
+
+    // 5. Negative: desugarClasses MUST reject `this`, `arguments`, direct & transitive self-reference, spread, computed prop, getter, and `let`.
+    const expectReject = (src, entry, label) => {
+      assert.throws(
+        () =>
+          desugarClasses(src, "src/bad.ts", entry, (_n, msg) => {
+            throw new Error(msg);
+          }),
+        label,
+      );
+    };
+    expectReject(`export const o = { a: 1, m(): number { return this.a; } };`, "o__m", "this");
+    expectReject(`export const o = { m(): number { return arguments.length; } };`, "o__m", "arguments");
+    expectReject(`export const o = { a: 1, m(): number { return o.a; } };`, "o__m", "self-ref");
+    expectReject(`function helper(): number { return o.a; } export const o = { a: 1, m(): number { return helper(); } };`, "o__m", "transitive self-ref");
+    expectReject(`const base = { a: 1 }; export const o = { ...base, m(): number { return 1; } };`, "o__m", "spread");
+    expectReject(`const k = "m"; export const o = { [k](): number { return 2; }, m(): number { return 1; } };`, "o__m", "computed");
+    expectReject(`export const o = { get m(): number { return 1; } };`, "o__m", "getter");
+    expectReject(`export let o = { m(): number { return 1; } };`, "o__m", "mutable let");
+  });
+
+  await test("unit: resolveEnumCrossFile, resolveNamespaceMemberTypeCrossFile, resolveLocalImportExport (transitive hash), and resolveAmbientGlobalDecls", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-wave3-resolve-"));
+    try {
+      mkdirSync(join(tmpDir, "src", "nested"), { recursive: true });
+      writeFileSync(join(tmpDir, "package.json"), JSON.stringify({ name: "demo-app", version: "1.0.0" }));
+      writeFileSync(join(tmpDir, "src", "global.d.ts"), `declare var __DEV_MODE__: boolean;\ndeclare const __APP_TAG__: string;\n`);
+      writeFileSync(join(tmpDir, "src", "env.d.ts"), `export {};\ndeclare global {\n  const __BUILD_ID__: number;\n}\nexport const ignoredExport = 1;\n`);
+      writeFileSync(
+        join(tmpDir, "src", "enums.ts"),
+        `export enum Kind { Alpha = "a", Beta = "b" }\nexport type PublicTone = "warm" | "cool";\ntype PrivateTone = "secret";\nexport namespace Codec {\n  export type Mapper<T> = (x: T) => string;\n}\n`,
+      );
+      writeFileSync(join(tmpDir, "src", "leaf.ts"), `export function leafStep(n: number): number { return n + 1; }\n`);
+      writeFileSync(
+        join(tmpDir, "src", "helper.ts"),
+        `import { leafStep } from "./leaf";\nexport function runHelper(n: number): number { return leafStep(n) * 2; }\n`,
+      );
+      writeFileSync(join(tmpDir, "src", "barrel.ts"), `export { Kind } from "./enums";\nexport { runHelper } from "./helper";\n`);
+      const entryPath = join(tmpDir, "src", "nested", "main.ts");
+      writeFileSync(
+        entryPath,
+        `import * as enumMod from "../enums";\nimport { Kind, runHelper } from "../barrel";\nimport { Codec } from "../enums";\nexport const v = [Kind.Alpha, runHelper(1), enumMod, Codec];\n`,
+      );
+
+      const loader = new CrossFileTypeLoader([join(tmpDir, "src", "nested"), join(tmpDir, "src")]);
+      const mainEnv = loader.loadModule(join(tmpDir, "src", "nested"), "./main.ts");
+      assert.ok(mainEnv, "expected mainEnv");
+
+      // 1. Cross-file enum through barrel
+      const enumHit = resolveEnumCrossFile(mainEnv, "Kind", loader);
+      assert.ok(enumHit && enumHit.node.name.text === "Kind", "expected Kind enum across barrel");
+
+      // 2. Namespace import member type (`enumMod.PublicTone` found, non-exported `enumMod.PrivateTone` rejected)
+      const nsPub = resolveNamespaceMemberTypeCrossFile(mainEnv, "enumMod", "PublicTone", loader);
+      assert.ok(nsPub && nsPub.kind === "typeAlias", "expected exported enumMod.PublicTone");
+      const nsPriv = resolveNamespaceMemberTypeCrossFile(mainEnv, "enumMod", "PrivateTone", loader);
+      assert.equal(nsPriv, undefined, "non-exported PrivateTone must NOT resolve via namespace import");
+
+      // 3. TS `namespace Codec { export type Mapper<T> = ... }`
+      const nsDecl = resolveNamespaceMemberTypeCrossFile(mainEnv, "Codec", "Mapper", loader);
+      assert.ok(nsDecl && nsDecl.kind === "typeAlias" && nsDecl.typeParams?.length === 1, "expected Codec.Mapper<T>");
+
+      // 4. Local import export + transitive dependency contentHash sensitivity
+      const local1 = resolveLocalImportExport(loader, join(tmpDir, "src", "nested"), "../barrel", "runHelper");
+      assert.ok(local1 && local1.kind === "function" && local1.contentHash.length === 16);
+
+      // Mutate transitive `leaf.ts` -> contentHash MUST change on fresh loader!
+      writeFileSync(join(tmpDir, "src", "leaf.ts"), `export function leafStep(n: number): number { return n + 2; }\n`);
+      const loader2 = new CrossFileTypeLoader([join(tmpDir, "src", "nested"), join(tmpDir, "src")]);
+      const local2 = resolveLocalImportExport(loader2, join(tmpDir, "src", "nested"), "../barrel", "runHelper");
+      assert.ok(local2 && local2.contentHash !== local1.contentHash, "transitive leaf change MUST change contentHash");
+
+      // 4b. Negative/visibility: private non-exported helper must NOT shadow `export * from "./real"`,
+      //     and `import x = require("./leaf")` transitive dep edits MUST change contentHash.
+      writeFileSync(join(tmpDir, "src", "real-fn.ts"), `export function shadowed(n: number): number { return n + 10; }\n`);
+      writeFileSync(
+        join(tmpDir, "src", "star-barrel.ts"),
+        `function shadowed(n: number): number { return n - 999; }\nexport * from "./real-fn";\n`,
+      );
+      const starHit = resolveLocalImportExport(loader2, join(tmpDir, "src", "nested"), "../star-barrel", "shadowed");
+      assert.ok(starHit && starHit.kind === "function" && starHit.filePath.endsWith("real-fn.ts"), "private local must NOT shadow export *");
+
+      writeFileSync(join(tmpDir, "src", "cjs-leaf.ts"), `export = function(n: number): number { return n + 1; };\n`);
+      writeFileSync(join(tmpDir, "src", "cjs-user.ts"), `import leaf = require("./cjs-leaf");\nexport function runCjs(n: number): number { return leaf(n); }\n`);
+      const cjs1 = resolveLocalImportExport(loader2, join(tmpDir, "src", "nested"), "../cjs-user", "runCjs");
+      writeFileSync(join(tmpDir, "src", "cjs-leaf.ts"), `export = function(n: number): number { return n + 2; };\n`);
+      const loader3 = new CrossFileTypeLoader([join(tmpDir, "src", "nested"), join(tmpDir, "src")]);
+      const cjs2 = resolveLocalImportExport(loader3, join(tmpDir, "src", "nested"), "../cjs-user", "runCjs");
+      assert.ok(cjs1 && cjs2 && cjs1.contentHash !== cjs2.contentHash, "import = require() dep change MUST change contentHash");
+
+      // 5. Ambient global discovery (script-mode global.d.ts + declare global in env.d.ts + monorepo root above pkg package.json)
+      mkdirSync(join(tmpDir, "packages", "sub", "src"), { recursive: true });
+      writeFileSync(join(tmpDir, "packages", "sub", "package.json"), JSON.stringify({ name: "sub-pkg" }));
+      writeFileSync(join(tmpDir, "global.d.ts"), `declare const __MONO_ROOT__: boolean;\n`);
+      const ambients = resolveAmbientGlobalDecls(join(tmpDir, "src", "nested"));
+      assert.equal(ambients.get("__DEV_MODE__")?.type, "boolean");
+      assert.equal(ambients.get("__DEV_MODE__")?.kind, "var");
+      assert.equal(ambients.get("__APP_TAG__")?.type, "string");
+      assert.equal(ambients.get("__APP_TAG__")?.kind, "const");
+      assert.equal(ambients.get("__BUILD_ID__")?.type, "number");
+      assert.equal(ambients.has("ignoredExport"), false);
+      const monoAmbients = resolveAmbientGlobalDecls(join(tmpDir, "packages", "sub", "src"));
+      assert.equal(monoAmbients.get("__MONO_ROOT__")?.type, "boolean");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- E2E: exported const object-literal method refactored to internal helper passes --strict (exit 0, 0 axioms) ----
+  writeRel(
+    "src/provider.ts",
+    `export const calcProvider = {
+  score(n: number): number {
+    const twice = n * 2;
+    return twice + 5;
+  },
+  label(name: string): string {
+    return "item:" + name;
+  },
+};
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "object-literal provider base");
+  const objProvBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/provider-internal.ts",
+    `export function computeScore(n: number): number {
+  return 5 + n * 2;
+}
+`,
+  );
+  writeRel(
+    "src/provider.ts",
+    `import { computeScore } from "./provider-internal";
+
+export const calcProvider = {
+  score(n: number): number {
+    return computeScore(n);
+  },
+  label(name: string): string {
+    return "item:" + name;
+  },
+};
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "object-literal provider refactor");
+  const objProvClean = git("rev-parse", "HEAD");
+
+  await test("e2e: exported const object-literal method refactored to internal helper module proves under --strict (exit 0, 0 axioms)", () => {
+    const res = runDiff([`${objProvBase}..${objProvClean}`, "--strict", "--json"]);
+    assert.equal(res.status, 0, `expected exit 0 under --strict, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    assert.equal(report.counts.proven, 1);
+    const entry = report.entries[0];
+    assert.equal(entry.displayName, "calcProvider.score");
+    assert.equal(entry.verdict, "proven");
+    assert.equal(entry.proofMethod, "lean");
+    assert.equal(entry.customAxioms, 0);
+    assert.equal(entry.fuzz.status, "passed");
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

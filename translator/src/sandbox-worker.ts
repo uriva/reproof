@@ -64,6 +64,7 @@ export interface FuzzSandboxJob {
   afterEntry: string;
   sigHints: SandboxFnSignatureHints;
   timeoutMs: number;
+  ambientGlobals?: Record<string, boolean | string | number>;
 }
 
 export type SandboxJob = CounterexampleSandboxJob | FuzzSandboxJob;
@@ -104,6 +105,7 @@ function makeSafeProcess(host: SandboxHostBridge): Record<string, unknown> {
 function makeSandboxContext(
   host: SandboxHostBridge,
   reflectSource?: string,
+  ambientGlobals?: Record<string, boolean | string | number>,
 ): { ctx: vmTypes.Context; cleanup: () => void } {
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const trackedSetTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
@@ -207,6 +209,16 @@ function makeSandboxContext(
     performance: globalThis.performance,
     process: makeSafeProcess(host),
   });
+
+  if (ambientGlobals && typeof ambientGlobals === "object") {
+    for (const [name, val] of Object.entries(ambientGlobals)) {
+      if (name === "__proto__" || name === "constructor" || name === "prototype") continue;
+      if (name in ctx) continue;
+      if (typeof val === "boolean" || typeof val === "string" || typeof val === "number") {
+        (ctx as Record<string, unknown>)[name] = val;
+      }
+    }
+  }
 
   if (reflectSource) {
     try {
@@ -1342,8 +1354,8 @@ async function compareOutcomesAsync(
 }
 
 async function runFuzzJob(host: SandboxHostBridge, job: FuzzSandboxJob): Promise<unknown> {
-  const sbA = makeSandboxContext(host, job.beforeBundle.reflectSource);
-  const sbB = makeSandboxContext(host, job.afterBundle.reflectSource);
+  const sbA = makeSandboxContext(host, job.beforeBundle.reflectSource, job.ambientGlobals);
+  const sbB = makeSandboxContext(host, job.afterBundle.reflectSource, job.ambientGlobals);
   try {
     let modA: Record<string, unknown>;
     let modB: Record<string, unknown>;

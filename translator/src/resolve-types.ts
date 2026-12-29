@@ -22,11 +22,14 @@ export interface ModuleTypeEnv {
   typeAliases: Map<string, ts.TypeNode>;
   interfaces: Map<string, ts.InterfaceDeclaration>;
   classes: Map<string, ts.ClassDeclaration>;
+  enums: Map<string, ts.EnumDeclaration>;
   constInits: Map<string, ts.Expression>;
+  varDecls: Map<string, ts.VariableDeclaration>;
   functions: Map<string, ts.FunctionDeclaration[]>;
   localExports: Map<string, string>;
   exportEquals?: string;
   namespaces: Map<string, ts.ModuleDeclaration[]>;
+  namespaceImports: Map<string, string>;
   importedFrom: Map<string, ImportedSymbol>;
   reexports: Map<string, ImportedSymbol>;
   starReexports: string[];
@@ -432,10 +435,13 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
   const typeAliases = new Map<string, ts.TypeNode>();
   const interfaces = new Map<string, ts.InterfaceDeclaration>();
   const classes = new Map<string, ts.ClassDeclaration>();
+  const enums = new Map<string, ts.EnumDeclaration>();
   const constInits = new Map<string, ts.Expression>();
+  const varDecls = new Map<string, ts.VariableDeclaration>();
   const functions = new Map<string, ts.FunctionDeclaration[]>();
   const localExports = new Map<string, string>();
   const namespaces = new Map<string, ts.ModuleDeclaration[]>();
+  const namespaceImports = new Map<string, string>();
   let exportEquals: string | undefined;
   const importedFrom = new Map<string, ImportedSymbol>();
   const reexports = new Map<string, ImportedSymbol>();
@@ -455,6 +461,8 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
           const exportedName = el.propertyName ? el.propertyName.text : local;
           importedFrom.set(local, { spec, exportedName });
         }
+      } else if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
+        namespaceImports.set(clause.namedBindings.name.text, spec);
       }
     } else if (ts.isImportEqualsDeclaration(stmt) && ts.isExternalModuleReference(stmt.moduleReference)) {
       if (ts.isStringLiteral(stmt.moduleReference.expression)) {
@@ -489,14 +497,20 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
       interfaces.set(stmt.name.text, stmt);
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       classes.set(stmt.name.text, stmt);
+    } else if (ts.isEnumDeclaration(stmt)) {
+      enums.set(stmt.name.text, stmt);
     } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       const list = functions.get(stmt.name.text);
       if (list) list.push(stmt);
       else functions.set(stmt.name.text, [stmt]);
-    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+    } else if (ts.isVariableStatement(stmt)) {
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
       for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.initializer) {
-          constInits.set(decl.name.text, decl.initializer);
+        if (ts.isIdentifier(decl.name)) {
+          varDecls.set(decl.name.text, decl);
+          if (isConst && decl.initializer) {
+            constInits.set(decl.name.text, decl.initializer);
+          }
         }
       }
     } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
@@ -514,7 +528,9 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
     if (typeAliases.has(local) && !typeAliases.has(exported)) typeAliases.set(exported, typeAliases.get(local)!);
     if (interfaces.has(local) && !interfaces.has(exported)) interfaces.set(exported, interfaces.get(local)!);
     if (classes.has(local) && !classes.has(exported)) classes.set(exported, classes.get(local)!);
+    if (enums.has(local) && !enums.has(exported)) enums.set(exported, enums.get(local)!);
     if (constInits.has(local) && !constInits.has(exported)) constInits.set(exported, constInits.get(local)!);
+    if (varDecls.has(local) && !varDecls.has(exported)) varDecls.set(exported, varDecls.get(local)!);
     if (functions.has(local) && !functions.has(exported)) functions.set(exported, functions.get(local)!);
     if (namespaces.has(local) && !namespaces.has(exported)) namespaces.set(exported, namespaces.get(local)!);
   }
@@ -525,11 +541,14 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
     typeAliases,
     interfaces,
     classes,
+    enums,
     constInits,
+    varDecls,
     functions,
     localExports,
     exportEquals,
     namespaces,
+    namespaceImports,
     importedFrom,
     reexports,
     starReexports,
@@ -1003,4 +1022,534 @@ export function extractStringKeys(node: ts.TypeNode): string[] | undefined {
     return out;
   }
   return undefined;
+}
+
+/** Resolve an `enum` declaration across file/import/re-export chains. */
+export function resolveEnumCrossFile(
+  env: ModuleTypeEnv,
+  name: string,
+  loader: CrossFileTypeLoader,
+  visited = new Set<string>(),
+): { node: ts.EnumDeclaration; env: ModuleTypeEnv } | undefined {
+  const key = `${env.sf.fileName}:${name}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  const direct = env.enums.get(name);
+  if (direct) return { node: direct, env };
+
+  const aliased = env.localExports.get(name);
+  if (aliased && env.enums.has(aliased)) {
+    return { node: env.enums.get(aliased)!, env };
+  }
+
+  const reexp = env.reexports.get(name);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveEnumCrossFile(next, reexp.exportedName, loader, visited);
+  }
+
+  const imp = env.importedFrom.get(name);
+  if (imp) {
+    const next = loader.loadModule(env.dir, imp.spec);
+    if (next) return resolveEnumCrossFile(next, imp.exportedName, loader, visited);
+  }
+
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveEnumCrossFile(next, name, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+export type ResolvedNamespaceMemberType =
+  | { kind: "typeAlias"; node: ts.TypeNode; typeParams?: ts.NodeArray<ts.TypeParameterDeclaration>; env: ModuleTypeEnv }
+  | { kind: "interface"; node: ts.InterfaceDeclaration; env: ModuleTypeEnv }
+  | { kind: "class"; node: ts.ClassDeclaration; env: ModuleTypeEnv }
+  | { kind: "enum"; node: ts.EnumDeclaration; env: ModuleTypeEnv };
+
+function resolveMemberInNamespaceDecls(
+  decls: readonly ts.ModuleDeclaration[],
+  memberName: string,
+  env: ModuleTypeEnv,
+): ResolvedNamespaceMemberType | undefined {
+  for (const ns of decls) {
+    if (!ns.body || !ts.isModuleBlock(ns.body)) continue;
+    for (const stmt of ns.body.statements) {
+      if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === memberName) {
+        return { kind: "typeAlias", node: stmt.type, typeParams: stmt.typeParameters, env };
+      }
+      if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === memberName) {
+        return { kind: "interface", node: stmt, env };
+      }
+      if (ts.isClassDeclaration(stmt) && stmt.name?.text === memberName) {
+        return { kind: "class", node: stmt, env };
+      }
+      if (ts.isEnumDeclaration(stmt) && stmt.name.text === memberName) {
+        return { kind: "enum", node: stmt, env };
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Resolve a qualified type `ns.Member` across both namespace imports
+ *  (`import * as ns from "./mod"`) and TypeScript `namespace ns { ... }` blocks
+ *  (local, imported, or re-exported). */
+export function resolveNamespaceMemberTypeCrossFile(
+  env: ModuleTypeEnv,
+  nsName: string,
+  memberName: string,
+  loader: CrossFileTypeLoader,
+  visited = new Set<string>(),
+): ResolvedNamespaceMemberType | undefined {
+  const key = `${env.sf.fileName}:${nsName}.${memberName}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  const nsSpec = env.namespaceImports.get(nsName);
+  if (nsSpec) {
+    const target = loader.loadModule(env.dir, nsSpec);
+    if (!target) return undefined;
+    return resolveExportedTypeInEnv(target, memberName, loader, visited);
+  }
+
+  const localNs = env.namespaces.get(nsName);
+  if (localNs && localNs.length > 0) {
+    const hit = resolveMemberInNamespaceDecls(localNs, memberName, env);
+    if (hit) return hit;
+  }
+
+  const imp = env.importedFrom.get(nsName);
+  if (imp) {
+    const next = loader.loadModule(env.dir, imp.spec);
+    if (next) return resolveNamespaceMemberTypeCrossFile(next, imp.exportedName, memberName, loader, visited);
+  }
+
+  const reexp = env.reexports.get(nsName);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveNamespaceMemberTypeCrossFile(next, reexp.exportedName, memberName, loader, visited);
+  }
+
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveNamespaceMemberTypeCrossFile(next, nsName, memberName, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+function resolveExportedTypeInEnv(
+  env: ModuleTypeEnv,
+  name: string,
+  loader: CrossFileTypeLoader,
+  visited: Set<string>,
+): ResolvedNamespaceMemberType | undefined {
+  const key = `${env.sf.fileName}::type:${name}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  const isExportedStmt = (stmt: ts.Statement, localName: string): boolean => {
+    const hasExp = ts.canHaveModifiers(stmt) && Boolean(ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+    if (hasExp) return true;
+    for (const [expName, orig] of env.localExports) {
+      if (expName === name && orig === localName) return true;
+    }
+    return false;
+  };
+
+  for (const stmt of env.sf.statements) {
+    if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === name && isExportedStmt(stmt, stmt.name.text)) {
+      return { kind: "typeAlias", node: stmt.type, typeParams: stmt.typeParameters, env };
+    }
+    if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === name && isExportedStmt(stmt, stmt.name.text)) {
+      return { kind: "interface", node: stmt, env };
+    }
+    if (ts.isClassDeclaration(stmt) && stmt.name?.text === name && isExportedStmt(stmt, stmt.name.text)) {
+      return { kind: "class", node: stmt, env };
+    }
+    if (ts.isEnumDeclaration(stmt) && stmt.name.text === name && isExportedStmt(stmt, stmt.name.text)) {
+      return { kind: "enum", node: stmt, env };
+    }
+  }
+  const localAlias = env.localExports.get(name);
+  if (localAlias && localAlias !== name) {
+    for (const stmt of env.sf.statements) {
+      if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === localAlias) {
+        return { kind: "typeAlias", node: stmt.type, typeParams: stmt.typeParameters, env };
+      }
+      if (ts.isInterfaceDeclaration(stmt) && stmt.name.text === localAlias) {
+        return { kind: "interface", node: stmt, env };
+      }
+      if (ts.isClassDeclaration(stmt) && stmt.name?.text === localAlias) {
+        return { kind: "class", node: stmt, env };
+      }
+      if (ts.isEnumDeclaration(stmt) && stmt.name.text === localAlias) {
+        return { kind: "enum", node: stmt, env };
+      }
+    }
+  }
+  const reexp = env.reexports.get(name);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveExportedTypeInEnv(next, reexp.exportedName, loader, visited);
+  }
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveExportedTypeInEnv(next, name, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+type ResolvedLocalExportBody =
+  | { kind: "function"; decls: ts.FunctionDeclaration[]; env: ModuleTypeEnv }
+  | { kind: "var"; decl: ts.VariableDeclaration; env: ModuleTypeEnv }
+  | { kind: "class"; node: ts.ClassDeclaration; env: ModuleTypeEnv }
+  | { kind: "enum"; node: ts.EnumDeclaration; env: ModuleTypeEnv }
+  | { kind: "interface"; node: ts.InterfaceDeclaration; env: ModuleTypeEnv }
+  | { kind: "typeAlias"; node: ts.TypeNode; env: ModuleTypeEnv }
+  | { kind: "namespace"; decls: ts.ModuleDeclaration[]; env: ModuleTypeEnv };
+
+export type ResolvedLocalExport = ResolvedLocalExportBody & {
+  filePath: string;
+  contentHash: string;
+};
+
+/** Resolve an export from a local relative or tsconfig-aliased TS module (never
+ *  npm `node_modules`) along with a deterministic SHA-256 `contentHash` over
+ *  every file along the resolution chain. Enables sound world-threaded opaque
+ *  helper fallback when a transitively imported local file contains unsupported
+ *  declarations (e.g. custom `Error` subclasses or top-level runtime constructs). */
+export function resolveLocalImportExport(
+  loader: CrossFileTypeLoader,
+  fromDir: string,
+  spec: string,
+  exportName: string,
+): ResolvedLocalExport | undefined {
+  const entryEnv = loader.loadModule(fromDir, spec);
+  if (!entryEnv) return undefined;
+  // Strictly for local repo modules, never npm packages.
+  if (loader.getPackageMeta(entryEnv.sf.fileName)) return undefined;
+
+  const visited = new Set<string>();
+  const chainFiles: Array<{ filePath: string; text: string }> = [];
+  const seenFiles = new Set<string>();
+  const recordFile = (env: ModuleTypeEnv): void => {
+    const abs = resolve(env.sf.fileName);
+    if (seenFiles.has(abs)) return;
+    seenFiles.add(abs);
+    chainFiles.push({ filePath: abs, text: env.sf.getFullText() });
+  };
+
+  const hasMod = (node: ts.Node, kind: ts.SyntaxKind): boolean =>
+    ts.canHaveModifiers(node) && Boolean(ts.getModifiers(node)?.some((m) => m.kind === kind));
+
+  const findLocalDeclInEnv = (
+    env: ModuleTypeEnv,
+    targetName: string,
+    requireExportMod: boolean,
+  ): ResolvedLocalExportBody | undefined => {
+    const fnDecls: ts.FunctionDeclaration[] = [];
+    const nsDecls: ts.ModuleDeclaration[] = [];
+    let foundVar: ts.VariableDeclaration | undefined;
+    let foundClass: ts.ClassDeclaration | undefined;
+    let foundEnum: ts.EnumDeclaration | undefined;
+    let foundIface: ts.InterfaceDeclaration | undefined;
+    let foundAlias: ts.TypeNode | undefined;
+
+    for (const stmt of env.sf.statements) {
+      const isExp = hasMod(stmt, ts.SyntaxKind.ExportKeyword);
+      const isDef = hasMod(stmt, ts.SyntaxKind.DefaultKeyword);
+      const matchesName = (declName: string): boolean => {
+        if (requireExportMod) {
+          if (targetName === "default") return isExp && isDef;
+          return isExp && declName === targetName;
+        }
+        return declName === targetName;
+      };
+
+      if (ts.isFunctionDeclaration(stmt)) {
+        if ((stmt.name && matchesName(stmt.name.text)) || (requireExportMod && targetName === "default" && isExp && isDef)) {
+          fnDecls.push(stmt);
+        }
+      } else if (ts.isVariableStatement(stmt)) {
+        if (!requireExportMod || isExp) {
+          for (const d of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text === targetName && !foundVar) {
+              foundVar = d;
+            }
+          }
+        }
+      } else if (ts.isClassDeclaration(stmt)) {
+        if ((stmt.name && matchesName(stmt.name.text)) || (requireExportMod && targetName === "default" && isExp && isDef)) {
+          if (!foundClass) foundClass = stmt;
+        }
+      } else if (ts.isEnumDeclaration(stmt)) {
+        if (matchesName(stmt.name.text) && !foundEnum) foundEnum = stmt;
+      } else if (ts.isInterfaceDeclaration(stmt)) {
+        if (matchesName(stmt.name.text) && !foundIface) foundIface = stmt;
+      } else if (ts.isTypeAliasDeclaration(stmt)) {
+        if (matchesName(stmt.name.text) && !foundAlias) foundAlias = stmt.type;
+      } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+        if (matchesName(stmt.name.text)) nsDecls.push(stmt);
+      }
+    }
+
+    if (fnDecls.length > 0) return { kind: "function", decls: fnDecls, env };
+    if (foundVar) return { kind: "var", decl: foundVar, env };
+    if (foundClass) return { kind: "class", node: foundClass, env };
+    if (foundEnum) return { kind: "enum", node: foundEnum, env };
+    if (foundIface) return { kind: "interface", node: foundIface, env };
+    if (foundAlias) return { kind: "typeAlias", node: foundAlias, env };
+    if (nsDecls.length > 0) return { kind: "namespace", decls: nsDecls, env };
+    return undefined;
+  };
+
+  const resolveInEnv = (env: ModuleTypeEnv, name: string): ResolvedLocalExportBody | undefined => {
+    const key = `${env.sf.fileName}:${name}`;
+    if (visited.has(key)) return undefined;
+    visited.add(key);
+    recordFile(env);
+
+    if (name === "default" && env.exportEquals) {
+      const imp = env.importedFrom.get(env.exportEquals);
+      if (imp) {
+        const next = loader.loadModule(env.dir, imp.spec);
+        if (next && !loader.getPackageMeta(next.sf.fileName)) return resolveInEnv(next, imp.exportedName);
+      }
+      const direct = findLocalDeclInEnv(env, env.exportEquals, false);
+      if (direct) return direct;
+    }
+
+    // 1. Explicitly `export`-modified local declarations (never let private locals shadow re-exports).
+    const directExport = findLocalDeclInEnv(env, name, true);
+    if (directExport) return directExport;
+
+    // 2. Local `export { local as name }` or `export default local`.
+    const localAlias = env.localExports.get(name);
+    if (localAlias) {
+      const imp = env.importedFrom.get(localAlias);
+      if (imp) {
+        const next = loader.loadModule(env.dir, imp.spec);
+        if (next && !loader.getPackageMeta(next.sf.fileName)) return resolveInEnv(next, imp.exportedName);
+      }
+      const directAliased = findLocalDeclInEnv(env, localAlias, false);
+      if (directAliased) return directAliased;
+    }
+
+    // 3. Named re-exports (`export { a as name } from "./mod"`).
+    const reexp = env.reexports.get(name);
+    if (reexp) {
+      const next = loader.loadModule(env.dir, reexp.spec);
+      if (next && !loader.getPackageMeta(next.sf.fileName)) return resolveInEnv(next, reexp.exportedName);
+    }
+
+    // 4. Star re-exports (`export * from "./mod"`).
+    for (const starSpec of env.starReexports) {
+      const next = loader.loadModule(env.dir, starSpec);
+      if (!next || loader.getPackageMeta(next.sf.fileName)) continue;
+      const hit = resolveInEnv(next, name);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  const found = resolveInEnv(entryEnv, exportName);
+  if (!found) return undefined;
+
+  // Transitively collect all reachable local non-type-only imported/re-exported modules
+  // from every file in the resolution chain so any edit in a transitive local dependency
+  // produces a distinct `contentHash` between `before` and `after` git revisions.
+  const depQueue: ModuleTypeEnv[] = [entryEnv, found.env];
+  const depVisited = new Set<string>();
+  const allDepFiles: Array<{ filePath: string; text: string }> = [];
+  while (depQueue.length > 0) {
+    const cur = depQueue.pop()!;
+    const abs = resolve(cur.sf.fileName);
+    if (depVisited.has(abs)) continue;
+    depVisited.add(abs);
+    allDepFiles.push({ filePath: abs, text: cur.sf.getFullText() });
+    for (const stmt of cur.sf.statements) {
+      let depSpec: string | undefined;
+      if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        if (stmt.importClause?.isTypeOnly) continue;
+        const nb = stmt.importClause?.namedBindings;
+        if (
+          stmt.importClause &&
+          !stmt.importClause.name &&
+          nb &&
+          ts.isNamedImports(nb) &&
+          nb.elements.length > 0 &&
+          nb.elements.every((el) => el.isTypeOnly)
+        ) {
+          continue;
+        }
+        depSpec = stmt.moduleSpecifier.text;
+      } else if (
+        ts.isImportEqualsDeclaration(stmt) &&
+        ts.isExternalModuleReference(stmt.moduleReference) &&
+        ts.isStringLiteral(stmt.moduleReference.expression)
+      ) {
+        depSpec = stmt.moduleReference.expression.text;
+      } else if (
+        ts.isExportDeclaration(stmt) &&
+        !stmt.isTypeOnly &&
+        stmt.moduleSpecifier &&
+        ts.isStringLiteral(stmt.moduleSpecifier)
+      ) {
+        if (
+          stmt.exportClause &&
+          ts.isNamedExports(stmt.exportClause) &&
+          stmt.exportClause.elements.length > 0 &&
+          stmt.exportClause.elements.every((el) => el.isTypeOnly)
+        ) {
+          continue;
+        }
+        depSpec = stmt.moduleSpecifier.text;
+      }
+      if (!depSpec) continue;
+      const next = loader.loadModule(cur.dir, depSpec);
+      if (next && !loader.getPackageMeta(next.sf.fileName)) {
+        depQueue.push(next);
+      }
+    }
+  }
+  for (const f of chainFiles) {
+    if (!depVisited.has(f.filePath)) {
+      depVisited.add(f.filePath);
+      allDepFiles.push(f);
+    }
+  }
+  allDepFiles.sort((a, b) => a.filePath.localeCompare(b.filePath));
+
+  const hash = createHash("sha256");
+  hash.update(`local:${exportName}\0`);
+  for (const f of allDepFiles) {
+    hash.update(`file:${f.filePath}\0${f.text.replace(/\r\n/g, "\n")}\0`);
+  }
+  const contentHash = hash.digest("hex").slice(0, 16);
+  return {
+    ...found,
+    filePath: resolve(found.env.sf.fileName),
+    contentHash,
+  } as ResolvedLocalExport;
+}
+
+export interface AmbientGlobalDecl {
+  name: string;
+  type: "boolean" | "string" | "number";
+  kind: "const" | "var" | "let";
+  filePath: string;
+}
+
+function classifyAmbientPrimitiveType(t: ts.TypeNode | undefined): "boolean" | "string" | "number" | undefined {
+  if (!t) return undefined;
+  if (t.kind === ts.SyntaxKind.BooleanKeyword) return "boolean";
+  if (t.kind === ts.SyntaxKind.StringKeyword) return "string";
+  if (t.kind === ts.SyntaxKind.NumberKeyword) return "number";
+  return undefined;
+}
+
+function collectAmbientVarsFromStatements(
+  stmts: readonly ts.Statement[],
+  filePath: string,
+  requireDeclareMod: boolean,
+  out: Map<string, AmbientGlobalDecl>,
+): void {
+  for (const stmt of stmts) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    if (requireDeclareMod) {
+      const hasDeclare = ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword);
+      if (!hasDeclare) continue;
+    }
+    const flags = stmt.declarationList.flags;
+    const kind: "const" | "var" | "let" =
+      (flags & ts.NodeFlags.Const) !== 0 ? "const" : (flags & ts.NodeFlags.Let) !== 0 ? "let" : "var";
+    for (const d of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(d.name)) continue;
+      const prim = classifyAmbientPrimitiveType(d.type);
+      if (!prim || out.has(d.name.text)) continue;
+      out.set(d.name.text, { name: d.name.text, type: prim, kind, filePath });
+    }
+  }
+}
+
+/** Discover ambient primitive global declarations (`declare const/var/let X: boolean | string | number`)
+ *  from project ambient `.d.ts` files (script-mode `.d.ts` or `declare global { ... }` blocks)
+ *  walking upward from `fromDir` up to the nearest project root. */
+export function resolveAmbientGlobalDecls(
+  fromDir: string,
+  readFile: VirtualFileReader = readDiskTsFile,
+): Map<string, AmbientGlobalDecl> {
+  const out = new Map<string, AmbientGlobalDecl>();
+  const candidateFiles: string[] = [];
+  const seenCandidates = new Set<string>();
+  const addCandidate = (p: string): void => {
+    const abs = resolve(p);
+    if (seenCandidates.has(abs) || !isDeclFile(abs)) return;
+    seenCandidates.add(abs);
+    candidateFiles.push(abs);
+  };
+
+  const ambientNames = ["global.d.ts", "globals.d.ts", "env.d.ts", "shims.d.ts"];
+  let dir = resolve(fromDir);
+  for (let depth = 0; depth < 6; depth += 1) {
+    for (const name of ambientNames) {
+      addCandidate(join(dir, name));
+      addCandidate(join(dir, "src", name));
+      addCandidate(join(dir, "types", name));
+    }
+    const tsconfigText = readFile(join(dir, "tsconfig.json"));
+    if (tsconfigText !== null) {
+      try {
+        const parsed = ts.parseConfigFileTextToJson(join(dir, "tsconfig.json"), tsconfigText);
+        const files = (parsed.config as { files?: unknown } | undefined)?.files;
+        if (Array.isArray(files)) {
+          for (const f of files) {
+            if (typeof f === "string" && isDeclFile(f)) addCandidate(resolve(dir, f));
+          }
+        }
+      } catch {
+        // Ignore malformed tsconfig.json
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  for (const absPath of candidateFiles) {
+    const text = readFile(absPath);
+    if (text === null) continue;
+    const sf = ts.createSourceFile(absPath, text, ts.ScriptTarget.Latest, true);
+    const isExternalModule = sf.statements.some(
+      (s) =>
+        ts.isImportDeclaration(s) ||
+        ts.isImportEqualsDeclaration(s) ||
+        ts.isExportDeclaration(s) ||
+        ts.isExportAssignment(s) ||
+        (ts.canHaveModifiers(s) && ts.getModifiers(s)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)),
+    );
+    if (!isExternalModule) {
+      collectAmbientVarsFromStatements(sf.statements, absPath, true, out);
+    }
+    for (const stmt of sf.statements) {
+      if (
+        ts.isModuleDeclaration(stmt) &&
+        (stmt.flags & ts.NodeFlags.GlobalAugmentation) !== 0 &&
+        stmt.body &&
+        ts.isModuleBlock(stmt.body)
+      ) {
+        collectAmbientVarsFromStatements(stmt.body.statements, absPath, false, out);
+      }
+    }
+  }
+
+  return out;
 }
