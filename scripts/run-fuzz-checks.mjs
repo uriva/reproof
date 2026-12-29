@@ -892,6 +892,86 @@ export function calc(x: number): number {
       console.log(`FAIL (sandbox-blocks-getBuiltinModule-and-ipc-verdict-forgery) — exit ${res.status}, expected 2\n${out}`);
     }
   }
+
+  // 43. Exported `const` object-literal method desugaring & fuzzing (equivalent passes, divergent caught)
+  check(
+    "const-object-literal-method-pass",
+    `export const mathProvider = {
+      compute(n: number): number { return n * 2 + 1; },
+      noop(): number { return 0; },
+    };`,
+    `export const mathProvider = {
+      compute(n: number): number { return 1 + n * 2; },
+      noop(): number { return 0; },
+    };`,
+    "mathProvider__compute",
+    0,
+  );
+  check(
+    "const-object-literal-method-catch-bug",
+    `export const mathProvider = {
+      compute(n: number): number { return n * 2 + 1; },
+    };`,
+    `export const mathProvider = {
+      compute(n: number): number { return n * 2 + 2; },
+    };`,
+    "mathProvider__compute",
+    2,
+  );
+
+  // 44. Ambient `declare var __DEV_FLAG__: boolean` from project `global.d.ts`: fuzzes BOTH false & true
+  mkdirSync(join(tmp, "ambient-app", "src"), { recursive: true });
+  writeFileSync(join(tmp, "ambient-app", "package.json"), JSON.stringify({ name: "ambient-app" }));
+  writeFileSync(join(tmp, "ambient-app", "src", "global.d.ts"), `declare var __DEV_FLAG__: boolean;\n`);
+  {
+    const bGood = join(tmp, "ambient-app", "src", "good_before.ts");
+    const aGood = join(tmp, "ambient-app", "src", "good_after.ts");
+    const aBug = join(tmp, "ambient-app", "src", "bug_after.ts");
+    writeFileSync(
+      bGood,
+      `export function formatLabel(x: string): string {
+  if (__DEV_FLAG__) return "dev:" + x;
+  return "prod:" + x;
+}
+`,
+    );
+    writeFileSync(
+      aGood,
+      `export function formatLabel(x: string): string {
+  const prefix = __DEV_FLAG__ ? "dev:" : "prod:";
+  return prefix + x;
+}
+`,
+    );
+    writeFileSync(
+      aBug,
+      `export function formatLabel(x: string): string {
+  const prefix = __DEV_FLAG__ ? "debug:" : "prod:";
+  return prefix + x;
+}
+`,
+    );
+    const resGood = spawnSync("node", [cli, "fuzz", bGood, aGood, "--entry", "formatLabel", "--timeout-ms", "150"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    if (resGood.status === 0) {
+      console.log("PASS (ambient-boolean-global-both-branches-pass) — exit 0, expected 0");
+    } else {
+      failures += 1;
+      console.log(`FAIL (ambient-boolean-global-both-branches-pass) — exit ${resGood.status}, expected 0\n${resGood.stdout}\n${resGood.stderr}`);
+    }
+    const resBug = spawnSync("node", [cli, "fuzz", bGood, aBug, "--entry", "formatLabel", "--timeout-ms", "150"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    if (resBug.status === 2) {
+      console.log("PASS (ambient-boolean-global-true-branch-catch-bug) — exit 2, expected 2");
+    } else {
+      failures += 1;
+      console.log(`FAIL (ambient-boolean-global-true-branch-catch-bug) — exit ${resBug.status}, expected 2\n${resBug.stdout}\n${resBug.stderr}`);
+    }
+  }
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

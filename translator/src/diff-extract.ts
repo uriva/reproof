@@ -277,6 +277,118 @@ function signatureKeyOf(
   return `(${ps})=>${r}`;
 }
 
+function unwrapConstObjectLiteral(expr: ts.Expression): ts.ObjectLiteralExpression | undefined {
+  let cur: ts.Expression = expr;
+  for (;;) {
+    if (ts.isParenthesizedExpression(cur) || ts.isSatisfiesExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    if (
+      ts.isAsExpression(cur) &&
+      ts.isTypeReferenceNode(cur.type) &&
+      ts.isIdentifier(cur.type.typeName) &&
+      cur.type.typeName.text === "const"
+    ) {
+      cur = cur.expression;
+      continue;
+    }
+    break;
+  }
+  return ts.isObjectLiteralExpression(cur) ? cur : undefined;
+}
+
+interface ExtractedObjectLiteralInfo {
+  objName: string;
+  obj: ts.ObjectLiteralExpression;
+  callables: Array<{
+    propName: string;
+    kind: "method" | "getter";
+    form: "method" | "arrow" | "fn-expr" | "getter";
+    node: ts.ObjectLiteralElementLike;
+    body: ts.Block | ts.Expression;
+    params: readonly ts.ParameterDeclaration[];
+    retType: ts.TypeNode | undefined;
+  }>;
+  nonCallableProps: ts.ObjectLiteralElementLike[];
+}
+
+/** Extract callable members from a top-level `const obj = { ... }` object literal
+ *  when it has >= 1 identifier-named method/getter/function-property, no spreads,
+ *  and no duplicate property names. Returns `undefined` for plain data objects or
+ *  ambiguous/spread literals so they remain ordinary non-fn declarations. */
+function analyzeConstObjectLiteral(
+  stmt: ts.VariableStatement,
+  decl: ts.VariableDeclaration,
+): ExtractedObjectLiteralInfo | undefined {
+  if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) return undefined;
+  if (!ts.isIdentifier(decl.name) || !decl.initializer) return undefined;
+  const obj = unwrapConstObjectLiteral(decl.initializer);
+  if (!obj) return undefined;
+
+  const callables: ExtractedObjectLiteralInfo["callables"] = [];
+  const nonCallableProps: ts.ObjectLiteralElementLike[] = [];
+  const seenNames = new Set<string>();
+  const propKeyOf = (name: ts.PropertyName | undefined): string | undefined => {
+    if (!name) return undefined;
+    if (ts.isIdentifier(name)) return name.text;
+    if (ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name) || ts.isNumericLiteral(name)) return name.text;
+    return undefined;
+  };
+
+  for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) return undefined;
+    if ("name" in prop && prop.name && ts.isComputedPropertyName(prop.name)) return undefined;
+    if (ts.isMethodDeclaration(prop) && prop.body && ts.isIdentifier(prop.name) && !prop.asteriskToken) {
+      if (seenNames.has(prop.name.text)) return undefined;
+      seenNames.add(prop.name.text);
+      callables.push({
+        propName: prop.name.text,
+        kind: "method",
+        form: "method",
+        node: prop,
+        body: prop.body,
+        params: prop.parameters,
+        retType: prop.type,
+      });
+    } else if (
+      ts.isPropertyAssignment(prop) &&
+      ts.isIdentifier(prop.name) &&
+      (ts.isArrowFunction(prop.initializer) || (ts.isFunctionExpression(prop.initializer) && !prop.initializer.asteriskToken))
+    ) {
+      if (seenNames.has(prop.name.text)) return undefined;
+      seenNames.add(prop.name.text);
+      const fn = prop.initializer;
+      callables.push({
+        propName: prop.name.text,
+        kind: "method",
+        form: ts.isArrowFunction(fn) ? "arrow" : "fn-expr",
+        node: prop,
+        body: fn.body,
+        params: fn.parameters,
+        retType: fn.type,
+      });
+    } else {
+      const pName =
+        (ts.isPropertyAssignment(prop) ||
+          ts.isShorthandPropertyAssignment(prop) ||
+          ts.isSetAccessorDeclaration(prop) ||
+          ts.isMethodDeclaration(prop) ||
+          ts.isGetAccessorDeclaration(prop))
+          ? propKeyOf(prop.name)
+          : undefined;
+      if (pName) {
+        if (seenNames.has(pName)) return undefined;
+        seenNames.add(pName);
+      }
+      nonCallableProps.push(prop);
+    }
+  }
+
+  if (callables.length === 0) return undefined;
+  return { objName: decl.name.text, obj, callables, nonCallableProps };
+}
+
 export function extractCallables(sourceText: string, fileName: string): CallableUnit[] {
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const reExportedNames = new Set<string>();
@@ -313,21 +425,41 @@ export function extractCallables(sourceText: string, fileName: string): Callable
       const stmtExported = hasExportModifier(stmt);
       for (const decl of stmt.declarationList.declarations) {
         if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
-        if (!ts.isArrowFunction(decl.initializer) && !ts.isFunctionExpression(decl.initializer)) continue;
-        const name = decl.name.text;
-        const fn = decl.initializer;
-        units.push({
-          name,
-          displayName: name,
-          kind: "const-function",
-          exported: stmtExported || reExportedNames.has(name),
-          startLine: lineOf(decl.getStart(sf)),
-          endLine: lineOf(decl.getEnd()),
-          normalizedTokens: scanNormalizedTokens(decl.getText(sf)),
-          bodyTokens: scanNormalizedTokens(fn.body.getText(sf)),
-          signatureKey: signatureKeyOf(fn.parameters, fn.type, sf),
-          referencedIds: collectReferencedIds(decl),
-        });
+        if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
+          const name = decl.name.text;
+          const fn = decl.initializer;
+          units.push({
+            name,
+            displayName: name,
+            kind: "const-function",
+            exported: stmtExported || reExportedNames.has(name),
+            startLine: lineOf(decl.getStart(sf)),
+            endLine: lineOf(decl.getEnd()),
+            normalizedTokens: scanNormalizedTokens(decl.getText(sf)),
+            bodyTokens: scanNormalizedTokens(fn.body.getText(sf)),
+            signatureKey: signatureKeyOf(fn.parameters, fn.type, sf),
+            referencedIds: collectReferencedIds(decl),
+          });
+          continue;
+        }
+        const objInfo = analyzeConstObjectLiteral(stmt, decl);
+        if (objInfo) {
+          const objExported = stmtExported || reExportedNames.has(objInfo.objName);
+          for (const c of objInfo.callables) {
+            units.push({
+              name: `${objInfo.objName}__${c.propName}`,
+              displayName: `${objInfo.objName}.${c.propName}`,
+              kind: c.kind,
+              exported: objExported,
+              startLine: lineOf(c.node.getStart(sf)),
+              endLine: lineOf(c.node.getEnd()),
+              normalizedTokens: scanNormalizedTokens(c.node.getText(sf)),
+              bodyTokens: scanNormalizedTokens(c.body.getText(sf)),
+              signatureKey: signatureKeyOf(c.params, c.retType, sf),
+              referencedIds: collectReferencedIds(c.node),
+            });
+          }
+        }
       }
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       const clsName = stmt.name.text;
@@ -452,9 +584,17 @@ interface ConstructorDeclInfo {
   setterNames: Set<string>;
 }
 
+interface ObjectLiteralShapeInfo {
+  tokens: string[];
+  exported: boolean;
+  referencedIds: Set<string>;
+  line: number;
+}
+
 interface TopLevelNonFnCollection {
   decls: Map<string, NonFnDeclInfo>;
   constructors: Map<string, ConstructorDeclInfo>;
+  objectLiteralShapes: Map<string, ObjectLiteralShapeInfo>;
 }
 
 function propMemberName(name: ts.PropertyName): string | undefined {
@@ -700,16 +840,66 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const map = new Map<string, NonFnDeclInfo>();
   const constructors = new Map<string, ConstructorDeclInfo>();
+  const objectLiteralShapes = new Map<string, ObjectLiteralShapeInfo>();
+  const reExportedNames = new Set<string>();
+  const exportSurfaceByLocal = new Map<string, string[]>();
+  const addExportTag = (localName: string, tag: string): void => {
+    reExportedNames.add(localName);
+    const arr = exportSurfaceByLocal.get(localName);
+    if (arr) arr.push(tag);
+    else exportSurfaceByLocal.set(localName, [tag]);
+  };
+  for (const stmt of sf.statements) {
+    if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) continue;
+        const localName = (el.propertyName ?? el.name).text;
+        addExportTag(localName, `export:${el.name.text}`);
+      }
+    } else if (ts.isExportAssignment(stmt) && ts.isIdentifier(stmt.expression)) {
+      addExportTag(stmt.expression.text, stmt.isExportEquals ? "export=" : "export-default");
+    }
+  }
   let topExprIdx = 0;
   for (const stmt of sf.statements) {
     if (ts.isVariableStatement(stmt)) {
+      const stmtExported = hasExportModifier(stmt);
       for (const d of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(d.name) && (!d.initializer || (!ts.isArrowFunction(d.initializer) && !ts.isFunctionExpression(d.initializer)))) {
-          map.set(d.name.text, {
-            tokens: scanNormalizedTokens(d.getText(sf)),
-            referencedIds: collectReferencedIds(d),
+        if (!ts.isIdentifier(d.name)) continue;
+        if (d.initializer && (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer))) continue;
+        const objInfo = analyzeConstObjectLiteral(stmt, d);
+        if (objInfo) {
+          const shapeParts: string[] = [];
+          const shapeRefs = new Set<string>();
+          if (stmtExported) shapeParts.push("export-const");
+          const expTags = exportSurfaceByLocal.get(objInfo.objName);
+          if (expTags) shapeParts.push(...[...expTags].sort());
+          if (d.type) {
+            shapeParts.push(d.type.getText(sf));
+            collectReferencedIds(d.type, shapeRefs);
+          }
+          if (d.initializer && ts.isSatisfiesExpression(d.initializer)) {
+            shapeParts.push(`satisfies ${d.initializer.type.getText(sf)}`);
+            collectReferencedIds(d.initializer.type, shapeRefs);
+          }
+          for (const p of objInfo.nonCallableProps) {
+            shapeParts.push(p.getText(sf));
+            collectReferencedIds(p, shapeRefs);
+          }
+          const tokens = scanNormalizedTokens(shapeParts.join("\n"));
+          objectLiteralShapes.set(objInfo.objName, {
+            tokens,
+            exported: stmtExported || reExportedNames.has(objInfo.objName),
+            referencedIds: shapeRefs,
+            line: sf.getLineAndCharacterOfPosition(d.getStart(sf)).line + 1,
           });
+          map.set(objInfo.objName, { tokens, referencedIds: shapeRefs });
+          continue;
         }
+        map.set(d.name.text, {
+          tokens: scanNormalizedTokens(d.getText(sf)),
+          referencedIds: collectReferencedIds(d),
+        });
       }
     } else if (ts.isTypeAliasDeclaration(stmt)) {
       map.set(stmt.name.text, { tokens: scanNormalizedTokens(stmt.getText(sf)), referencedIds: new Set() });
@@ -778,7 +968,7 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
       });
     }
   }
-  return { decls: map, constructors };
+  return { decls: map, constructors, objectLiteralShapes };
 }
 
 /** Multiset (bag-of-tokens) Jaccard similarity in [0, 1].
@@ -855,7 +1045,7 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
     afterUnits.some((u) => u.exported) || (afterText !== null && hasModuleExports(afterText, file.afterPath));
 
   // Detect changed non-function declarations (consts, types, class fields, constructors, export default).
-  const emptyCol: TopLevelNonFnCollection = { decls: new Map(), constructors: new Map() };
+  const emptyCol: TopLevelNonFnCollection = { decls: new Map(), constructors: new Map(), objectLiteralShapes: new Map() };
   const beforeNonFnCol = beforeText ? collectTopLevelNonFnDecls(beforeText, file.beforePath) : emptyCol;
   const afterNonFnCol = afterText ? collectTopLevelNonFnDecls(afterText, file.afterPath) : emptyCol;
   const beforeNonFns = beforeNonFnCol.decls;
@@ -911,6 +1101,25 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
   for (const name of beforeMap.keys()) if (!afterMap.has(name)) changedSymbols.add(name);
   for (const name of afterMap.keys()) if (!beforeMap.has(name)) changedSymbols.add(name);
 
+  // Track which `const` object literals had any member added, removed, or modified so
+  // external callers referencing `obj.method(...)` (which reference `obj`, not `obj__method`)
+  // are also propagated transitively without spuriously dragging in untouched sibling methods of `obj`.
+  const objectLiteralOwners = new Set<string>([
+    ...beforeNonFnCol.objectLiteralShapes.keys(),
+    ...afterNonFnCol.objectLiteralShapes.keys(),
+  ]);
+  const changedObjectLiteralOwners = new Set<string>();
+  const markIfObjOwner = (unitName: string): void => {
+    const idx = unitName.indexOf("__");
+    if (idx > 0) {
+      const owner = unitName.slice(0, idx);
+      if (objectLiteralOwners.has(owner)) changedObjectLiteralOwners.add(owner);
+    }
+  };
+  for (const name of directlyModified) markIfObjOwner(name);
+  for (const name of beforeMap.keys()) if (!afterMap.has(name)) markIfObjOwner(name);
+  for (const name of afterMap.keys()) if (!beforeMap.has(name)) markIfObjOwner(name);
+
   // Propagate transitive impact within the file (e.g., modified const table, field, or helper).
   const affectedNames = new Set<string>(directlyModified);
   let changed = true;
@@ -920,13 +1129,18 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
       if (affectedNames.has(name) || !beforeMap.has(name)) continue;
       const bu = beforeMap.get(name)!;
       const clsPrefix = classPrefixOf(au);
+      const refsChangedObjLiteral =
+        [...au.referencedIds].some((r) => changedObjectLiteralOwners.has(r) && r !== clsPrefix) ||
+        [...bu.referencedIds].some((r) => changedObjectLiteralOwners.has(r) && r !== clsPrefix);
       const refsChanged =
         (clsPrefix && changedSymbols.has(clsPrefix)) ||
+        refsChangedObjLiteral ||
         [...au.referencedIds].some((r) => changedSymbols.has(r)) ||
         [...bu.referencedIds].some((r) => changedSymbols.has(r));
       if (refsChanged) {
         affectedNames.add(name);
         changedSymbols.add(name);
+        markIfObjOwner(name);
         changed = true;
       }
     }
@@ -1068,6 +1282,36 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
       afterText,
       afterLine: au.startLine,
     });
+  }
+
+  // 4b. If any extracted `const` object literal changed its non-callable properties
+  // (e.g. data fields, setters, computed props, or export surface), emit an explicit
+  // top-level entry so non-method edits on an object literal can never be dropped.
+  if (beforeText !== null && afterText !== null) {
+    for (const objName of new Set([
+      ...beforeNonFnCol.objectLiteralShapes.keys(),
+      ...afterNonFnCol.objectLiteralShapes.keys(),
+    ])) {
+      const bShape = beforeNonFnCol.objectLiteralShapes.get(objName);
+      const aShape = afterNonFnCol.objectLiteralShapes.get(objName);
+      if (bShape && aShape && arraysEqual(bShape.tokens, aShape.tokens) && bShape.exported === aShape.exported) {
+        continue;
+      }
+      pairs.push({
+        file: file.afterPath,
+        beforeFile: file.beforePath,
+        afterFile: file.afterPath,
+        changeKind: "top-level",
+        beforeName: `${objName} (object properties)`,
+        afterName: `${objName} (object properties)`,
+        displayName: `${objName} (object properties)`,
+        exported: Boolean(bShape?.exported || aShape?.exported || !afterHasExports),
+        beforeText,
+        afterText,
+        beforeLine: bShape?.line ?? 1,
+        afterLine: aShape?.line ?? 1,
+      });
+    }
   }
 
   // 5. If no callable changed, check whether runtime JS outside functions changed
@@ -1395,6 +1639,19 @@ function isFilePubliclyExposed(
         } else if (ts.isVariableStatement(stmt) && hasExportModifier(stmt)) {
           for (const d of stmt.declarationList.declarations) {
             if (!d.initializer) continue;
+            // Exported arrow/function expressions and extracted `const` object-literal methods are
+            // audited directly as callables; check only non-callable initializers/properties for re-exports.
+            if (ts.isArrowFunction(d.initializer) || ts.isFunctionExpression(d.initializer)) continue;
+            const objInfo = analyzeConstObjectLiteral(stmt, d);
+            if (objInfo) {
+              for (const prop of objInfo.nonCallableProps) {
+                const refs = collectReferencedIds(prop);
+                for (const id of importedFromTarget) {
+                  if (refs.has(id)) return true;
+                }
+              }
+              continue;
+            }
             const refs = collectReferencedIds(d.initializer);
             for (const id of importedFromTarget) {
               if (refs.has(id)) return true;
@@ -1536,9 +1793,14 @@ function collectCallableAstNodes(sourceText: string, fileName: string): Map<stri
           if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
             nodes.set(decl.name.text, decl);
           } else {
-            let init: ts.Expression = decl.initializer;
-            while (ts.isParenthesizedExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
-            if (ts.isIdentifier(init) && !nodes.has(decl.name.text)) nodes.set(decl.name.text, decl);
+            const objInfo = analyzeConstObjectLiteral(stmt, decl);
+            if (objInfo) {
+              for (const c of objInfo.callables) nodes.set(`${objInfo.objName}__${c.propName}`, c.node);
+            } else {
+              let init: ts.Expression = decl.initializer;
+              while (ts.isParenthesizedExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+              if (ts.isIdentifier(init) && !nodes.has(decl.name.text)) nodes.set(decl.name.text, decl);
+            }
           }
         }
       }
@@ -1878,7 +2140,7 @@ function collectModuleImportSnapshot(sourceText: string, fileName: string): Modu
 interface FileTopLevelSafetySnapshot {
   untrackedTopTokens: string[];
   varMetaByName: Map<string, { kind: "const" | "let" | "var"; pureInit: boolean; exported: boolean }>;
-  constFnFormByName: Map<string, "arrow" | "fn-expr" | "alias">;
+  constFnFormByName: Map<string, "arrow" | "fn-expr" | "alias" | "method" | "getter">;
   enumMetaByName: Map<string, { allPure: boolean; exported: boolean }>;
   classExtraShape: Map<string, { tokens: string[]; hasTopLevelEffect: boolean }>;
   impureTopRefs: Set<string>;
@@ -1888,7 +2150,7 @@ function collectFileTopLevelSafetySnapshot(sourceText: string, fileName: string)
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const untrackedParts: string[] = [];
   const varMetaByName = new Map<string, { kind: "const" | "let" | "var"; pureInit: boolean; exported: boolean }>();
-  const constFnFormByName = new Map<string, "arrow" | "fn-expr" | "alias">();
+  const constFnFormByName = new Map<string, "arrow" | "fn-expr" | "alias" | "method" | "getter">();
   const enumMetaByName = new Map<string, { allPure: boolean; exported: boolean }>();
   const classExtraShape = new Map<string, { tokens: string[]; hasTopLevelEffect: boolean }>();
   const impureTopRefs = new Set<string>();
@@ -1933,6 +2195,30 @@ function collectFileTopLevelSafetySnapshot(sourceText: string, fileName: string)
         if (!ts.isIdentifier(d.name)) {
           hasDestructured = true;
           collectReferencedIds(d, impureTopRefs);
+          continue;
+        }
+        const objInfo = analyzeConstObjectLiteral(stmt, d);
+        if (objInfo) {
+          let nonCallablePure = true;
+          for (const p of objInfo.nonCallableProps) {
+            if (ts.isPropertyAssignment(p)) {
+              if (!isPurePropertyName(p.name)) {
+                nonCallablePure = false;
+                if (ts.isComputedPropertyName(p.name)) collectReferencedIds(p.name.expression, impureTopRefs);
+              }
+              if (!isPureTopLevelConstInit(p.initializer)) {
+                nonCallablePure = false;
+                collectReferencedIds(p.initializer, impureTopRefs);
+              }
+            } else if (!ts.isShorthandPropertyAssignment(p)) {
+              nonCallablePure = false;
+              collectReferencedIds(p, impureTopRefs);
+            }
+          }
+          varMetaByName.set(d.name.text, { kind, pureInit: nonCallablePure, exported });
+          for (const c of objInfo.callables) {
+            constFnFormByName.set(`${objInfo.objName}__${c.propName}`, c.form);
+          }
           continue;
         }
         const pureInit = !d.initializer || isPureTopLevelConstInit(d.initializer);

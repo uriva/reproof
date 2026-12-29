@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { desugarClasses } from "./desugar-classes.js";
+import { resolveAmbientGlobalDecls } from "./resolve-types.js";
 import { collectTranspiledBundle, runSandboxAsync } from "./sandbox-exec.js";
 import type { FuzzSandboxJob, SandboxFnSignatureHints, SandboxParamHint } from "./sandbox-worker.js";
 
@@ -254,22 +255,75 @@ export async function fuzzSourcePair(
     return { ok: false, tried: 0, error: `failed to load modules: ${e instanceof Error ? e.message : String(e)}` };
   }
 
-  const job: FuzzSandboxJob = {
-    mode: "fuzz",
-    beforeBundle,
-    afterBundle,
-    entry,
-    afterEntry,
-    sigHints,
-    timeoutMs,
-  };
-
-  try {
-    const overallTimeoutMs = Math.max(20000, timeoutMs * 250);
-    return await runSandboxAsync<FuzzResult>(job, overallTimeoutMs);
-  } catch (e) {
-    return { ok: false, tried: 0, error: e instanceof Error ? e.message : String(e) };
+  const beforeDir = resolveDir ? resolve(resolveDir) : dirname(resolve(beforePath));
+  const afterDir = resolveDir ? resolve(resolveDir) : dirname(resolve(afterPath));
+  const beforeAmbients = resolveAmbientGlobalDecls(beforeDir, options?.beforeReadFile);
+  const afterAmbients = resolveAmbientGlobalDecls(afterDir, options?.afterReadFile);
+  const ambientBase: Record<string, boolean | string | number> = Object.create(null);
+  const referencedBoolAmbients: string[] = [];
+  for (const name of new Set([...beforeAmbients.keys(), ...afterAmbients.keys()])) {
+    const decl = beforeAmbients.get(name) ?? afterAmbients.get(name);
+    if (!decl) continue;
+    ambientBase[name] = decl.type === "boolean" ? false : decl.type === "number" ? 0 : "";
+    if (decl.type === "boolean") {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(`\\b${escaped}\\b`);
+      if (re.test(beforeText) || re.test(afterText)) {
+        referencedBoolAmbients.push(name);
+      }
+    }
   }
+  const hasAmbients = Object.keys(ambientBase).length > 0;
+  const ambientPasses: Array<{ suffix: string; ambientGlobals?: Record<string, boolean | string | number> }> =
+    referencedBoolAmbients.length > 0
+      ? [
+          {
+            suffix: ` [${referencedBoolAmbients.map((n) => `${n}=false`).join(",")}]`,
+            ambientGlobals: { ...ambientBase, ...Object.fromEntries(referencedBoolAmbients.map((n) => [n, false])) },
+          },
+          {
+            suffix: ` [${referencedBoolAmbients.map((n) => `${n}=true`).join(",")}]`,
+            ambientGlobals: { ...ambientBase, ...Object.fromEntries(referencedBoolAmbients.map((n) => [n, true])) },
+          },
+        ]
+      : [{ suffix: "", ambientGlobals: hasAmbients ? { ...ambientBase } : undefined }];
+
+  let totalTried = 0;
+  const overallTimeoutMs = Math.max(20000, timeoutMs * 250);
+  for (const pass of ambientPasses) {
+    const job: FuzzSandboxJob = {
+      mode: "fuzz",
+      beforeBundle,
+      afterBundle,
+      entry,
+      afterEntry,
+      sigHints,
+      timeoutMs,
+      ...(pass.ambientGlobals ? { ambientGlobals: pass.ambientGlobals } : {}),
+    };
+    let res: FuzzResult;
+    try {
+      res = await runSandboxAsync<FuzzResult>(job, overallTimeoutMs);
+    } catch (e) {
+      return { ok: false, tried: totalTried, error: e instanceof Error ? e.message : String(e) };
+    }
+    totalTried += res.tried;
+    if (!res.ok) {
+      if (res.discrepancy && pass.suffix) {
+        return {
+          ok: false,
+          tried: totalTried,
+          discrepancy: {
+            ...res.discrepancy,
+            label: `${res.discrepancy.label}${pass.suffix}`,
+            tried: totalTried,
+          },
+        };
+      }
+      return { ...res, tried: totalTried };
+    }
+  }
+  return { ok: true, tried: totalTried };
 }
 
 export async function fuzzPair(
