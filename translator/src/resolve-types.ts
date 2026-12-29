@@ -4,8 +4,9 @@
 // type-only loading, and barrel re-exports) using an optional virtual file reader
 // so git-ref diffs never leak working-tree edits.
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 
 /** Virtual file reader returning file contents at `absPath`, or `null` if absent. */
@@ -56,8 +57,84 @@ const isTsSourceFile = (p: string): boolean => /\.[cm]?tsx?$/i.test(p) && !isDec
 const isAnyTsFile = (p: string): boolean => /\.[cm]?tsx?$/i.test(p);
 
 // ---------------------------------------------------------------------------
-// tsconfig*.json discovery, `extends` resolution, and `baseUrl`/`paths` lookup
+// Workspace containment & tsconfig*.json `extends` / `baseUrl` / `paths` lookup
 // ---------------------------------------------------------------------------
+
+function resolveRealPathWithMissingTail(p: string): string | null {
+  const abs = resolve(p);
+  const tail: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return null;
+      } catch {
+        // Non-existent path segment; walk up to nearest existing ancestor.
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** True iff `candidatePath` stays strictly inside `rootDir` after resolving
+ *  symlinks on its nearest existing ancestor (failing closed on dangling symlinks). */
+export function isPathWithinRoot(rootDir: string, candidatePath: string): boolean {
+  const rootReal = resolveRealPathWithMissingTail(rootDir);
+  const candReal = resolveRealPathWithMissingTail(candidatePath);
+  if (rootReal === null || candReal === null) return false;
+  const rel = relative(rootReal, candReal);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+const WORKSPACE_ROOT_MARKERS = [
+  "pnpm-workspace.yaml",
+  "turbo.json",
+  "nx.json",
+  "lerna.json",
+  "package.json",
+  "tsconfig.json",
+  "tsconfig.base.json",
+] as const;
+
+/** Infer the enclosing repository / monorepo workspace root for `startDir` so
+ *  `tsconfig.json` `extends`, `paths`, `baseUrl`, and `references` can never
+ *  escape outside the project boundary. */
+export function inferWorkspaceRoot(startDir: string, readFile: VirtualFileReader = readDiskTsFile): string {
+  const absStart = resolve(startDir);
+  const absTmp = resolve(tmpdir());
+  const absHome = resolve(homedir());
+  const inTmp = isPathWithinRoot(absTmp, absStart) && absStart !== absTmp;
+  const inHome = !inTmp && isPathWithinRoot(absHome, absStart) && absStart !== absHome;
+
+  let dir = absStart;
+  let highestMarkerDir: string | undefined;
+  for (;;) {
+    if (inTmp && !isPathWithinRoot(absTmp, dir)) break;
+    if (inTmp && dir === absTmp) break;
+    if (inHome && dir === absHome) break;
+
+    if (existsSync(join(dir, ".git"))) {
+      return dir;
+    }
+    for (const marker of WORKSPACE_ROOT_MARKERS) {
+      const mPath = join(dir, marker);
+      if (readFile(mPath) !== null || (readFile === readDiskTsFile && existsSync(mPath))) {
+        highestMarkerDir = dir;
+        break;
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return highestMarkerDir ?? absStart;
+}
 
 interface ParsedTsConfigPaths {
   configPath: string;
@@ -102,10 +179,16 @@ function dirMatchesGlobs(configDir: string, targetDir: string, patterns: readonl
   const probe = rel ? `${rel}/__reproof__.ts` : "__reproof__.ts";
   for (const raw of patterns) {
     if (typeof raw !== "string" || !raw) continue;
-    const pat = raw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
+    let normalizedRaw = raw;
+    if (isAbsolute(raw)) {
+      const relRaw = relative(configDir, raw).split(sep).join("/");
+      if (relRaw.startsWith("../") || relRaw === ".." || isAbsolute(relRaw)) continue;
+      normalizedRaw = relRaw;
+    }
+    const pat = normalizedRaw.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
     // Directory-style include (no glob / no extension) matches anything beneath it.
     if (!/[*?[\]]/.test(pat) && !/\.[a-z0-9]+$/i.test(pat)) {
-      if (rel === pat || rel.startsWith(`${pat}/`)) return true;
+      if (!pat || rel === pat || rel.startsWith(`${pat}/`)) return true;
       continue;
     }
     if (globPatternToRegex(pat).test(probe)) return true;
@@ -113,21 +196,185 @@ function dirMatchesGlobs(configDir: string, targetDir: string, patterns: readonl
   return false;
 }
 
-function resolveExtendsPath(fromConfigDir: string, extSpec: string, readFile: VirtualFileReader): string | undefined {
+function expandTsConfigDirVar(raw: string, leafConfigDir: string): string {
+  if (!raw.includes("${configDir}")) return raw;
+  return raw.replace(/\$\{configDir\}/g, leafConfigDir);
+}
+
+function splitPkgExtendsSpec(spec: string): { pkgName: string; subpath: string } | undefined {
+  if (!spec || spec.includes("\\") || spec.includes("\0")) return undefined;
+  const parts = spec.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..")) return undefined;
+  if (spec.startsWith("@")) {
+    if (parts.length < 2) return undefined;
+    return { pkgName: `${parts[0]}/${parts[1]}`, subpath: parts.slice(2).join("/") };
+  }
+  return { pkgName: parts[0]!, subpath: parts.slice(1).join("/") };
+}
+
+const EXTENDS_EXPORT_CONDITIONS = new Set(["node", "import", "require", "default"]);
+
+function pickJsonExportTarget(val: unknown): { blocked: boolean; target?: string } {
+  if (val === null) return { blocked: true };
+  if (typeof val === "string") {
+    return val.length > 0 ? { blocked: false, target: val } : { blocked: true };
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const hit = pickJsonExportTarget(item);
+      if (hit.target) return hit;
+    }
+    return { blocked: true };
+  }
+  if (val && typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    // Follow Node.js conditional exports key-order semantics: the first matching
+    // active condition decides (and `null` immediately fails closed without fallback).
+    for (const cond of Object.keys(obj)) {
+      if (!EXTENDS_EXPORT_CONDITIONS.has(cond)) continue;
+      const sub = obj[cond];
+      if (sub === null) return { blocked: true };
+      const hit = pickJsonExportTarget(sub);
+      if (hit.blocked || hit.target) return hit;
+    }
+  }
+  return { blocked: false };
+}
+
+function resolvePkgExportTargetForExtends(
+  exportsField: unknown,
+  expKey: string,
+): { matched: boolean; blocked: boolean; targetRel?: string } {
+  if (exportsField === null) return { matched: true, blocked: true };
+  if (typeof exportsField === "string") {
+    return expKey === "." ? { matched: true, blocked: false, targetRel: exportsField } : { matched: false, blocked: false };
+  }
+  if (Array.isArray(exportsField)) {
+    if (expKey !== ".") return { matched: false, blocked: false };
+    const hit = pickJsonExportTarget(exportsField);
+    return { matched: true, blocked: hit.blocked, targetRel: hit.target };
+  }
+  if (!exportsField || typeof exportsField !== "object") return { matched: false, blocked: false };
+  const expMap = exportsField as Record<string, unknown>;
+  const keys = Object.keys(expMap);
+  const isSubpathMap = keys.some((k) => k === "." || k.startsWith("./"));
+  if (!isSubpathMap) {
+    if (expKey !== ".") return { matched: false, blocked: false };
+    const hit = pickJsonExportTarget(expMap);
+    return { matched: true, blocked: hit.blocked, targetRel: hit.target };
+  }
+  if (Object.prototype.hasOwnProperty.call(expMap, expKey)) {
+    const val = expMap[expKey];
+    if (val === null) return { matched: true, blocked: true };
+    const hit = pickJsonExportTarget(val);
+    return { matched: true, blocked: hit.blocked, targetRel: hit.target };
+  }
+  const wildcardHits: Array<{ prefixLen: number; suffixLen: number; matched: string; val: unknown }> = [];
+  for (const [pat, val] of Object.entries(expMap)) {
+    const star = pat.indexOf("*");
+    if (star < 0 || pat.indexOf("*", star + 1) >= 0) continue;
+    const prefix = pat.slice(0, star);
+    const suffix = pat.slice(star + 1);
+    if (expKey.length >= prefix.length + suffix.length && expKey.startsWith(prefix) && expKey.endsWith(suffix)) {
+      wildcardHits.push({
+        prefixLen: prefix.length,
+        suffixLen: suffix.length,
+        matched: expKey.slice(prefix.length, expKey.length - suffix.length),
+        val,
+      });
+    }
+  }
+  if (wildcardHits.length === 0) return { matched: false, blocked: false };
+  wildcardHits.sort((a, b) => b.prefixLen - a.prefixLen || b.suffixLen - a.suffixLen);
+  const best = wildcardHits[0]!;
+  if (best.val === null) return { matched: true, blocked: true };
+  const hit = pickJsonExportTarget(best.val);
+  return {
+    matched: true,
+    blocked: hit.blocked,
+    targetRel: !hit.blocked && hit.target ? hit.target.replace(/\*/g, best.matched) : undefined,
+  };
+}
+
+function resolveExtendsPath(
+  fromConfigDir: string,
+  extSpec: string,
+  readFile: VirtualFileReader,
+  workspaceRoot: string,
+  fromNodeModules: boolean,
+): { path: string; fromNodeModules: boolean } | undefined {
+  if (!extSpec || extSpec.includes("\0")) return undefined;
+  const reader = fromNodeModules ? readDiskTsFile : readFile;
   if (extSpec.startsWith(".") || extSpec.startsWith("/") || isAbsolute(extSpec)) {
     const base = resolve(fromConfigDir, extSpec);
     for (const cand of [base, `${base}.json`, join(base, "tsconfig.json")]) {
-      if (readFile(cand) !== null) return cand;
+      if (!isPathWithinRoot(workspaceRoot, cand)) continue;
+      if (reader(cand) !== null) return { path: cand, fromNodeModules };
     }
     return undefined;
   }
-  // Package-based `extends` (e.g. `@scope/tsconfig/tsconfig.node.json`) in node_modules.
+  // Package-based `extends` (e.g. `@scope/tsconfig/base` or `@scope/tsconfig/tsconfig.node.json`)
+  // resolved strictly within `workspaceRoot`'s `node_modules`.
+  const parsedPkg = splitPkgExtendsSpec(extSpec);
+  if (!parsedPkg) return undefined;
   let dir = resolve(fromConfigDir);
   for (;;) {
+    if (!isPathWithinRoot(workspaceRoot, dir)) break;
+    const pkgDir = join(dir, "node_modules", parsedPkg.pkgName);
+    const pjPath = join(pkgDir, "package.json");
+    let hasPkgJson = false;
+    try {
+      hasPkgJson = lstatSync(pjPath).isFile() || lstatSync(pjPath).isSymbolicLink();
+    } catch {
+      hasPkgJson = false;
+    }
+    if (hasPkgJson) {
+      // Nearest installed package shadows ancestor `node_modules` copies: once `package.json`
+      // exists here, resolve strictly within this package or fail closed (never walk upward
+      // and never fall back to raw file access on blocked `exports` or malformed JSON).
+      if (!isPathWithinRoot(workspaceRoot, pkgDir) || !isPathWithinRoot(workspaceRoot, pjPath)) {
+        return undefined;
+      }
+      const pjText = readDiskTsFile(pjPath);
+      if (pjText === null) return undefined;
+      let pj: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(pjText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+        pj = parsed as Record<string, unknown>;
+      } catch {
+        return undefined;
+      }
+      const expKey = parsedPkg.subpath ? `./${parsedPkg.subpath}` : ".";
+      if (Object.prototype.hasOwnProperty.call(pj, "exports") && pj.exports !== undefined) {
+        const res = resolvePkgExportTargetForExtends(pj.exports, expKey);
+        if (res.matched && !res.blocked && res.targetRel) {
+          const cand = resolve(pkgDir, res.targetRel);
+          if (isPathWithinRoot(pkgDir, cand) && isPathWithinRoot(workspaceRoot, cand) && readDiskTsFile(cand) !== null) {
+            return { path: cand, fromNodeModules: true };
+          }
+        }
+        return undefined;
+      }
+      if (!parsedPkg.subpath && typeof pj.main === "string" && pj.main) {
+        const cand = resolve(pkgDir, pj.main);
+        if (isPathWithinRoot(pkgDir, cand) && isPathWithinRoot(workspaceRoot, cand) && readDiskTsFile(cand) !== null) {
+          return { path: cand, fromNodeModules: true };
+        }
+      }
+      const base = join(dir, "node_modules", extSpec);
+      for (const cand of [base, `${base}.json`, join(base, "tsconfig.json")]) {
+        if (!isPathWithinRoot(pkgDir, cand) || !isPathWithinRoot(workspaceRoot, cand)) continue;
+        if (readDiskTsFile(cand) !== null) return { path: cand, fromNodeModules: true };
+      }
+      return undefined;
+    }
     const base = join(dir, "node_modules", extSpec);
     for (const cand of [base, `${base}.json`, join(base, "tsconfig.json")]) {
-      if (readDiskTsFile(cand) !== null) return cand;
+      if (!isPathWithinRoot(pkgDir, cand) || !isPathWithinRoot(workspaceRoot, cand)) continue;
+      if (readDiskTsFile(cand) !== null) return { path: cand, fromNodeModules: true };
     }
+    if (dir === workspaceRoot) break;
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
@@ -138,15 +385,21 @@ function resolveExtendsPath(fromConfigDir: string, extSpec: string, readFile: Vi
 function loadTsConfigChain(
   configPath: string,
   readFile: VirtualFileReader,
-  seen = new Set<string>(),
+  workspaceRoot: string,
+  leafConfigDir: string,
+  visiting = new Set<string>(),
   depth = 0,
+  fromNodeModules = false,
 ): ParsedTsConfigPaths | undefined {
   const absPath = resolve(configPath);
-  if (depth > 8 || seen.has(absPath)) return undefined;
-  const text = readFile(absPath) ?? (depth > 0 ? readDiskTsFile(absPath) : null);
+  if (depth > 10 || visiting.has(absPath)) return undefined;
+  if (!isPathWithinRoot(workspaceRoot, absPath)) return undefined;
+  const text = fromNodeModules ? readDiskTsFile(absPath) : readFile(absPath);
   if (text === null) return undefined;
 
-  seen.add(absPath);
+  // Path-scoped cycle detection: blocks A -> B -> A while permitting diamond `extends` arrays.
+  const nextVisiting = new Set(visiting);
+  nextVisiting.add(absPath);
   const parsed = ts.parseConfigFileTextToJson(absPath, text);
   if (parsed.error || !parsed.config || typeof parsed.config !== "object") return undefined;
 
@@ -155,14 +408,16 @@ function loadTsConfigChain(
 
   let parentMerged: ParsedTsConfigPaths | undefined;
   if (typeof cfg.extends === "string" && cfg.extends) {
-    const extPath = resolveExtendsPath(configDir, cfg.extends, readFile);
-    if (extPath) parentMerged = loadTsConfigChain(extPath, readFile, seen, depth + 1);
+    const ext = resolveExtendsPath(configDir, cfg.extends, readFile, workspaceRoot, fromNodeModules);
+    if (ext) {
+      parentMerged = loadTsConfigChain(ext.path, readFile, workspaceRoot, leafConfigDir, nextVisiting, depth + 1, ext.fromNodeModules);
+    }
   } else if (Array.isArray(cfg.extends)) {
     for (const item of cfg.extends) {
       if (typeof item !== "string" || !item) continue;
-      const extPath = resolveExtendsPath(configDir, item, readFile);
-      if (!extPath) continue;
-      const next = loadTsConfigChain(extPath, readFile, seen, depth + 1);
+      const ext = resolveExtendsPath(configDir, item, readFile, workspaceRoot, fromNodeModules);
+      if (!ext) continue;
+      const next = loadTsConfigChain(ext.path, readFile, workspaceRoot, leafConfigDir, nextVisiting, depth + 1, ext.fromNodeModules);
       if (next) {
         parentMerged = {
           configPath: next.configPath,
@@ -183,7 +438,12 @@ function loadTsConfigChain(
       ? (cfg.compilerOptions as Record<string, unknown>)
       : undefined;
 
-  const ownBaseUrl = typeof co?.baseUrl === "string" && co.baseUrl ? resolve(configDir, co.baseUrl) : undefined;
+  let ownBaseUrl: string | undefined;
+  if (typeof co?.baseUrl === "string" && co.baseUrl) {
+    const expanded = expandTsConfigDirVar(co.baseUrl, leafConfigDir);
+    const resolvedBase = resolve(configDir, expanded);
+    if (isPathWithinRoot(workspaceRoot, resolvedBase)) ownBaseUrl = resolvedBase;
+  }
   const baseUrl = ownBaseUrl ?? parentMerged?.baseUrl;
 
   let ownPaths: Record<string, string[]> | undefined;
@@ -191,7 +451,9 @@ function loadTsConfigChain(
     const out: Record<string, string[]> = {};
     for (const [k, v] of Object.entries(co.paths as Record<string, unknown>)) {
       if (Array.isArray(v)) {
-        const targets = v.filter((x): x is string => typeof x === "string" && x.length > 0);
+        const targets = v
+          .filter((x): x is string => typeof x === "string" && x.length > 0)
+          .map((x) => expandTsConfigDirVar(x, leafConfigDir));
         if (targets.length > 0) out[k] = targets;
       }
     }
@@ -201,17 +463,22 @@ function loadTsConfigChain(
   const paths = ownPaths ?? parentMerged?.paths;
   const pathsBaseDir = baseUrl ?? (ownPaths ? configDir : (parentMerged?.pathsBaseDir ?? configDir));
   const include = Array.isArray(cfg.include)
-    ? cfg.include.filter((x): x is string => typeof x === "string")
+    ? cfg.include
+        .filter((x): x is string => typeof x === "string")
+        .map((x) => expandTsConfigDirVar(x, leafConfigDir))
     : parentMerged?.include;
   const exclude = Array.isArray(cfg.exclude)
-    ? cfg.exclude.filter((x): x is string => typeof x === "string")
+    ? cfg.exclude
+        .filter((x): x is string => typeof x === "string")
+        .map((x) => expandTsConfigDirVar(x, leafConfigDir))
     : parentMerged?.exclude;
   const references: string[] = [];
   if (Array.isArray(cfg.references)) {
     for (const ref of cfg.references) {
       if (ref && typeof ref === "object" && typeof (ref as { path?: unknown }).path === "string") {
         const refBase = resolve(configDir, (ref as { path: string }).path);
-        references.push(refBase.endsWith(".json") ? refBase : join(refBase, "tsconfig.json"));
+        const refCfg = refBase.endsWith(".json") ? refBase : join(refBase, "tsconfig.json");
+        if (isPathWithinRoot(workspaceRoot, refCfg)) references.push(refCfg);
       }
     }
   }
@@ -221,14 +488,20 @@ function loadTsConfigChain(
 
 const tsConfigCacheByReader = new WeakMap<VirtualFileReader, Map<string, ParsedTsConfigPaths[]>>();
 
-function discoverTsConfigsForDir(fromDir: string, readFile: VirtualFileReader): ParsedTsConfigPaths[] {
+function discoverTsConfigsForDir(
+  fromDir: string,
+  readFile: VirtualFileReader,
+  workspaceRoot: string,
+): ParsedTsConfigPaths[] {
   let readerCache = tsConfigCacheByReader.get(readFile);
   if (!readerCache) {
     readerCache = new Map();
     tsConfigCacheByReader.set(readFile, readerCache);
   }
   const absFrom = resolve(fromDir);
-  const cached = readerCache.get(absFrom);
+  const absRoot = resolve(workspaceRoot);
+  const cacheKey = `${absRoot}::${absFrom}`;
+  const cached = readerCache.get(cacheKey);
   if (cached) return cached;
 
   const explicitMatched: ParsedTsConfigPaths[] = [];
@@ -238,9 +511,9 @@ function discoverTsConfigsForDir(fromDir: string, readFile: VirtualFileReader): 
 
   const considerConfig = (cfgPath: string, isRootTsConfig: boolean): void => {
     const absCfg = resolve(cfgPath);
-    if (seenConfigs.has(absCfg)) return;
+    if (seenConfigs.has(absCfg) || !isPathWithinRoot(absRoot, absCfg)) return;
     seenConfigs.add(absCfg);
-    const parsed = loadTsConfigChain(absCfg, readFile);
+    const parsed = loadTsConfigChain(absCfg, readFile, absRoot, dirname(absCfg));
     if (!parsed) return;
     const hasMapping = Boolean(parsed.paths || parsed.baseUrl);
     const isExcluded = parsed.exclude && parsed.exclude.length > 0 && dirMatchesGlobs(parsed.configDir, absFrom, parsed.exclude);
@@ -258,10 +531,12 @@ function discoverTsConfigsForDir(fromDir: string, readFile: VirtualFileReader): 
 
   let dir = absFrom;
   for (;;) {
+    if (!isPathWithinRoot(absRoot, dir)) break;
     const candidates = [
       join(dir, "tsconfig.json"),
       join(dir, "tsconfig.node.json"),
       join(dir, "tsconfig.app.json"),
+      join(dir, "tsconfig.base.json"),
     ];
     let foundAnyInDir = false;
     for (let i = 0; i < candidates.length; i++) {
@@ -272,29 +547,33 @@ function discoverTsConfigsForDir(fromDir: string, readFile: VirtualFileReader): 
       }
     }
     if (foundAnyInDir && (explicitMatched.length > 0 || rootDefault.length > 0 || fallback.length > 0)) break;
+    if (dir === absRoot) break;
     const parent = dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
 
   const ordered = [...explicitMatched, ...rootDefault, ...fallback];
-  readerCache.set(absFrom, ordered);
+  readerCache.set(cacheKey, ordered);
   return ordered;
 }
 
 /** Resolve candidate target paths (without file extensions added) from the nearest
- *  matching `tsconfig*.json` `compilerOptions.paths` and `compilerOptions.baseUrl`. */
+ *  matching `tsconfig*.json` `compilerOptions.paths` and `compilerOptions.baseUrl`,
+ *  enforcing strict workspace-root containment on every resolved path. */
 export function resolveTsConfigPathTargets(
   fromDir: string,
   spec: string,
   readFile: VirtualFileReader = readDiskTsFile,
+  opts?: { rootDir?: string },
 ): { pathTargets: string[]; baseUrlTargets: string[] } {
   const pathTargets: string[] = [];
   const baseUrlTargets: string[] = [];
-  if (!fromDir || !spec || isRelativeSpecifier(spec) || spec.startsWith("node:") || isAbsolute(spec)) {
+  if (!fromDir || !spec || isRelativeSpecifier(spec) || spec.startsWith("node:") || isAbsolute(spec) || spec.includes("\0")) {
     return { pathTargets, baseUrlTargets };
   }
-  const configs = discoverTsConfigsForDir(fromDir, readFile);
+  const workspaceRoot = opts?.rootDir ? resolve(opts.rootDir) : inferWorkspaceRoot(fromDir, readFile);
+  const configs = discoverTsConfigsForDir(fromDir, readFile, workspaceRoot);
   const seenPath = new Set<string>();
   const seenBase = new Set<string>();
 
@@ -304,13 +583,14 @@ export function resolveTsConfigPathTargets(
       if (exact) {
         for (const t of exact) {
           const full = resolve(cfg.pathsBaseDir, t);
+          if (!isPathWithinRoot(workspaceRoot, full)) continue;
           if (!seenPath.has(full)) {
             seenPath.add(full);
             pathTargets.push(full);
           }
         }
       }
-      const wildcardHits: Array<{ prefixLen: number; targets: string[]; matched: string }> = [];
+      const wildcardHits: Array<{ prefixLen: number; suffixLen: number; targets: string[]; matched: string }> = [];
       for (const [pattern, targets] of Object.entries(cfg.paths)) {
         const star = pattern.indexOf("*");
         if (star < 0 || pattern.indexOf("*", star + 1) >= 0) continue;
@@ -319,16 +599,18 @@ export function resolveTsConfigPathTargets(
         if (spec.length >= prefix.length + suffix.length && spec.startsWith(prefix) && spec.endsWith(suffix)) {
           wildcardHits.push({
             prefixLen: prefix.length,
+            suffixLen: suffix.length,
             targets,
             matched: spec.slice(prefix.length, spec.length - suffix.length),
           });
         }
       }
-      wildcardHits.sort((a, b) => b.prefixLen - a.prefixLen);
+      wildcardHits.sort((a, b) => b.prefixLen - a.prefixLen || b.suffixLen - a.suffixLen);
       for (const hit of wildcardHits) {
         for (const t of hit.targets) {
           const substituted = t.replace(/\*/g, hit.matched);
           const full = resolve(cfg.pathsBaseDir, substituted);
+          if (!isPathWithinRoot(workspaceRoot, full)) continue;
           if (!seenPath.has(full)) {
             seenPath.add(full);
             pathTargets.push(full);
@@ -338,7 +620,7 @@ export function resolveTsConfigPathTargets(
     }
     if (cfg.baseUrl) {
       const full = resolve(cfg.baseUrl, spec);
-      if (!seenBase.has(full)) {
+      if (isPathWithinRoot(workspaceRoot, full) && !seenBase.has(full)) {
         seenBase.add(full);
         baseUrlTargets.push(full);
       }
@@ -380,16 +662,17 @@ export function resolveTsModuleFile(
   searchDirs: readonly string[],
   spec: string,
   readFile: VirtualFileReader = readDiskTsFile,
-  opts: { allowDeclFiles?: boolean } = {},
+  opts: { allowDeclFiles?: boolean; rootDir?: string } = {},
 ): { filePath: string; text: string } | undefined {
   const allowDecl = Boolean(opts.allowDeclFiles);
   const validExt = allowDecl ? isAnyTsFile : isTsSourceFile;
   const seen = new Set<string>();
 
-  const tryBase = (baseAbs: string): { filePath: string; text: string } | undefined => {
+  const tryBase = (baseAbs: string, enforceRoot?: string): { filePath: string; text: string } | undefined => {
     for (const full of candidateTsPathsForStem(baseAbs, allowDecl)) {
       if (seen.has(full) || !validExt(full)) continue;
       seen.add(full);
+      if (enforceRoot && !isPathWithinRoot(enforceRoot, full)) continue;
       const text = readFile(full);
       if (text !== null) return { filePath: full, text };
     }
@@ -399,7 +682,7 @@ export function resolveTsModuleFile(
   if (isRelativeSpecifier(spec)) {
     for (const dir of searchDirs) {
       if (!dir) continue;
-      const hit = tryBase(resolve(dir, spec));
+      const hit = tryBase(resolve(dir, spec), opts.rootDir);
       if (hit) return hit;
     }
     return undefined;
@@ -407,13 +690,14 @@ export function resolveTsModuleFile(
 
   for (const dir of searchDirs) {
     if (!dir) continue;
-    const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(dir, spec, readFile);
+    const workspaceRoot = opts.rootDir ? resolve(opts.rootDir) : inferWorkspaceRoot(dir, readFile);
+    const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(dir, spec, readFile, { rootDir: workspaceRoot });
     for (const target of pathTargets) {
-      const hit = tryBase(target);
+      const hit = tryBase(target, workspaceRoot);
       if (hit) return hit;
     }
     for (const target of baseUrlTargets) {
-      const hit = tryBase(target);
+      const hit = tryBase(target, workspaceRoot);
       if (hit) return hit;
     }
   }
@@ -800,14 +1084,19 @@ export class CrossFileTypeLoader {
   private readonly pkgMetaByFile = new Map<string, ResolvedPackageDts>();
   private readonly diskBackedDirs = new Set<string>();
 
+  private readonly rootDir?: string;
+
   constructor(
     private readonly fallbackDirs: readonly string[],
     private readonly readFile: VirtualFileReader = readDiskTsFile,
-  ) {}
+    opts?: { rootDir?: string },
+  ) {
+    this.rootDir = opts?.rootDir;
+  }
 
   loadModule(fromDir: string, spec: string): ModuleTypeEnv | undefined {
     const dirs = fromDir ? [fromDir, ...this.fallbackDirs] : this.fallbackDirs;
-    const hit = resolveTsModuleFile(dirs, spec, this.readFile, { allowDeclFiles: true });
+    const hit = resolveTsModuleFile(dirs, spec, this.readFile, { allowDeclFiles: true, rootDir: this.rootDir });
     if (hit) {
       const cached = this.cache.get(hit.filePath);
       if (cached) return cached;

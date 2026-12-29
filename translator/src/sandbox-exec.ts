@@ -757,7 +757,10 @@ function tryResolveVirtualLocal(
 
 export interface BundleOptions {
   entryName?: string;
-  desugarMode: "always" | "class-method-only";
+  desugarMode: "always" | "class-method-only" | "never";
+  /** When fuzzing a class member directly without desugaring, expose this class binding
+   *  on `exports.__reproof_cls_<name>` and root unused-import pruning at `<name>`. */
+  exposeClassName?: string;
   resolveDir?: string;
   readFile?: VirtualFileReader;
   /** When true, strip top-level imports that are strictly unreachable from `entryName`
@@ -781,8 +784,9 @@ export function collectTranspiledBundle(
 
   let effectiveSource = entrySource;
   const shouldDesugar =
-    opts.entryName &&
-    (opts.desugarMode === "always" || opts.entryName.includes("__"));
+    opts.desugarMode !== "never" &&
+    Boolean(opts.entryName) &&
+    (opts.desugarMode === "always" || opts.entryName!.includes("__"));
   if (shouldDesugar && opts.entryName) {
     const dirs = opts.resolveDir ? [rootResolveDir, dirname(abs)] : [dirname(abs)];
     try {
@@ -1029,11 +1033,12 @@ export function collectTranspiledBundle(
     const dir = modResolveDir ?? dirname(modAbs);
     let sourceForTranspile = rawSource;
     if (opts.pruneUnusedImports && !fromPackage) {
-      if (isEntry && opts.entryName) {
+      const entryRootName = opts.exposeClassName ?? opts.entryName;
+      if (isEntry && entryRootName) {
         sourceForTranspile = pruneUnusedBlockedImports(
           rawSource,
           modAbs,
-          new Set([opts.entryName]),
+          new Set([entryRootName]),
           (s) => specWouldFailInSandbox(s, dir, false),
         );
       } else if (!isEntry) {
@@ -1063,9 +1068,11 @@ export function collectTranspiledBundle(
         : undefined;
 
     const exposeEntry =
-      isEntry && opts.entryName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(opts.entryName)
-        ? `\nif (typeof exports[${JSON.stringify(opts.entryName)}] === "undefined") { try { if (typeof ${opts.entryName} === "function") exports[${JSON.stringify(opts.entryName)}] = ${opts.entryName}; } catch (_) {} }\n`
-        : "";
+      isEntry && opts.exposeClassName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(opts.exposeClassName)
+        ? `\nif (typeof exports[${JSON.stringify(`__reproof_cls_${opts.exposeClassName}`)}] === "undefined") { try { if (typeof ${opts.exposeClassName} === "function") exports[${JSON.stringify(`__reproof_cls_${opts.exposeClassName}`)}] = ${opts.exposeClassName}; } catch (_) {} }\n`
+        : isEntry && opts.entryName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(opts.entryName)
+          ? `\nif (typeof exports[${JSON.stringify(opts.entryName)}] === "undefined") { try { if (typeof ${opts.entryName} === "function") exports[${JSON.stringify(opts.entryName)}] = ${opts.entryName}; } catch (_) {} }\n`
+          : "";
     const cjsCode = `${transpileToCommonJs(sourceForTranspile, modAbs)}${exposeEntry}`;
     modules[modAbs] = {
       code: cjsCode,

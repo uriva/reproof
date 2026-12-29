@@ -745,7 +745,11 @@ export function collectReferencedIds(
   out: Set<string> = new Set(),
   outerBound: ReadonlySet<string> = new Set(),
   className?: string,
+  disambiguatedStaticNames?: ReadonlySet<string>,
+  isStaticContext = false,
 ): Set<string> {
+  const staticMemberRef = (mName: string): string =>
+    disambiguatedStaticNames?.has(mName) ? `${className}__static__${mName}` : `${className}__${mName}`;
   const isScopeNode = (n: ts.Node): n is ts.FunctionLikeDeclarationBase =>
     ts.isFunctionDeclaration(n) ||
     ts.isFunctionExpression(n) ||
@@ -787,12 +791,15 @@ export function collectReferencedIds(
         const mName = memberNameText(n.name);
         if (mName) {
           if (n.expression.kind === ts.SyntaxKind.ThisKeyword) {
-            out.add(`${className}__${mName}`);
+            out.add(isStaticContext ? staticMemberRef(mName) : `${className}__${mName}`);
+            return;
+          }
+          if (n.expression.kind === ts.SyntaxKind.SuperKeyword) {
+            out.add(isStaticContext ? `${className}__superstatic__${mName}` : `${className}__super__${mName}`);
             return;
           }
           if (ts.isIdentifier(n.expression) && n.expression.text === className && !bound.has(className)) {
-            out.add(className);
-            out.add(`${className}__${mName}`);
+            out.add(staticMemberRef(mName));
             return;
           }
         }
@@ -821,8 +828,8 @@ export function collectReferencedIds(
         }
         if (hasRest) out.add(`${className}__*`);
         return;
-      } else if (n.kind === ts.SyntaxKind.ThisKeyword) {
-        // Escaping or dynamically-indexed `this` (e.g. `this[key]`, `fn(this)`, `return this`).
+      } else if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) {
+        // Escaping or dynamically-indexed `this` / `super` (e.g. `this[key]`, `fn(this)`, `return this`, `super[k]`).
         out.add(`${className}__*`);
         return;
       }

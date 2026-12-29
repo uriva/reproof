@@ -35,9 +35,21 @@ export interface SandboxParamHint {
     | "unknown";
   nullable?: boolean;
   literals?: Array<string | number | boolean>;
+  elemHint?: SandboxParamHint;
+  tupleHints?: SandboxParamHint[];
+  valueHint?: SandboxParamHint;
+  extraKeyAllowed?: boolean;
   fields?: Array<{ name: string; hint: SandboxParamHint }>;
   returnsBool?: boolean;
   returnsArray?: boolean;
+}
+
+export interface SandboxClassInvokeSpec {
+  kind: "instance" | "static" | "getter";
+  beforeClassName: string;
+  afterClassName: string;
+  beforeMemberName: string;
+  afterMemberName: string;
 }
 
 export interface SandboxFnSignatureHints {
@@ -67,6 +79,7 @@ export interface FuzzSandboxJob {
   sigHints: SandboxFnSignatureHints;
   timeoutMs: number;
   ambientGlobals?: Record<string, boolean | string | number>;
+  classInvoke?: SandboxClassInvokeSpec;
 }
 
 export type SandboxJob = CounterexampleSandboxJob | FuzzSandboxJob;
@@ -797,8 +810,22 @@ const ADVERSARIAL_FN_PROBES: FnProbe[] = [
   { name: "sparse chunk", mk: () => () => makeSparse() },
 ];
 
-function sampleValuesForHint(hint: SandboxParamHint): Array<[string, () => unknown]> {
+function sampleValuesForHint(hint: SandboxParamHint, depth = 0): Array<[string, () => unknown]> {
   const out: Array<[string, () => unknown]> = [];
+  if (depth > 4) {
+    return [["0", () => 0], ["'a'", () => "a"], ["null", () => null]];
+  }
+  const pickDefaultFor = (h: SandboxParamHint): [string, () => unknown] => {
+    const vals = sampleValuesForHint(h, depth + 1);
+    if (h.kind === "fn") return vals.find(([l]) => l === "returns 1") ?? vals[0]!;
+    if (h.kind === "string") return vals.find(([l]) => l === "'fallback'") ?? vals[0]!;
+    if (h.kind === "literal-union") return vals.find(([l]) => l !== "undefined" && l !== "null") ?? vals[0]!;
+    if (h.kind === "number") return vals.find(([l]) => l === "1") ?? vals[0]!;
+    if (h.kind === "boolean") return vals.find(([l]) => l === "true") ?? vals[0]!;
+    if (h.kind === "array") return vals.find(([l]) => l !== "undefined" && l !== "null" && l !== "[]") ?? vals[0]!;
+    if (h.kind === "record") return vals.find(([l]) => l !== "undefined" && l !== "null") ?? vals[0]!;
+    return vals[0] ?? ["0", () => 0];
+  };
   switch (hint.kind) {
     case "number":
       out.push(["0", () => 0], ["-0", () => -0], ["1", () => 1], ["-1", () => -1], ["2.5", () => 2.5], ["NaN", () => NaN], ["Infinity", () => Infinity]);
@@ -832,7 +859,45 @@ function sampleValuesForHint(hint: SandboxParamHint): Array<[string, () => unkno
       break;
     }
     case "array":
-      out.push(["[]", () => []], ["[1, 2, 3]", () => [1, 2, 3]], ["[0, '', null, undefined, false]", () => [0, "", null, undefined, false]], ["sparse [1,,3]", () => makeSparse()]);
+      if (hint.tupleHints && hint.tupleHints.length > 0) {
+        const tDefs = hint.tupleHints.map((th) => pickDefaultFor(th));
+        out.push([
+          `[${tDefs.map(([l]) => l).join(", ")}]`,
+          () => tDefs.map(([, mk]) => mk()),
+        ]);
+        for (let ti = 0; ti < Math.min(hint.tupleHints.length, 3); ti++) {
+          const altVals = sampleValuesForHint(hint.tupleHints[ti]!, depth + 1).slice(0, 3);
+          for (const [al, amk] of altVals) {
+            const copy = tDefs.slice();
+            copy[ti] = [al, amk];
+            const lbl = `[${copy.map(([l]) => l).join(", ")}]`;
+            if (!out.some(([el]) => el === lbl)) {
+              out.push([lbl, () => copy.map(([, mk]) => mk())]);
+            }
+          }
+        }
+      } else if (hint.elemHint && hint.elemHint.kind !== "unknown" && hint.elemHint.kind !== "number") {
+        const elemSamples = sampleValuesForHint(hint.elemHint, depth + 1).slice(0, 5);
+        out.push(["[]", () => []]);
+        if (elemSamples.length >= 1) {
+          const [l0, mk0] = elemSamples[0]!;
+          out.push([`[${l0}]`, () => [mk0()]]);
+        }
+        if (elemSamples.length >= 2) {
+          const [l0, mk0] = elemSamples[0]!;
+          const [l1, mk1] = elemSamples[1]!;
+          out.push([`[${l0}, ${l1}]`, () => [mk0(), mk1()]]);
+          out.push([`[${l1}, ${l0}]`, () => [mk1(), mk0()]]);
+        }
+        if (elemSamples.length >= 3) {
+          const [l0, mk0] = elemSamples[0]!;
+          const [l1, mk1] = elemSamples[1]!;
+          const [l2, mk2] = elemSamples[2]!;
+          out.push([`[${l0}, ${l1}, ${l2}]`, () => [mk0(), mk1(), mk2()]]);
+        }
+      } else {
+        out.push(["[]", () => []], ["[1, 2, 3]", () => [1, 2, 3]], ["[0, '', null, undefined, false]", () => [0, "", null, undefined, false]], ["sparse [1,,3]", () => makeSparse()]);
+      }
       break;
     case "fn":
       for (const fp of ADVERSARIAL_FN_PROBES.slice(0, 16)) {
@@ -853,16 +918,20 @@ function sampleValuesForHint(hint: SandboxParamHint): Array<[string, () => unkno
       break;
     case "record": {
       const fields = hint.fields ?? [];
-      const defaultForField = (h: SandboxParamHint): [string, () => unknown] => {
-        const vals = sampleValuesForHint(h);
-        if (h.kind === "fn") return vals.find(([l]) => l === "returns 1") ?? vals[0]!;
-        if (h.kind === "string") return vals.find(([l]) => l === "'fallback'") ?? vals[0]!;
-        if (h.kind === "literal-union") return vals.find(([l]) => l !== "undefined" && l !== "null") ?? vals[0]!;
-        if (h.kind === "number") return vals.find(([l]) => l === "1") ?? vals[0]!;
-        if (h.kind === "array") return vals.find(([l]) => l === "[1, 2, 3]") ?? vals[0]!;
-        return vals[0] ?? ["0", () => 0];
-      };
-      const baseEntries = fields.map((f) => [f.name, defaultForField(f.hint)] as const);
+      if (fields.length === 0 && hint.valueHint) {
+        const vSamples = sampleValuesForHint(hint.valueHint, depth + 1).slice(0, 4);
+        const [v0l, v0mk] = vSamples.find(([l]) => l !== "undefined" && l !== "null") ?? vSamples[0] ?? ["1", () => 1];
+        const [v1l, v1mk] = vSamples[1] ?? [v0l, v0mk];
+        out.push(
+          ["{}", () => ({})],
+          [`{a: ${v0l}}`, () => ({ a: v0mk() })],
+          [`{a: ${v0l}, b: ${v1l}}`, () => ({ a: v0mk(), b: v1mk() })],
+          [`{fallback: ${v0l}}`, () => ({ fallback: v0mk() })],
+          [`null-proto {a: ${v0l}}`, () => Object.assign(Object.create(null) as Record<string, unknown>, { a: v0mk() })],
+        );
+        break;
+      }
+      const baseEntries = fields.map((f) => [f.name, pickDefaultFor(f.hint)] as const);
       const makeBase = (): Record<string, unknown> => {
         const obj: Record<string, unknown> = {};
         for (const [name, [, mk]] of baseEntries) obj[name] = mk();
@@ -870,10 +939,16 @@ function sampleValuesForHint(hint: SandboxParamHint): Array<[string, () => unkno
       };
       const baseLabel = `{${baseEntries.map(([name, [lbl]]) => `${name}: ${lbl}`).join(", ")}}`;
       out.push([baseLabel, makeBase]);
+      if (hint.extraKeyAllowed) {
+        out.push([
+          `{${baseEntries.map(([name, [lbl]]) => `${name}: ${lbl}`).concat(["__extra: 'x'"]).join(", ")}}`,
+          () => ({ ...makeBase(), __extra: "x" }),
+        ]);
+      }
       for (const f of fields) {
         const fieldVals = f.hint.kind === "fn"
           ? ADVERSARIAL_FN_PROBES.slice(0, 14).map((fp): [string, () => unknown] => [fp.name, () => fp.mk()])
-          : sampleValuesForHint(f.hint).slice(0, 4);
+          : sampleValuesForHint(f.hint, depth + 1).slice(0, 4);
         for (const [lbl, mk] of fieldVals) {
           out.push([`{${f.name}: ${lbl}}`, () => ({ ...makeBase(), [f.name]: mk() })]);
         }
@@ -887,8 +962,12 @@ function sampleValuesForHint(hint: SandboxParamHint): Array<[string, () => unkno
         ["0", () => 0],
         ["''", () => ""],
         ["false", () => false],
+        ["true", () => true],
         ["1", () => 1],
+        ["-1", () => -1],
         ["'a'", () => "a"],
+        ["{}", () => ({})],
+        ["{id: 1}", () => ({ id: 1 })],
         ["[]", () => []],
         ["[1, 2]", () => [1, 2]],
       );
@@ -945,18 +1024,12 @@ function buildProbes(sig: SandboxFnSignatureHints): ProbeCase[] {
     return cases;
   }
   if (
-    hints.length === 2 &&
-    hints[0]!.kind !== "fn" &&
-    hints[0]!.kind !== "record" &&
-    hints[0]!.kind !== "literal-union" &&
-    hints[1]!.kind === "number"
+    hints.length === 1 &&
+    hints[0]!.kind === "array" &&
+    !hints[0]!.nullable &&
+    !hints[0]!.tupleHints &&
+    (!hints[0]!.elemHint || hints[0]!.elemHint.kind === "number" || hints[0]!.elemHint.kind === "unknown")
   ) {
-    for (const n of [0, -1, 1, 3, 2.3, NaN, Infinity]) {
-      cases.push({ label: `("a", ${n})`, makeArgs: () => ["a", n] });
-    }
-    return cases;
-  }
-  if (hints.length === 1 && hints[0]!.kind === "array" && !hints[0]!.nullable) {
     cases.push(
       { label: "([])", makeArgs: () => [[]] },
       { label: "([1])", makeArgs: () => [[1]] },
@@ -1007,7 +1080,8 @@ function buildProbes(sig: SandboxFnSignatureHints): ProbeCase[] {
     if (h.kind === "string") return vals.find(([l]) => l === "'fallback'") ?? vals[0]!;
     if (h.kind === "literal-union") return vals.find(([l]) => l !== "undefined" && l !== "null") ?? vals[0]!;
     if (h.kind === "number") return vals.find(([l]) => l === "1") ?? vals[0]!;
-    if (h.kind === "array") return vals.find(([l]) => l === "[1, 2, 3]") ?? vals[0]!;
+    if (h.kind === "array") return vals.find(([l]) => l !== "undefined" && l !== "null" && l !== "[]") ?? vals[0]!;
+    if (h.kind === "record") return vals.find(([l]) => l.includes("fallback")) ?? vals.find(([l]) => l !== "undefined" && l !== "null" && l !== "{}") ?? vals[0]!;
     return vals[0]!;
   });
 
@@ -1052,13 +1126,15 @@ async function runOne(
   args: unknown[],
   curriedArgs: unknown[] | undefined,
   timeoutMs: number,
+  thisArg: unknown = undefined,
 ): Promise<Outcome> {
   ctx.__reproof_fn = fn;
+  ctx.__reproof_this = thisArg;
   ctx.__reproof_args = args;
   ctx.__reproof_curried = curriedArgs;
   const script = new host.vm.Script(
     `(function() {
-      var r = __reproof_fn.apply(undefined, __reproof_args);
+      var r = __reproof_fn.apply(__reproof_this, __reproof_args);
       if (typeof r === "function" && __reproof_curried !== undefined) {
         r = r.apply(undefined, __reproof_curried);
       }
@@ -1418,18 +1494,89 @@ async function runFuzzJob(host: SandboxHostBridge, job: FuzzSandboxJob): Promise
     } catch (e) {
       return { ok: false, tried: 0, error: `failed to load modules: ${isErrorObject(e) ? e.message : String(e)}` };
     }
-    const fnA = modA[job.entry];
-    const fnB = modB[job.afterEntry];
-    if (typeof fnA !== "function") return { ok: false, tried: 0, error: `before file does not expose function '${job.entry}'` };
-    if (typeof fnB !== "function") return { ok: false, tried: 0, error: `after file does not expose function '${job.afterEntry}'` };
+    let fnA: unknown;
+    let fnB: unknown;
+    let clsA: Record<string, unknown> | undefined;
+    let clsB: Record<string, unknown> | undefined;
+    const ci = job.classInvoke;
+    if (ci) {
+      const rawClsA = modA[`__reproof_cls_${ci.beforeClassName}`] ?? modA[ci.beforeClassName];
+      const rawClsB = modB[`__reproof_cls_${ci.afterClassName}`] ?? modB[ci.afterClassName];
+      if (typeof rawClsA !== "function") {
+        return { ok: false, tried: 0, error: `before file does not expose class '${ci.beforeClassName}'` };
+      }
+      if (typeof rawClsB !== "function") {
+        return { ok: false, tried: 0, error: `after file does not expose class '${ci.afterClassName}'` };
+      }
+      clsA = rawClsA as unknown as Record<string, unknown>;
+      clsB = rawClsB as unknown as Record<string, unknown>;
+      if (ci.kind === "static") {
+        fnA = clsA[ci.beforeMemberName];
+        fnB = clsB[ci.afterMemberName];
+      } else if (ci.kind === "getter") {
+        const protoA = (rawClsA as { prototype?: object }).prototype;
+        const protoB = (rawClsB as { prototype?: object }).prototype;
+        fnA = protoA ? Object.getOwnPropertyDescriptor(protoA, ci.beforeMemberName)?.get : undefined;
+        fnB = protoB ? Object.getOwnPropertyDescriptor(protoB, ci.afterMemberName)?.get : undefined;
+      } else {
+        const protoA = (rawClsA as { prototype?: Record<string, unknown> }).prototype;
+        const protoB = (rawClsB as { prototype?: Record<string, unknown> }).prototype;
+        fnA = protoA?.[ci.beforeMemberName];
+        fnB = protoB?.[ci.afterMemberName];
+      }
+      if (typeof fnA !== "function") {
+        return { ok: false, tried: 0, error: `before class '${ci.beforeClassName}' does not expose ${ci.kind} '${ci.beforeMemberName}'` };
+      }
+      if (typeof fnB !== "function") {
+        return { ok: false, tried: 0, error: `after class '${ci.afterClassName}' does not expose ${ci.kind} '${ci.afterMemberName}'` };
+      }
+    } else {
+      fnA = modA[job.entry];
+      fnB = modB[job.afterEntry];
+      if (typeof fnA !== "function") return { ok: false, tried: 0, error: `before file does not expose function '${job.entry}'` };
+      if (typeof fnB !== "function") return { ok: false, tried: 0, error: `after file does not expose function '${job.afterEntry}'` };
+    }
+
+    const makeProtoReceiver = (
+      ctx: vmTypes.Context,
+      clsObj: Record<string, unknown>,
+      fieldsObj: unknown,
+    ): unknown => {
+      ctx.__reproof_proto_cls = clsObj;
+      ctx.__reproof_proto_fields = fieldsObj;
+      try {
+        return new host.vm.Script(
+          `Object.assign(Object.create(__reproof_proto_cls.prototype), __reproof_proto_fields || {})`,
+        ).runInContext(ctx, { timeout: 500 });
+      } finally {
+        delete ctx.__reproof_proto_cls;
+        delete ctx.__reproof_proto_fields;
+      }
+    };
 
     const probes = buildProbes(job.sigHints);
     let tried = 0;
     const budget: CompareBudget = { remainingFnProbes: MAX_CLOSURE_PROBES_PER_ENTRY, extraTried: 0 };
+    const isInstanceLike = ci?.kind === "instance" || ci?.kind === "getter";
     for (const probe of probes) {
       tried += 1;
-      const outA = await runOne(host, sbA.ctx, fnA as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), job.timeoutMs);
-      const outB = await runOne(host, sbB.ctx, fnB as (...a: unknown[]) => unknown, probe.makeArgs(), probe.makeCurriedArgs?.(), job.timeoutMs);
+      const rawArgsA = probe.makeArgs();
+      const rawArgsB = probe.makeArgs();
+      let thisA: unknown = undefined;
+      let thisB: unknown = undefined;
+      let callArgsA = rawArgsA;
+      let callArgsB = rawArgsB;
+      if (ci?.kind === "static") {
+        thisA = clsA;
+        thisB = clsB;
+      } else if (isInstanceLike && clsA && clsB) {
+        thisA = makeProtoReceiver(sbA.ctx, clsA, rawArgsA[0]);
+        thisB = makeProtoReceiver(sbB.ctx, clsB, rawArgsB[0]);
+        callArgsA = rawArgsA.slice(1);
+        callArgsB = rawArgsB.slice(1);
+      }
+      const outA = await runOne(host, sbA.ctx, fnA as (...a: unknown[]) => unknown, callArgsA, probe.makeCurriedArgs?.(), job.timeoutMs, thisA);
+      const outB = await runOne(host, sbB.ctx, fnB as (...a: unknown[]) => unknown, callArgsB, probe.makeCurriedArgs?.(), job.timeoutMs, thisB);
       const cmp = await compareOutcomesAsync(host, sbA.ctx, sbB.ctx, outA, outB, job.timeoutMs, budget);
       if (!cmp.equal) {
         const label = cmp.detailLabel ? `${job.entry}${probe.label} -> ${cmp.detailLabel}` : `${job.entry}${probe.label}`;
@@ -1443,6 +1590,50 @@ async function runFuzzJob(host: SandboxHostBridge, job: FuzzSandboxJob): Promise
             tried: tried + budget.extraTried,
           },
         };
+      }
+      // For synthesized `this` receivers (and static class state), verify post-call own state matches
+      // for all non-timeout outcomes (including matching throws/rejections after partial mutation).
+      if (isInstanceLike && outA.kind !== "timeout") {
+        const recvCmp = await compareValuesAsync(host, sbA.ctx, sbB.ctx, thisA, thisB, job.timeoutMs, budget);
+        if (!recvCmp.equal) {
+          const detail = recvCmp.detailLabel ? `this${recvCmp.detailLabel}` : "this";
+          return {
+            ok: false,
+            tried: tried + budget.extraTried,
+            discrepancy: {
+              label: `${job.entry}${probe.label} [${detail}]`,
+              before: recvCmp.before ?? formatVal(thisA),
+              after: recvCmp.after ?? formatVal(thisB),
+              tried: tried + budget.extraTried,
+            },
+          };
+        }
+      } else if (ci?.kind === "static" && clsA && clsB && outA.kind !== "timeout") {
+        const staticStateOf = (c: Record<string, unknown>): Record<string, unknown> => {
+          const st: Record<string, unknown> = {};
+          for (const k of Object.keys(c)) {
+            if (typeof c[k] !== "function") st[k] = c[k];
+          }
+          return st;
+        };
+        const stA = staticStateOf(clsA);
+        const stB = staticStateOf(clsB);
+        if (Object.keys(stA).length > 0 || Object.keys(stB).length > 0) {
+          const stCmp = await compareValuesAsync(host, sbA.ctx, sbB.ctx, stA, stB, job.timeoutMs, budget);
+          if (!stCmp.equal) {
+            const detail = stCmp.detailLabel ? `static${stCmp.detailLabel}` : "static state";
+            return {
+              ok: false,
+              tried: tried + budget.extraTried,
+              discrepancy: {
+                label: `${job.entry}${probe.label} [${detail}]`,
+                before: stCmp.before ?? formatVal(stA),
+                after: stCmp.after ?? formatVal(stB),
+                tried: tried + budget.extraTried,
+              },
+            };
+          }
+        }
       }
     }
     return { ok: true, tried: tried + budget.extraTried };
