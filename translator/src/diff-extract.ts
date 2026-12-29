@@ -59,6 +59,9 @@ export interface ChangedCallablePair {
   afterText: string | null;
   beforeLine?: number;
   afterLine?: number;
+  /** When a removed unexported helper in `beforeFile` is replaced by a same-name
+   *  named import from another module (`afterFile`), stores that target relative path. */
+  importedFromFile?: string;
 }
 
 function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
@@ -947,7 +950,7 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
           collectReferencedIds(m, headerRefs, undefined, clsName);
         } else if (ts.isPropertyDeclaration(m) && !(m.initializer && ts.isArrowFunction(m.initializer))) {
           const propName = propMemberName(m.name);
-          if (propName) {
+          if (propName && !hasModifier(m, ts.SyntaxKind.AccessorKeyword)) {
             map.set(`${clsName}__${propName}`, {
               tokens: scanNormalizedTokens(m.getText(sf)),
               referencedIds: collectReferencedIds(m, undefined, undefined, clsName),
@@ -957,6 +960,16 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
             headerParts.push(m.getText(sf));
             collectReferencedIds(m, headerRefs, undefined, clsName);
           }
+        } else if (
+          (ts.isMethodDeclaration(m) && m.body && ts.isIdentifier(m.name)) ||
+          (ts.isGetAccessorDeclaration(m) && m.body && ts.isIdentifier(m.name)) ||
+          (ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && m.initializer && ts.isArrowFunction(m.initializer))
+        ) {
+          // Extracted separately as CallableUnit(s) in `extractCallables`.
+        } else {
+          // Setters, computed-name methods/getters/arrows, auto-accessors, etc.
+          headerParts.push(m.getText(sf));
+          collectReferencedIds(m, headerRefs, undefined, clsName);
         }
       }
       map.set(clsName, { tokens: scanNormalizedTokens(headerParts.join("\n")), referencedIds: headerRefs });
@@ -1580,6 +1593,7 @@ function isFilePubliclyExposed(
   cwd: string,
   repoTsFiles: readonly string[],
   reader: VirtualFileReader,
+  addedExportNames?: ReadonlySet<string>,
 ): boolean {
   const normTarget = resolve(absTarget);
   const normCwd = resolve(cwd);
@@ -1599,11 +1613,17 @@ function isFilePubliclyExposed(
       if (ts.isImportDeclaration(stmt) && !stmt.importClause?.isTypeOnly && stmt.importClause && ts.isStringLiteral(stmt.moduleSpecifier)) {
         const hit = resolveTsModuleFile([dirF], stmt.moduleSpecifier.text, reader);
         if (hit && resolve(hit.filePath) === normTarget) {
-          if (stmt.importClause.name) importedFromTarget.add(stmt.importClause.name.text);
+          if (stmt.importClause.name && (!addedExportNames || addedExportNames.has("default"))) {
+            importedFromTarget.add(stmt.importClause.name.text);
+          }
           const nb = stmt.importClause.namedBindings;
           if (nb && ts.isNamedImports(nb)) {
             for (const el of nb.elements) {
-              if (!el.isTypeOnly) importedFromTarget.add(el.name.text);
+              if (el.isTypeOnly) continue;
+              const origName = (el.propertyName ?? el.name).text;
+              if (!addedExportNames || addedExportNames.has(origName)) {
+                importedFromTarget.add(el.name.text);
+              }
             }
           } else if (nb && ts.isNamespaceImport(nb)) {
             importedFromTarget.add(nb.name.text);
@@ -1619,7 +1639,16 @@ function isFilePubliclyExposed(
           continue;
         }
         const hit = resolveTsModuleFile([dirF], stmt.moduleSpecifier.text, reader);
-        if (hit && resolve(hit.filePath) === normTarget) return true;
+        if (hit && resolve(hit.filePath) === normTarget) {
+          if (!stmt.exportClause || !ts.isNamedExports(stmt.exportClause) || !addedExportNames) {
+            return true;
+          }
+          for (const el of stmt.exportClause.elements) {
+            if (el.isTypeOnly) continue;
+            const origName = (el.propertyName ?? el.name).text;
+            if (addedExportNames.has(origName)) return true;
+          }
+        }
       }
     }
 
@@ -1705,6 +1734,8 @@ export interface AuditedEntryOutcome {
   customAxioms?: number;
   axioms?: string[];
   fuzzStatus?: "passed" | "discrepancy" | "skipped" | "error";
+  importedFromFile?: string;
+  congruent?: boolean;
 }
 
 export interface CongruentCallerResult {
@@ -1774,6 +1805,76 @@ function collectExportedCallableMap(sourceText: string, fileName: string, units:
         const exported = el.name.text;
         const local = el.propertyName ? el.propertyName.text : exported;
         if (unitNames.has(local)) map.set(exported, local);
+      }
+    }
+  }
+  return map;
+}
+
+function collectExportedClassMap(sourceText: string, fileName: string): Map<string, string> {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const classNames = new Set<string>();
+  const map = new Map<string, string>();
+  for (const stmt of sf.statements) {
+    if (ts.isClassDeclaration(stmt) && stmt.name && !hasModifier(stmt, ts.SyntaxKind.DeclareKeyword)) {
+      const name = stmt.name.text;
+      classNames.add(name);
+      if (hasExportModifier(stmt)) {
+        if (hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)) map.set("default", name);
+        else map.set(name, name);
+      }
+    }
+  }
+  for (const stmt of sf.statements) {
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+      if (classNames.has(stmt.expression.text)) map.set("default", stmt.expression.text);
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) continue;
+        const exported = el.name.text;
+        const local = el.propertyName ? el.propertyName.text : exported;
+        if (classNames.has(local)) map.set(exported, local);
+      }
+    }
+  }
+  return map;
+}
+
+function collectExportedObjectLiteralMap(sourceText: string, fileName: string): Map<string, string> {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const objNames = new Set<string>();
+  const map = new Map<string, string>();
+  for (const stmt of sf.statements) {
+    if (hasModifier(stmt, ts.SyntaxKind.DeclareKeyword) || !ts.isVariableStatement(stmt)) continue;
+    const stmtExported = hasExportModifier(stmt);
+    for (const decl of stmt.declarationList.declarations) {
+      const objInfo = analyzeConstObjectLiteral(stmt, decl);
+      if (!objInfo) continue;
+      objNames.add(objInfo.objName);
+      if (stmtExported) map.set(objInfo.objName, objInfo.objName);
+    }
+  }
+  for (const stmt of sf.statements) {
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+      if (objNames.has(stmt.expression.text)) map.set("default", stmt.expression.text);
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) continue;
+        const exported = el.name.text;
+        const local = el.propertyName ? el.propertyName.text : exported;
+        if (objNames.has(local)) map.set(exported, local);
       }
     }
   }
@@ -1956,17 +2057,66 @@ export function computeCrossFileCoveredAddedCallables(
   }
 
   const eligibleTargetAbs = new Set<string>();
-  for (const abs of addedByAbs.keys()) {
+  for (const [abs, addedUnits] of addedByAbs) {
     const f = fileByAbs.get(abs);
     if (!f || f.afterText === null) continue;
     if (!hasNoAddedTopLevelEffects(f.afterText, f.afterPath, f.beforeText)) continue;
-    if (isFilePubliclyExposed(abs, normCwd, repoTsFiles, reader)) continue;
+    const addedExportNames = new Set<string>();
+    const targetExports = exportsByAbs.get(abs);
+    const targetClasses = collectExportedClassMap(f.afterText, f.afterPath);
+    const targetObjLits = collectExportedObjectLiteralMap(f.afterText, f.afterPath);
+    const targetUnits = unitsByAbs.get(abs);
+    let hasUnmappedExport = false;
+    for (const unitName of addedUnits) {
+      let mapped = false;
+      if (targetExports) {
+        for (const [expName, uName] of targetExports) {
+          if (uName === unitName) {
+            addedExportNames.add(expName);
+            mapped = true;
+          }
+        }
+      }
+      const sepIdx = unitName.indexOf("__");
+      if (sepIdx > 0) {
+        const owner = unitName.slice(0, sepIdx);
+        for (const [expName, clsName] of targetClasses) {
+          if (clsName === owner) {
+            addedExportNames.add(expName);
+            mapped = true;
+          }
+        }
+        for (const [expName, objName] of targetObjLits) {
+          if (objName === owner) {
+            addedExportNames.add(expName);
+            mapped = true;
+          }
+        }
+      }
+      if (!mapped && targetUnits?.get(unitName)?.exported) {
+        hasUnmappedExport = true;
+      }
+    }
+    if (
+      isFilePubliclyExposed(
+        abs,
+        normCwd,
+        repoTsFiles,
+        reader,
+        hasUnmappedExport ? undefined : addedExportNames,
+      )
+    ) {
+      continue;
+    }
     eligibleTargetAbs.add(abs);
   }
   if (eligibleTargetAbs.size === 0) return covered;
 
   const isLeanProven = (e: AuditedEntryOutcome): boolean =>
-    e.verdict === "proven" && e.proofMethod === "lean" && (e.customAxioms ?? 0) === 0;
+    e.verdict === "proven" &&
+    (e.customAxioms ?? 0) === 0 &&
+    (e.proofMethod === "lean" ||
+      (e.proofMethod === "type-erasure" && (Boolean(e.importedFromFile) || Boolean(e.congruent))));
 
   // Map each added callable key (`abs::unitName`) to all non-added modified/renamed callers referencing it.
   const callersByTargetUnit = new Map<string, AuditedEntryOutcome[]>();
@@ -1987,6 +2137,23 @@ export function computeCrossFileCoveredAddedCallables(
     const callerUnits = unitsByAbs.get(callerAbs);
     const callerImports = importsByAbs.get(callerAbs);
     if (!callerFile || !callerUnits || !callerImports) continue;
+
+    // Cross-file import-replacement entry (`entry.file::entry.name` replaced by an
+    // import from `entry.importedFromFile`): register it directly on the target unit.
+    if (entry.importedFromFile) {
+      const targetAbs = resolve(normCwd, entry.importedFromFile);
+      if (eligibleTargetAbs.has(targetAbs) && targetAbs !== callerAbs) {
+        const imp = callerImports.named.get(entry.name);
+        const targetUnitName =
+          imp && imp.targetAbs === targetAbs
+            ? exportsByAbs.get(targetAbs)?.get(imp.exportedName)
+            : undefined;
+        if (targetUnitName && addedByAbs.get(targetAbs)?.has(targetUnitName)) {
+          addCaller(targetAbs, targetUnitName, entry);
+        }
+      }
+      continue;
+    }
 
     // For renamed entries (`old->new`), look up the after-name.
     const unitName = entry.changeKind === "renamed" && entry.name.includes("->")
@@ -2476,6 +2643,486 @@ function isSafeExternalNpmSpecifier(
   return false;
 }
 
+type DirectRuntimeImportEntry =
+  | { kind: "local"; key: string; abs: string }
+  | { kind: "external"; key: string; spec: string };
+
+function collectDirectRuntimeImports(
+  sourceText: string,
+  absFile: string,
+  reader: VirtualFileReader,
+): { local: Set<string>; externalSpecs: Set<string>; ordered: DirectRuntimeImportEntry[] } {
+  const sf = ts.createSourceFile(absFile, sourceText, ts.ScriptTarget.Latest, true);
+  const local = new Set<string>();
+  const externalSpecs = new Set<string>();
+  const ordered: DirectRuntimeImportEntry[] = [];
+  const seenKeys = new Set<string>();
+  const dir = dirname(absFile);
+
+  const recordSpec = (spec: string): void => {
+    const hit = resolveTsModuleFile([dir], spec, reader);
+    if (hit) {
+      const targetAbs = resolve(hit.filePath);
+      local.add(targetAbs);
+      const key = `local:${targetAbs}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        ordered.push({ kind: "local", key, abs: targetAbs });
+      }
+    } else {
+      externalSpecs.add(spec);
+      const key = `ext:${spec}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        ordered.push({ kind: "external", key, spec });
+      }
+    }
+  };
+
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const cl = stmt.importClause;
+      if (cl) {
+        if (cl.isTypeOnly) continue;
+        const nb = cl.namedBindings;
+        if (
+          !cl.name &&
+          nb &&
+          ts.isNamedImports(nb) &&
+          nb.elements.length > 0 &&
+          nb.elements.every((el) => el.isTypeOnly)
+        ) {
+          continue;
+        }
+      }
+      recordSpec(stmt.moduleSpecifier.text);
+    } else if (
+      ts.isImportEqualsDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      ts.isExternalModuleReference(stmt.moduleReference) &&
+      ts.isStringLiteral(stmt.moduleReference.expression)
+    ) {
+      recordSpec(stmt.moduleReference.expression.text);
+    } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      if (stmt.isTypeOnly) continue;
+      if (
+        stmt.exportClause &&
+        ts.isNamedExports(stmt.exportClause) &&
+        stmt.exportClause.elements.length > 0 &&
+        stmt.exportClause.elements.every((el) => el.isTypeOnly)
+      ) {
+        continue;
+      }
+      recordSpec(stmt.moduleSpecifier.text);
+    }
+  }
+  return { local, externalSpecs, ordered };
+}
+
+function collectTransitiveRuntimeImports(
+  startAbs: string,
+  startText: string,
+  reader: VirtualFileReader,
+): { local: Set<string>; externalSpecs: Set<string>; hasUnreadable: boolean } {
+  const local = new Set<string>();
+  const externalSpecs = new Set<string>();
+  let hasUnreadable = false;
+  const visited = new Set<string>([startAbs]);
+  const queue: Array<{ abs: string; text: string }> = [{ abs: startAbs, text: startText }];
+
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    const direct = collectDirectRuntimeImports(cur.text, cur.abs, reader);
+    for (const ext of direct.externalSpecs) externalSpecs.add(ext);
+    for (const nextAbs of direct.local) {
+      local.add(nextAbs);
+      if (visited.has(nextAbs)) continue;
+      visited.add(nextAbs);
+      const nextText = reader(nextAbs);
+      if (nextText !== null) queue.push({ abs: nextAbs, text: nextText });
+      else hasUnreadable = true;
+    }
+  }
+  return { local, externalSpecs, hasUnreadable };
+}
+
+/** Verify that importing a replaced private helper from `targetAbs` inside `consumerAbs`
+ *  cannot introduce circular ESM initialization/TDZ, reorder pre-existing module-load
+ *  side effects, or introduce new module-load side effects. */
+function isImportReplacementTargetSafe(
+  consumerAbs: string,
+  consumerBeforeText: string,
+  consumerAfterText: string,
+  targetAbs: string,
+  targetAfterText: string,
+  targetBeforeText: string | null,
+  beforeReader: VirtualFileReader,
+  afterReader: VirtualFileReader,
+): boolean {
+  if (consumerAbs === targetAbs) return false;
+
+  // 1. Fail closed on unreadable transitive deps or any cycle from `targetAbs` back to `consumerAbs`.
+  const targetClosure = collectTransitiveRuntimeImports(targetAbs, targetAfterText, afterReader);
+  if (targetClosure.hasUnreadable || targetClosure.local.has(consumerAbs)) return false;
+
+  // 2. Compare direct runtime import order in `consumer` before vs after.
+  //    Allow pre-existing top-level side effects on `targetAbs` ONLY if:
+  //    (a) `consumer` already directly imported `targetAbs` in `before` with no relative
+  //        evaluation-order inversion against pre-existing direct imports, OR
+  //    (b) `targetAbs` was already evaluated inside a pre-existing direct import that
+  //        strictly precedes `targetAbs` in `after` (and in `before`).
+  const beforeDirect = collectDirectRuntimeImports(consumerBeforeText, consumerAbs, beforeReader);
+  const afterDirect = collectDirectRuntimeImports(consumerAfterText, consumerAbs, afterReader);
+  const targetKey = `local:${targetAbs}`;
+  const beforePos = new Map<string, number>();
+  beforeDirect.ordered.forEach((e, idx) => beforePos.set(e.key, idx));
+  const afterPos = new Map<string, number>();
+  afterDirect.ordered.forEach((e, idx) => afterPos.set(e.key, idx));
+  const bIdx = beforePos.get(targetKey) ?? -1;
+  const aIdx = afterPos.get(targetKey) ?? -1;
+  if (aIdx < 0) return false;
+
+  let sameDirectOrder = false;
+  if (bIdx >= 0) {
+    sameDirectOrder = true;
+    for (let i = 0; i < bIdx; i++) {
+      const prevKey = beforeDirect.ordered[i]!.key;
+      const newPos = afterPos.get(prevKey);
+      if (newPos === undefined || newPos > aIdx) {
+        sameDirectOrder = false;
+        break;
+      }
+    }
+    if (sameDirectOrder) {
+      for (let i = 0; i < aIdx; i++) {
+        const curKey = afterDirect.ordered[i]!.key;
+        const oldPos = beforePos.get(curKey);
+        if (oldPos !== undefined && oldPos > bIdx) {
+          sameDirectOrder = false;
+          break;
+        }
+      }
+    }
+  }
+
+  // Compute modules guaranteed to have already evaluated strictly BEFORE `targetAbs` in
+  // BOTH `before` and `after`: transitive deps present in BOTH the before- and after-closures
+  // of direct imports that already existed before `targetAbs` (or during consumer load when
+  // `targetAbs` was not directly imported in `before`) and still precede `aIdx` in `after`.
+  const strictlyPrecedingLocal = new Set<string>();
+  const strictlyPrecedingExternal = new Set<string>();
+  for (let i = 0; i < aIdx; i++) {
+    const entry = afterDirect.ordered[i]!;
+    const oldPos = beforePos.get(entry.key);
+    if (oldPos === undefined) continue;
+    if (bIdx >= 0 && oldPos >= bIdx) continue;
+    if (entry.kind === "external") {
+      strictlyPrecedingExternal.add(entry.spec);
+      continue;
+    }
+    const bTxt = beforeReader(entry.abs);
+    const aTxt = afterReader(entry.abs);
+    if (bTxt === null || aTxt === null) continue;
+    const bCl = collectTransitiveRuntimeImports(entry.abs, bTxt, beforeReader);
+    const aCl = collectTransitiveRuntimeImports(entry.abs, aTxt, afterReader);
+    strictlyPrecedingLocal.add(entry.abs);
+    for (const m of aCl.local) {
+      if (bCl.local.has(m)) strictlyPrecedingLocal.add(m);
+    }
+    for (const ext of aCl.externalSpecs) {
+      if (bCl.externalSpecs.has(ext)) strictlyPrecedingExternal.add(ext);
+    }
+  }
+
+  let newPredecessorReachesTarget = false;
+  if (sameDirectOrder || strictlyPrecedingLocal.has(targetAbs)) {
+    // A NEW direct import inserted ahead of `targetAbs` whose after-closure reaches
+    // `targetAbs` would evaluate the target's pre-existing effects earlier than before:
+    // disqualify both fast paths and fall through to the strict zero-effects check
+    // (which then checks `targetAbs` itself unconditionally).
+    for (let i = 0; i < aIdx && !newPredecessorReachesTarget; i++) {
+      const entry = afterDirect.ordered[i]!;
+      if (entry.kind !== "local" || beforePos.has(entry.key)) continue;
+      const txt = afterReader(entry.abs);
+      if (txt === null) {
+        newPredecessorReachesTarget = true;
+        break;
+      }
+      const cl = collectTransitiveRuntimeImports(entry.abs, txt, afterReader);
+      if (cl.hasUnreadable || cl.local.has(targetAbs)) newPredecessorReachesTarget = true;
+    }
+  }
+  if ((sameDirectOrder || strictlyPrecedingLocal.has(targetAbs)) && !newPredecessorReachesTarget) {
+    // `targetAbs` already evaluated at this point (or earlier inside an unchanged preceding
+    // direct import) in both `before` and `after`; ensure it added no new top-level side
+    // effects and any newly added runtime imports are strictly pure.
+    if (!hasNoAddedTopLevelEffects(targetAfterText, targetAbs, targetBeforeText)) return false;
+    const targetDirectAfter = collectDirectRuntimeImports(targetAfterText, targetAbs, afterReader);
+    const targetDirectBefore =
+      targetBeforeText !== null
+        ? collectDirectRuntimeImports(targetBeforeText, targetAbs, beforeReader)
+        : { local: new Set<string>(), externalSpecs: new Set<string>(), ordered: [] };
+    for (const ext of targetDirectAfter.externalSpecs) {
+      if (!targetDirectBefore.externalSpecs.has(ext) && !strictlyPrecedingExternal.has(ext)) {
+        return false;
+      }
+    }
+    const checkQueue: string[] = [];
+    const checked = new Set<string>([targetAbs]);
+    for (const depAbs of targetDirectAfter.local) {
+      if (!strictlyPrecedingLocal.has(depAbs) && !targetDirectBefore.local.has(depAbs)) {
+        checkQueue.push(depAbs);
+      }
+    }
+    while (checkQueue.length > 0) {
+      const depAbs = checkQueue.pop()!;
+      if (checked.has(depAbs) || strictlyPrecedingLocal.has(depAbs)) continue;
+      checked.add(depAbs);
+      const depText = afterReader(depAbs);
+      if (depText === null || !hasNoAddedTopLevelEffects(depText, depAbs, null)) return false;
+      const depDirect = collectDirectRuntimeImports(depText, depAbs, afterReader);
+      for (const ext of depDirect.externalSpecs) {
+        if (!strictlyPrecedingExternal.has(ext)) return false;
+      }
+      for (const nxt of depDirect.local) checkQueue.push(nxt);
+    }
+    return true;
+  }
+
+  // 3. `targetAbs` is newly directly imported (or moved ahead of an earlier direct import):
+  //    every module in `targetAbs`'s runtime closure that was NOT already strictly preceding
+  //    must have zero top-level side effects and introduce no new external runtime imports.
+  const checked = new Set<string>();
+  const queue: Array<{ abs: string; text: string }> = [{ abs: targetAbs, text: targetAfterText }];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    if (checked.has(cur.abs) || (cur.abs !== targetAbs && strictlyPrecedingLocal.has(cur.abs))) continue;
+    checked.add(cur.abs);
+    if (!hasNoAddedTopLevelEffects(cur.text, cur.abs, null)) return false;
+    const direct = collectDirectRuntimeImports(cur.text, cur.abs, afterReader);
+    for (const ext of direct.externalSpecs) {
+      if (!strictlyPrecedingExternal.has(ext)) return false;
+    }
+    for (const nextAbs of direct.local) {
+      if (checked.has(nextAbs) || strictlyPrecedingLocal.has(nextAbs)) continue;
+      const nextText = afterReader(nextAbs);
+      if (nextText === null) return false;
+      queue.push({ abs: nextAbs, text: nextText });
+    }
+  }
+  return true;
+}
+
+/** Detect unexported top-level helpers removed from a changed file and replaced by a
+ *  same-name named import from another module (`import { foo } from "./target"`).
+ *  Replaces matching `removed` entries (or appends a cross-file `modified` pair when
+ *  an unchanged caller in the file references the helper and signatures match) so
+ *  Lean 4 + fuzz can formally prove `old_file::foo ≡ new_target::foo` and feed into
+ *  unchanged-caller congruence and cross-file added-helper coverage. */
+export function resolveCrossFileImportReplacements(
+  files: readonly ChangedFile[],
+  pairs: readonly ChangedCallablePair[],
+  cwd: string,
+  opts: { beforeReadFile?: VirtualFileReader; afterReadFile?: VirtualFileReader } = {},
+): ChangedCallablePair[] {
+  const normCwd = resolve(cwd);
+  const beforeOverlay = new Map<string, string | null>();
+  const afterOverlay = new Map<string, string | null>();
+  const changedFileByAbs = new Map<string, ChangedFile>();
+
+  for (const f of files) {
+    if (f.beforeText !== null) beforeOverlay.set(resolve(normCwd, f.beforePath), f.beforeText);
+    else beforeOverlay.set(resolve(normCwd, f.beforePath), null);
+    if (f.afterText !== null) {
+      const abs = resolve(normCwd, f.afterPath);
+      afterOverlay.set(abs, f.afterText);
+      changedFileByAbs.set(abs, f);
+    } else {
+      afterOverlay.set(resolve(normCwd, f.afterPath), null);
+    }
+  }
+
+  const baseBefore = opts.beforeReadFile ?? readDiskTsFile;
+  const baseAfter = opts.afterReadFile ?? readDiskTsFile;
+  const beforeReader: VirtualFileReader = (absPath) => {
+    const abs = resolve(absPath);
+    if (beforeOverlay.has(abs)) return beforeOverlay.get(abs)!;
+    return baseBefore(abs);
+  };
+  const afterReader: VirtualFileReader = (absPath) => {
+    const abs = resolve(absPath);
+    if (afterOverlay.has(abs)) return afterOverlay.get(abs)!;
+    return baseAfter(abs);
+  };
+
+  const targetCache = new Map<
+    string,
+    {
+      text: string;
+      beforeText: string | null;
+      relPath: string;
+      unitMap: Map<string, CallableUnit>;
+      exports: Map<string, string>;
+      safety: FileTopLevelSafetySnapshot;
+    } | null
+  >();
+  const loadTarget = (targetAbs: string) => {
+    if (targetCache.has(targetAbs)) return targetCache.get(targetAbs)!;
+    const text = afterReader(targetAbs);
+    if (text === null) {
+      targetCache.set(targetAbs, null);
+      return null;
+    }
+    const changedF = changedFileByAbs.get(targetAbs);
+    const beforeText = changedF ? changedF.beforeText : beforeReader(targetAbs);
+    const relPath = changedF ? changedF.afterPath : relative(normCwd, targetAbs).split(sep).join("/");
+    const units = extractCallables(text, relPath);
+    const info = {
+      text,
+      beforeText,
+      relPath,
+      unitMap: new Map(units.map((u) => [u.name, u])),
+      exports: collectExportedCallableMap(text, relPath, units),
+      safety: collectFileTopLevelSafetySnapshot(text, relPath),
+    };
+    targetCache.set(targetAbs, info);
+    return info;
+  };
+
+  const renamedBeforeByFile = new Map<string, Set<string>>();
+  const removedIndexByFileAndName = new Map<string, number>();
+  for (let i = 0; i < pairs.length; i++) {
+    const p = pairs[i]!;
+    if (p.changeKind === "renamed" && p.beforeName) {
+      let s = renamedBeforeByFile.get(p.beforeFile);
+      if (!s) {
+        s = new Set();
+        renamedBeforeByFile.set(p.beforeFile, s);
+      }
+      s.add(p.beforeName);
+    } else if (p.changeKind === "removed" && p.beforeName) {
+      removedIndexByFileAndName.set(`${p.beforeFile}::${p.beforeName}`, i);
+    }
+  }
+
+  const out = [...pairs];
+
+  for (const f of files) {
+    if (f.beforeText === null || f.afterText === null) continue;
+    const absF = resolve(normCwd, f.afterPath);
+    const dirF = dirname(absF);
+    const delta = hasSafeTopLevelDelta(f.beforeText, f.beforePath, f.afterText, f.afterPath);
+    if (!delta.safe) continue;
+
+    const beforeUnits = extractCallables(f.beforeText, f.beforePath);
+    const afterUnits = extractCallables(f.afterText, f.afterPath);
+    const beforeMap = new Map(beforeUnits.map((u) => [u.name, u]));
+    const afterMap = new Map(afterUnits.map((u) => [u.name, u]));
+    const renamedSet = renamedBeforeByFile.get(f.beforePath);
+
+    // Collect references reachable from token-unchanged callables in `f` (including via
+    // unchanged constructors/non-fn declarations) so we only append cross-file pairs when
+    // either a `removed` pair exists OR an unchanged caller actually depends on the helper.
+    const unchangedCallableRefs = new Set<string>();
+    const afterNonFns = delta.afterNonFnCol.decls;
+    const addTransitiveRefs = (seed: ReadonlySet<string>): void => {
+      const visited = new Set<string>();
+      const stack = [...seed];
+      while (stack.length > 0) {
+        const r = stack.pop()!;
+        if (visited.has(r)) continue;
+        visited.add(r);
+        unchangedCallableRefs.add(r);
+        const nf = afterNonFns.get(r);
+        if (nf) {
+          for (const nr of nf.referencedIds) stack.push(nr);
+        }
+        const ctor = delta.afterNonFnCol.constructors.get(r);
+        if (ctor) {
+          for (const cr of ctor.referencedIds) stack.push(cr);
+        }
+      }
+    };
+    for (const [name, bu] of beforeMap) {
+      const au = afterMap.get(name);
+      if (au && arraysEqual(bu.normalizedTokens, au.normalizedTokens)) {
+        addTransitiveRefs(au.referencedIds);
+      }
+    }
+
+    for (const bu of beforeUnits) {
+      if (afterMap.has(bu.name)) continue;
+      if (bu.exported) continue;
+      if (bu.kind !== "function" && bu.kind !== "const-function") continue;
+      if (renamedSet?.has(bu.name)) continue;
+      if (delta.beforeNonFnCol.decls.has(bu.name) || delta.afterNonFnCol.decls.has(bu.name)) continue;
+
+      const imp = delta.afterImp.bindings.get(bu.name);
+      if (!imp || imp.isTypeOnly || imp.isNamespace) continue;
+
+      const hit = resolveTsModuleFile([dirF], imp.spec, afterReader);
+      if (!hit) continue;
+      const targetAbs = resolve(hit.filePath);
+      if (targetAbs === absF) continue;
+
+      const targetInfo = loadTarget(targetAbs);
+      if (!targetInfo) continue;
+
+      const targetUnitName = targetInfo.exports.get(imp.exportedName);
+      if (!targetUnitName) continue;
+      const au = targetInfo.unitMap.get(targetUnitName);
+      if (!au || au.name !== bu.name || au.kind !== bu.kind) continue;
+
+      const beforeForm = delta.beforeSafety.constFnFormByName.get(bu.name);
+      const afterForm = targetInfo.safety.constFnFormByName.get(au.name);
+      if (beforeForm !== afterForm) continue;
+
+      const removedKey = `${f.beforePath}::${bu.name}`;
+      const removedIdx = removedIndexByFileAndName.get(removedKey);
+      const neededForUnchanged = unchangedCallableRefs.has(bu.name) && bu.signatureKey === au.signatureKey;
+      if (removedIdx === undefined && !neededForUnchanged) continue;
+
+      if (
+        !isImportReplacementTargetSafe(
+          absF,
+          f.beforeText,
+          f.afterText,
+          targetAbs,
+          targetInfo.text,
+          targetInfo.beforeText,
+          beforeReader,
+          afterReader,
+        )
+      ) {
+        continue;
+      }
+
+      const replacementPair: ChangedCallablePair = {
+        file: f.afterPath,
+        beforeFile: f.beforePath,
+        afterFile: targetInfo.relPath,
+        changeKind: "modified",
+        beforeName: bu.name,
+        afterName: au.name,
+        displayName: bu.displayName,
+        exported: false,
+        beforeText: f.beforeText,
+        afterText: targetInfo.text,
+        beforeLine: bu.startLine,
+        afterLine: au.startLine,
+        importedFromFile: targetInfo.relPath,
+      };
+      if (removedIdx !== undefined) {
+        out[removedIdx] = replacementPair;
+      } else {
+        out.push(replacementPair);
+      }
+    }
+  }
+
+  return out;
+}
+
 function areImpureTopRefsClean(
   impureTopRefs: ReadonlySet<string>,
   taintedSymbols: ReadonlySet<string>,
@@ -2495,18 +3142,29 @@ function areImpureTopRefsClean(
     if (arr) arr.push(key);
     else classFieldsByOwner.set(info.classFieldOwner, [key]);
   }
+  const classCallablesByOwner = new Map<string, string[]>();
+  for (const [name, u] of afterMap) {
+    const cls = classPrefixOf(u);
+    if (!cls) continue;
+    const arr = classCallablesByOwner.get(cls);
+    if (arr) arr.push(name);
+    else classCallablesByOwner.set(cls, [name]);
+  }
   const visitedCallables = new Set<string>();
   const visitedNonFns = new Set<string>();
-  const stack: Array<{ kind: "callable" | "nonfn"; name: string }> = [];
+  const visitedClassMembers = new Set<string>();
+  const stack: Array<{ kind: "callable" | "nonfn"; name: string; ownClassOnly?: boolean }> = [];
 
   const checkRef = (r: string): boolean => {
     if (taintedSymbols.has(r) || taintedClassRefs.has(r) || semanticChangeNames.has(r)) return false;
+    if (directProven.has(r)) return true;
     if (afterMap.has(r)) {
-      if (directProven.has(r)) return true;
       if (directlyModified.has(r)) return false;
       if (!visitedCallables.has(r)) stack.push({ kind: "callable", name: r });
-    } else if (afterNonFns.has(r) && !visitedNonFns.has(r)) {
-      stack.push({ kind: "nonfn", name: r });
+    } else if (afterNonFns.has(r)) {
+      if (!visitedNonFns.has(r) || (classCallablesByOwner.has(r) && !visitedClassMembers.has(r))) {
+        stack.push({ kind: "nonfn", name: r });
+      }
     }
     return true;
   };
@@ -2523,27 +3181,36 @@ function areImpureTopRefsClean(
       if (!u) return false;
       const cls = classPrefixOf(u);
       if (cls && taintedSymbols.has(cls)) return false;
-      if (cls && afterNonFns.has(cls) && !visitedNonFns.has(cls)) stack.push({ kind: "nonfn", name: cls });
+      if (cls && afterNonFns.has(cls) && !visitedNonFns.has(cls)) {
+        stack.push({ kind: "nonfn", name: cls, ownClassOnly: true });
+      }
       for (const r of u.referencedIds) {
         if (r !== item.name && !checkRef(r)) return false;
       }
     } else {
-      if (visitedNonFns.has(item.name)) continue;
-      visitedNonFns.add(item.name);
-      const nf = afterNonFns.get(item.name);
-      if (nf) {
-        for (const r of nf.referencedIds) {
-          if (r !== item.name && !checkRef(r)) return false;
+      if (!visitedNonFns.has(item.name)) {
+        visitedNonFns.add(item.name);
+        const nf = afterNonFns.get(item.name);
+        if (nf) {
+          for (const r of nf.referencedIds) {
+            if (r !== item.name && !checkRef(r)) return false;
+          }
+        }
+        const ctor = afterNonFnCol.constructors.get(item.name);
+        if (ctor) {
+          for (const r of ctor.referencedIds) {
+            if (r !== item.name && !checkRef(r)) return false;
+          }
+        }
+        for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
+          if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
         }
       }
-      const ctor = afterNonFnCol.constructors.get(item.name);
-      if (ctor) {
-        for (const r of ctor.referencedIds) {
-          if (r !== item.name && !checkRef(r)) return false;
+      if (!item.ownClassOnly && !visitedClassMembers.has(item.name)) {
+        visitedClassMembers.add(item.name);
+        for (const mName of classCallablesByOwner.get(item.name) ?? []) {
+          if (!checkRef(mName)) return false;
         }
-      }
-      for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
-        if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
       }
     }
   }
@@ -2621,9 +3288,10 @@ export function computeCongruentUnchangedCallers(
   };
 
   // Index proven same-name modified entries across files (`abs::unitName`) for cross-file import checks.
+  const effectiveEntries: AuditedEntryOutcome[] = auditedEntries.map((e) => ({ ...e }));
   const entriesByFile = new Map<string, AuditedEntryOutcome[]>();
   const provenCrossFileUnits = new Set<string>();
-  for (const e of auditedEntries) {
+  for (const e of effectiveEntries) {
     const arr = entriesByFile.get(e.file);
     if (arr) arr.push(e);
     else entriesByFile.set(e.file, [e]);
@@ -2720,107 +3388,200 @@ export function computeCongruentUnchangedCallers(
     return touchesChanged;
   };
 
-  // Cache cross-file export maps and full safety for modified targets.
+  // Cache cross-file export maps and full safety for modified AND unchanged pass-through targets.
+  // Cycle-guarded via `visitingTargets` so cross-file congruence is strictly well-founded.
   const targetExportSafetyCache = new Map<
     string,
     { safe: boolean; safeExportedUnits: Map<string, string> }
   >();
+  const visitingTargets = new Set<string>();
   const getTargetExportSafety = (targetAbs: string): { safe: boolean; safeExportedUnits: Map<string, string> } => {
     const cached = targetExportSafetyCache.get(targetAbs);
     if (cached) return cached;
     const empty = { safe: false, safeExportedUnits: new Map<string, string>() };
-    const tf = changedFileByAbs.get(targetAbs);
-    if (!tf || tf.beforeText === null || tf.afterText === null || tf.beforePath !== tf.afterPath) {
-      targetExportSafetyCache.set(targetAbs, empty);
-      return empty;
-    }
-    const delta = hasSafeTopLevelDelta(tf.beforeText, tf.beforePath, tf.afterText, tf.afterPath);
-    if (!delta.safe) {
-      targetExportSafetyCache.set(targetAbs, empty);
-      return empty;
-    }
-    const bUnits = extractCallables(tf.beforeText, tf.beforePath);
-    const aUnits = extractCallables(tf.afterText, tf.afterPath);
-    const bMap = new Map(bUnits.map((u) => [u.name, u]));
-    const aMap = new Map(aUnits.map((u) => [u.name, u]));
-    const targetEntries = entriesByFile.get(tf.afterPath) ?? [];
+    if (visitingTargets.has(targetAbs)) return empty;
+    visitingTargets.add(targetAbs);
+    try {
+      const tf = changedFileByAbs.get(targetAbs);
+      let beforeText: string;
+      let afterText: string;
+      let beforePath: string;
+      let afterPath: string;
+      if (tf) {
+        if (tf.beforeText === null || tf.afterText === null || tf.beforePath !== tf.afterPath) {
+          targetExportSafetyCache.set(targetAbs, empty);
+          return empty;
+        }
+        beforeText = tf.beforeText;
+        afterText = tf.afterText;
+        beforePath = tf.beforePath;
+        afterPath = tf.afterPath;
+      } else {
+        const txt = afterReader(targetAbs);
+        const bTxt = beforeReader(targetAbs);
+        if (txt === null || bTxt === null || txt !== bTxt) {
+          targetExportSafetyCache.set(targetAbs, empty);
+          return empty;
+        }
+        beforeText = bTxt;
+        afterText = txt;
+        beforePath = relative(normCwd, targetAbs).split(sep).join("/");
+        afterPath = beforePath;
+      }
 
-    const tTainted = new Set<string>(delta.taintedSymbols);
-    const tTaintedClasses = new Set<string>();
-    const tDir = dirname(targetAbs);
-    const tHasOtherChanged = [...changedAbsSet].some((p) => p !== targetAbs);
-    for (const ln of new Set([...delta.beforeImp.bindings.keys(), ...delta.afterImp.bindings.keys()])) {
-      const bi = delta.beforeImp.bindings.get(ln);
-      const ai = delta.afterImp.bindings.get(ln);
-      if (!bi || !ai || bi.key !== ai.key) {
-        tTainted.add(ln);
-        continue;
+      const delta = hasSafeTopLevelDelta(beforeText, beforePath, afterText, afterPath);
+      if (!delta.safe) {
+        targetExportSafetyCache.set(targetAbs, empty);
+        return empty;
       }
-      if (!ai.isTypeOnly && tHasOtherChanged) {
-        const hitA = resolveTsModuleFile([tDir], ai.spec, afterReader);
-        const hitB = resolveTsModuleFile([tDir], ai.spec, beforeReader);
-        const depA = hitA ? resolve(hitA.filePath) : undefined;
-        const depB = hitB ? resolve(hitB.filePath) : undefined;
-        if (depA !== depB) {
+      const bUnits = extractCallables(beforeText, beforePath);
+      const aUnits = extractCallables(afterText, afterPath);
+      const bMap = new Map(bUnits.map((u) => [u.name, u]));
+      const aMap = new Map(aUnits.map((u) => [u.name, u]));
+      const targetEntries = entriesByFile.get(afterPath) ?? [];
+
+      const tTainted = new Set<string>(delta.taintedSymbols);
+      const tTaintedClasses = new Set<string>();
+      const tDir = dirname(targetAbs);
+      const tHasOtherChanged = [...changedAbsSet].some((p) => p !== targetAbs);
+      for (const ln of new Set([...delta.beforeImp.bindings.keys(), ...delta.afterImp.bindings.keys()])) {
+        const bi = delta.beforeImp.bindings.get(ln);
+        const ai = delta.afterImp.bindings.get(ln);
+        if (!bi || !ai || bi.key !== ai.key) {
           tTainted.add(ln);
-        } else if (depA && depA !== targetAbs) {
-          if (changedAbsSet.has(depA) || moduleReachesChanged(depA)) tTainted.add(ln);
-        } else if (!depA && !isSafeExternalNpmSpecifier(tDir, ai.spec, changedRealPaths)) {
-          tTainted.add(ln);
+          continue;
+        }
+        if (!ai.isTypeOnly && tHasOtherChanged) {
+          const hitA = resolveTsModuleFile([tDir], ai.spec, afterReader);
+          const hitB = resolveTsModuleFile([tDir], ai.spec, beforeReader);
+          const depA = hitA ? resolve(hitA.filePath) : undefined;
+          const depB = hitB ? resolve(hitB.filePath) : undefined;
+          if (depA !== depB) {
+            tTainted.add(ln);
+          } else if (depA && depA !== targetAbs) {
+            if (changedAbsSet.has(depA) || moduleReachesChanged(depA)) {
+              if (ai.isNamespace) {
+                tTainted.add(ln);
+              } else {
+                const depInfo = getTargetExportSafety(depA);
+                if (!depInfo.safe || !depInfo.safeExportedUnits.has(ai.exportedName)) {
+                  tTainted.add(ln);
+                }
+              }
+            }
+          } else if (!depA && !isSafeExternalNpmSpecifier(tDir, ai.spec, changedRealPaths)) {
+            tTainted.add(ln);
+          }
         }
       }
-    }
-    for (const [name, bu] of bMap) {
-      if (!aMap.has(name)) {
-        tTainted.add(name);
-        const cls = classPrefixOf(bu);
-        if (cls) {
-          tTainted.add(`${cls}__*`);
-          tTaintedClasses.add(cls);
+      for (const [name, bu] of bMap) {
+        if (!aMap.has(name)) {
+          tTainted.add(name);
+          const cls = classPrefixOf(bu);
+          if (cls) {
+            tTainted.add(`${cls}__*`);
+            tTaintedClasses.add(cls);
+          }
         }
       }
-    }
-    for (const [name, au] of aMap) {
-      if (!bMap.has(name)) {
-        tTainted.add(name);
-        const cls = classPrefixOf(au);
-        if (cls) {
-          tTainted.add(`${cls}__*`);
-          tTaintedClasses.add(cls);
+      for (const [name, au] of aMap) {
+        if (!bMap.has(name)) {
+          tTainted.add(name);
+          const cls = classPrefixOf(au);
+          if (cls) {
+            tTainted.add(`${cls}__*`);
+            tTaintedClasses.add(cls);
+          }
         }
       }
-    }
-    const tDirectlyMod = new Set<string>();
-    for (const [name, bu] of bMap) {
-      const au = aMap.get(name);
-      if (au && (!arraysEqual(bu.normalizedTokens, au.normalizedTokens) || bu.kind !== au.kind || bu.exported !== au.exported)) {
-        tDirectlyMod.add(name);
-      }
-    }
-    const tDirectProven = new Map<string, AuditedEntryOutcome>();
-    const tSemChange = new Set<string>();
-    for (const e of targetEntries) {
-      if (e.verdict === "semantic-change") {
-        tSemChange.add(e.name);
-        continue;
-      }
-      if (
-        e.changeKind === "modified" &&
-        e.verdict === "proven" &&
-        (e.customAxioms ?? 0) === 0 &&
-        e.fuzzStatus !== "discrepancy" &&
-        (tDirectlyMod.has(e.name) || e.proofMethod === "lean")
-      ) {
-        const bu = bMap.get(e.name);
-        const au = aMap.get(e.name);
-        const sameForm = delta.beforeSafety.constFnFormByName.get(e.name) === delta.afterSafety.constFnFormByName.get(e.name);
-        if (bu && au && bu.kind === au.kind && bu.exported === au.exported && sameForm) {
-          tDirectProven.set(e.name, e);
+      const tDirectlyMod = new Set<string>();
+      for (const [name, bu] of bMap) {
+        const au = aMap.get(name);
+        if (au && (!arraysEqual(bu.normalizedTokens, au.normalizedTokens) || bu.kind !== au.kind || bu.exported !== au.exported)) {
+          tDirectlyMod.add(name);
         }
       }
-    }
-    for (const name of tDirectlyMod) {
-      if (!tDirectProven.has(name)) {
+      const tDirectProven = new Map<string, AuditedEntryOutcome>();
+      const tSemChange = new Set<string>();
+      for (const e of targetEntries) {
+        if (e.verdict === "semantic-change") {
+          tSemChange.add(e.name);
+          continue;
+        }
+        if (
+          e.changeKind === "modified" &&
+          e.verdict === "proven" &&
+          (e.customAxioms ?? 0) === 0 &&
+          e.fuzzStatus !== "discrepancy" &&
+          e.importedFromFile &&
+          (e.proofMethod === "lean" || e.proofMethod === "type-erasure")
+        ) {
+          const bu = bMap.get(e.name);
+          if (
+            bu &&
+            !aMap.has(e.name) &&
+            !bu.exported &&
+            (bu.kind === "function" || bu.kind === "const-function") &&
+            !delta.beforeNonFnCol.decls.has(e.name) &&
+            !delta.afterNonFnCol.decls.has(e.name)
+          ) {
+            const imp = delta.afterImp.bindings.get(e.name);
+            const expectedTargetAbs = resolve(normCwd, e.importedFromFile);
+            const hit = imp && !imp.isTypeOnly && !imp.isNamespace ? resolveTsModuleFile([tDir], imp.spec, afterReader) : undefined;
+            const resolvedTargetAbs = hit ? resolve(hit.filePath) : undefined;
+            if (imp && resolvedTargetAbs && resolvedTargetAbs === expectedTargetAbs && resolvedTargetAbs !== targetAbs) {
+              const tText = afterReader(resolvedTargetAbs);
+              const tF = changedFileByAbs.get(resolvedTargetAbs);
+              const tBeforeText = tF ? tF.beforeText : beforeReader(resolvedTargetAbs);
+              if (tText !== null) {
+                const subUnits = extractCallables(tText, e.importedFromFile);
+                const subExports = collectExportedCallableMap(tText, e.importedFromFile, subUnits);
+                const subUnitName = subExports.get(imp.exportedName);
+                const au = subUnitName ? subUnits.find((u) => u.name === subUnitName) : undefined;
+                const subSafety = collectFileTopLevelSafetySnapshot(tText, e.importedFromFile);
+                const sameForm = delta.beforeSafety.constFnFormByName.get(e.name) === subSafety.constFnFormByName.get(e.name);
+                if (
+                  au &&
+                  au.name === bu.name &&
+                  au.kind === bu.kind &&
+                  sameForm &&
+                  isImportReplacementTargetSafe(targetAbs, beforeText, afterText, resolvedTargetAbs, tText, tBeforeText, beforeReader, afterReader)
+                ) {
+                  tTainted.delete(e.name);
+                  tDirectProven.set(e.name, e);
+                }
+              }
+            }
+          }
+          continue;
+        }
+        if (
+          e.changeKind === "modified" &&
+          e.verdict === "proven" &&
+          (e.customAxioms ?? 0) === 0 &&
+          e.fuzzStatus !== "discrepancy" &&
+          (tDirectlyMod.has(e.name) || e.proofMethod === "lean" || e.congruent)
+        ) {
+          const bu = bMap.get(e.name);
+          const au = aMap.get(e.name);
+          const sameForm = delta.beforeSafety.constFnFormByName.get(e.name) === delta.afterSafety.constFnFormByName.get(e.name);
+          const exportCompatible = bu && au && (bu.exported === au.exported || (!bu.exported && au.exported));
+          if (bu && au && bu.kind === au.kind && exportCompatible && sameForm) {
+            tDirectProven.set(e.name, e);
+          }
+        }
+      }
+      for (const name of tDirectlyMod) {
+        if (!tDirectProven.has(name)) {
+          const u = aMap.get(name) ?? bMap.get(name);
+          const cls = u ? classPrefixOf(u) : undefined;
+          if (cls) {
+            tTainted.add(`${cls}__*`);
+            tTaintedClasses.add(cls);
+          }
+        }
+      }
+      for (const name of tSemChange) {
         const u = aMap.get(name) ?? bMap.get(name);
         const cls = u ? classPrefixOf(u) : undefined;
         if (cls) {
@@ -2828,46 +3589,170 @@ export function computeCongruentUnchangedCallers(
           tTaintedClasses.add(cls);
         }
       }
-    }
-    for (const name of tSemChange) {
-      const u = aMap.get(name) ?? bMap.get(name);
-      const cls = u ? classPrefixOf(u) : undefined;
-      if (cls) {
-        tTainted.add(`${cls}__*`);
-        tTaintedClasses.add(cls);
+      if (
+        !areImpureTopRefsClean(
+          delta.afterSafety.impureTopRefs,
+          tTainted,
+          tTaintedClasses,
+          tSemChange,
+          tDirectlyMod,
+          tDirectProven,
+          aMap,
+          delta.afterNonFnCol,
+        )
+      ) {
+        targetExportSafetyCache.set(targetAbs, empty);
+        return empty;
       }
-    }
-    if (
-      !areImpureTopRefsClean(
-        delta.afterSafety.impureTopRefs,
-        tTainted,
-        tTaintedClasses,
-        tSemChange,
-        tDirectlyMod,
-        tDirectProven,
-        aMap,
-        delta.afterNonFnCol,
-      )
-    ) {
-      targetExportSafetyCache.set(targetAbs, empty);
-      return empty;
-    }
 
-    const beforeExports = collectExportedCallableMap(tf.beforeText, tf.beforePath, bUnits);
-    const afterExports = collectExportedCallableMap(tf.afterText, tf.afterPath, aUnits);
-    const safeExportedUnits = new Map<string, string>();
-    for (const [expName, unitName] of afterExports) {
-      if (beforeExports.get(expName) !== unitName) continue;
-      if (!tDirectProven.has(unitName)) continue;
-      if (!provenCrossFileUnits.has(`${targetAbs}::${unitName}`)) continue;
-      safeExportedUnits.set(expName, unitName);
+      const tAfterNonFns = delta.afterNonFnCol.decls;
+      const tClassFieldsByOwner = new Map<string, string[]>();
+      for (const [key, info] of tAfterNonFns) {
+        if (!info.classFieldOwner) continue;
+        const arr = tClassFieldsByOwner.get(info.classFieldOwner);
+        if (arr) arr.push(key);
+        else tClassFieldsByOwner.set(info.classFieldOwner, [key]);
+      }
+      const tClassCallablesByOwner = new Map<string, string[]>();
+      for (const [name, u] of aMap) {
+        const cls = classPrefixOf(u);
+        if (!cls) continue;
+        const arr = tClassCallablesByOwner.get(cls);
+        if (arr) arr.push(name);
+        else tClassCallablesByOwner.set(cls, [name]);
+      }
+
+      // Check whether an unchanged callable or non-fn/class root inside `targetAbs`
+      // has a 100% clean reachable closure (no tainted/unproven/semantic-change refs,
+      // including all methods/getters of any referenced class).
+      const isTargetSymbolClean = (rootKind: "callable" | "nonfn", rootName: string): boolean => {
+        const vCall = new Set<string>();
+        const vNon = new Set<string>();
+        const vClsMembers = new Set<string>();
+        const st: Array<{ kind: "callable" | "nonfn"; name: string; ownClassOnly?: boolean }> = [
+          { kind: rootKind, name: rootName },
+        ];
+        const checkR = (r: string, owner: string): boolean => {
+          if (r === owner) return true;
+          if (tTainted.has(r) || tTaintedClasses.has(r) || tSemChange.has(r)) return false;
+          if (tDirectProven.has(r)) return true;
+          if (aMap.has(r)) {
+            if (tDirectlyMod.has(r)) return false;
+            if (!vCall.has(r)) st.push({ kind: "callable", name: r });
+          } else if (tAfterNonFns.has(r)) {
+            if (!vNon.has(r) || (tClassCallablesByOwner.has(r) && !vClsMembers.has(r))) {
+              st.push({ kind: "nonfn", name: r });
+            }
+          }
+          return true;
+        };
+        while (st.length > 0) {
+          const item = st.pop()!;
+          if (item.kind === "callable") {
+            if (vCall.has(item.name)) continue;
+            vCall.add(item.name);
+            if (tSemChange.has(item.name)) return false;
+            const u = aMap.get(item.name);
+            if (!u) return false;
+            const cls = classPrefixOf(u);
+            if (cls && tTainted.has(cls)) return false;
+            if (cls && tAfterNonFns.has(cls) && !vNon.has(cls)) {
+              st.push({ kind: "nonfn", name: cls, ownClassOnly: true });
+            }
+            for (const r of u.referencedIds) {
+              if (!checkR(r, item.name)) return false;
+            }
+          } else {
+            if (!vNon.has(item.name)) {
+              vNon.add(item.name);
+              const nf = tAfterNonFns.get(item.name);
+              if (nf) {
+                for (const r of nf.referencedIds) {
+                  if (!checkR(r, item.name)) return false;
+                }
+              }
+              const ctor = delta.afterNonFnCol.constructors.get(item.name);
+              if (ctor) {
+                for (const r of ctor.referencedIds) {
+                  if (!checkR(r, item.name)) return false;
+                }
+              }
+              for (const fk of tClassFieldsByOwner.get(item.name) ?? []) {
+                if (!vNon.has(fk)) st.push({ kind: "nonfn", name: fk });
+              }
+            }
+            if (!item.ownClassOnly && !vClsMembers.has(item.name)) {
+              vClsMembers.add(item.name);
+              for (const mName of tClassCallablesByOwner.get(item.name) ?? []) {
+                if (!checkR(mName, item.name)) return false;
+              }
+            }
+          }
+        }
+        return true;
+      };
+
+      const beforeExports = collectExportedCallableMap(beforeText, beforePath, bUnits);
+      const afterExports = collectExportedCallableMap(afterText, afterPath, aUnits);
+      const safeExportedUnits = new Map<string, string>();
+      for (const [expName, unitName] of afterExports) {
+        if (beforeExports.get(expName) !== unitName) continue;
+        if (tDirectProven.has(unitName) && provenCrossFileUnits.has(`${targetAbs}::${unitName}`)) {
+          safeExportedUnits.set(expName, unitName);
+          continue;
+        }
+        const bu = bMap.get(unitName);
+        const au = aMap.get(unitName);
+        const sameForm =
+          delta.beforeSafety.constFnFormByName.get(unitName) === delta.afterSafety.constFnFormByName.get(unitName);
+        if (
+          bu &&
+          au &&
+          !tDirectlyMod.has(unitName) &&
+          !tSemChange.has(unitName) &&
+          bu.kind === au.kind &&
+          sameForm &&
+          isTargetSymbolClean("callable", unitName)
+        ) {
+          safeExportedUnits.set(expName, unitName);
+        }
+      }
+
+      // Also verify unchanged/fully-proven exported classes (`export class Foo`).
+      const beforeClasses = collectExportedClassMap(beforeText, beforePath);
+      const afterClasses = collectExportedClassMap(afterText, afterPath);
+      for (const [expName, clsName] of afterClasses) {
+        if (beforeClasses.get(expName) !== clsName) continue;
+        if (tTainted.has(clsName) || tTainted.has(`${clsName}__*`) || tTaintedClasses.has(clsName)) continue;
+        if (!isTargetSymbolClean("nonfn", clsName)) continue;
+        let allMembersSafe = true;
+        for (const [mName, au] of aMap) {
+          if (classPrefixOf(au) !== clsName) continue;
+          if (tDirectProven.has(mName)) continue;
+          if (tDirectlyMod.has(mName) || tSemChange.has(mName) || !bMap.has(mName)) {
+            allMembersSafe = false;
+            break;
+          }
+          if (!isTargetSymbolClean("callable", mName)) {
+            allMembersSafe = false;
+            break;
+          }
+        }
+        if (allMembersSafe) safeExportedUnits.set(expName, clsName);
+      }
+
+      const val = { safe: true, safeExportedUnits };
+      targetExportSafetyCache.set(targetAbs, val);
+      return val;
+    } finally {
+      visitingTargets.delete(targetAbs);
     }
-    const val = { safe: true, safeExportedUnits };
-    targetExportSafetyCache.set(targetAbs, val);
-    return val;
   };
 
-  for (const f of files) {
+  for (let pass = 0; pass < 4; pass++) {
+    let progressed = false;
+    targetExportSafetyCache.clear();
+    for (const f of files) {
     if (f.beforeText === null || f.afterText === null || f.beforeText === f.afterText) continue;
     const fileEntries = entriesByFile.get(f.afterPath);
     if (!fileEntries || fileEntries.length === 0) continue;
@@ -2913,7 +3798,7 @@ export function computeCongruentUnchangedCallers(
           continue;
         }
         if (afterAbs) {
-          if (afterAbs !== absF && changedAbsSet.has(afterAbs)) {
+          if (afterAbs !== absF && (changedAbsSet.has(afterAbs) || (hasOtherChangedFiles && moduleReachesChanged(afterAbs)))) {
             if (a.isNamespace) {
               taintedSymbols.add(localName);
             } else {
@@ -2922,8 +3807,6 @@ export function computeCongruentUnchangedCallers(
                 taintedSymbols.add(localName);
               }
             }
-          } else if (hasOtherChangedFiles && afterAbs !== absF && moduleReachesChanged(afterAbs)) {
-            taintedSymbols.add(localName);
           }
         } else if (hasOtherChangedFiles && !isSafeExternalNpmSpecifier(dirF, a.spec, changedRealPaths)) {
           taintedSymbols.add(localName);
@@ -2979,13 +3862,73 @@ export function computeCongruentUnchangedCallers(
         e.verdict === "proven" &&
         (e.customAxioms ?? 0) === 0 &&
         e.fuzzStatus !== "discrepancy" &&
+        e.importedFromFile &&
+        (e.proofMethod === "lean" || e.proofMethod === "type-erasure")
+      ) {
+        const bu = beforeMap.get(e.name);
+        if (
+          bu &&
+          !afterMap.has(e.name) &&
+          !bu.exported &&
+          (bu.kind === "function" || bu.kind === "const-function") &&
+          !delta.beforeNonFnCol.decls.has(e.name) &&
+          !afterNonFns.has(e.name)
+        ) {
+          const imp = afterImp.bindings.get(e.name);
+          const expectedTargetAbs = resolve(normCwd, e.importedFromFile);
+          const hit = imp && !imp.isTypeOnly && !imp.isNamespace ? resolveTsModuleFile([dirF], imp.spec, afterReader) : undefined;
+          const resolvedTargetAbs = hit ? resolve(hit.filePath) : undefined;
+          if (imp && resolvedTargetAbs && resolvedTargetAbs === expectedTargetAbs && resolvedTargetAbs !== absF) {
+            const targetText = afterReader(resolvedTargetAbs);
+            const targetFile = changedFileByAbs.get(resolvedTargetAbs);
+            const targetBeforeText = targetFile ? targetFile.beforeText : beforeReader(resolvedTargetAbs);
+            if (targetText !== null) {
+              const tUnits = extractCallables(targetText, e.importedFromFile);
+              const tExports = collectExportedCallableMap(targetText, e.importedFromFile, tUnits);
+              const tUnitName = tExports.get(imp.exportedName);
+              const au = tUnitName ? tUnits.find((u) => u.name === tUnitName) : undefined;
+              const tSafety = collectFileTopLevelSafetySnapshot(targetText, e.importedFromFile);
+              const sameConstForm =
+                beforeSafety.constFnFormByName.get(e.name) === tSafety.constFnFormByName.get(e.name);
+              if (
+                au &&
+                au.name === bu.name &&
+                au.kind === bu.kind &&
+                sameConstForm &&
+                isImportReplacementTargetSafe(
+                  absF,
+                  f.beforeText,
+                  f.afterText,
+                  resolvedTargetAbs,
+                  targetText,
+                  targetBeforeText,
+                  beforeReader,
+                  afterReader,
+                )
+              ) {
+                taintedSymbols.delete(e.name);
+                directProven.set(e.name, e);
+              }
+            }
+          }
+        }
+        continue;
+      }
+      if (
+        e.changeKind === "modified" &&
+        e.verdict === "proven" &&
+        (e.customAxioms ?? 0) === 0 &&
+        e.fuzzStatus !== "discrepancy" &&
         (directlyModified.has(e.name) || e.proofMethod === "lean")
       ) {
         const bu = beforeMap.get(e.name);
         const au = afterMap.get(e.name);
         const sameConstForm =
           beforeSafety.constFnFormByName.get(e.name) === afterSafety.constFnFormByName.get(e.name);
-        if (bu && au && bu.kind === au.kind && bu.exported === au.exported && sameConstForm) {
+        // Adding `export` to a previously unexported helper never changes same-file caller
+        // semantics (whereas removing `export` is disallowed).
+        const exportCompatible = bu && au && (bu.exported === au.exported || (!bu.exported && au.exported));
+        if (bu && au && bu.kind === au.kind && exportCompatible && sameConstForm) {
           directProven.set(e.name, e);
         }
       }
@@ -3031,6 +3974,15 @@ export function computeCongruentUnchangedCallers(
       continue;
     }
 
+    const classCallablesByOwner = new Map<string, string[]>();
+    for (const [name, u] of afterMap) {
+      const cls = classPrefixOf(u);
+      if (!cls) continue;
+      const arr = classCallablesByOwner.get(cls);
+      if (arr) arr.push(name);
+      else classCallablesByOwner.set(cls, [name]);
+    }
+
     for (const e of fileEntries) {
       if (
         e.changeKind !== "modified" ||
@@ -3044,24 +3996,31 @@ export function computeCongruentUnchangedCallers(
 
       const visitedCallables = new Set<string>();
       const visitedNonFns = new Set<string>();
-      const stack: Array<{ kind: "callable" | "nonfn"; name: string }> = [{ kind: "callable", name: e.name }];
+      const visitedClassMembers = new Set<string>();
+      const stack: Array<{ kind: "callable" | "nonfn"; name: string; ownClassOnly?: boolean }> = [
+        { kind: "callable", name: e.name },
+      ];
       const provenCallees = new Set<string>();
       let ok = true;
 
       const visitRef = (r: string, ownerName: string): boolean => {
         if (r === ownerName) return true;
         if (taintedSymbols.has(r) || taintedClassRefs.has(r)) return false;
+        if (directProven.has(r)) {
+          provenCallees.add(r);
+          return true;
+        }
         if (afterMap.has(r)) {
-          if (directProven.has(r)) {
-            provenCallees.add(r);
-          } else if (directlyModified.has(r)) {
+          if (directlyModified.has(r)) {
             return false;
           } else {
             if (semanticChangeNames.has(r)) return false;
             if (!visitedCallables.has(r)) stack.push({ kind: "callable", name: r });
           }
-        } else if (afterNonFns.has(r) && !visitedNonFns.has(r)) {
-          stack.push({ kind: "nonfn", name: r });
+        } else if (afterNonFns.has(r)) {
+          if (!visitedNonFns.has(r) || (classCallablesByOwner.has(r) && !visitedClassMembers.has(r))) {
+            stack.push({ kind: "nonfn", name: r });
+          }
         }
         return true;
       };
@@ -3086,9 +4045,10 @@ export function computeCongruentUnchangedCallers(
             break;
           }
           // Traverse the owning class's heritage clauses (superclasses) so `Sub extends Base`
-          // inherits taint whenever `Base` has any unproven/changed member.
+          // inherits taint whenever `Base` has any unproven/changed member, without dragging
+          // in unrelated sibling methods of `cls`.
           if (cls && afterNonFns.has(cls) && !visitedNonFns.has(cls)) {
-            stack.push({ kind: "nonfn", name: cls });
+            stack.push({ kind: "nonfn", name: cls, ownClassOnly: true });
           }
           for (const r of u.referencedIds) {
             if (!visitRef(r, item.name)) {
@@ -3097,30 +4057,40 @@ export function computeCongruentUnchangedCallers(
             }
           }
         } else {
-          if (visitedNonFns.has(item.name)) continue;
-          visitedNonFns.add(item.name);
-          const nf = afterNonFns.get(item.name);
-          if (nf) {
-            for (const r of nf.referencedIds) {
-              if (!visitRef(r, item.name)) {
+          if (!visitedNonFns.has(item.name)) {
+            visitedNonFns.add(item.name);
+            const nf = afterNonFns.get(item.name);
+            if (nf) {
+              for (const r of nf.referencedIds) {
+                if (!visitRef(r, item.name)) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (!ok) break;
+            const ctor = afterNonFnCol.constructors.get(item.name);
+            if (ctor) {
+              for (const r of ctor.referencedIds) {
+                if (!visitRef(r, item.name)) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (!ok) break;
+            for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
+              if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
+            }
+          }
+          if (!item.ownClassOnly && !visitedClassMembers.has(item.name)) {
+            visitedClassMembers.add(item.name);
+            for (const mName of classCallablesByOwner.get(item.name) ?? []) {
+              if (!visitRef(mName, item.name)) {
                 ok = false;
                 break;
               }
             }
-          }
-          if (!ok) break;
-          const ctor = afterNonFnCol.constructors.get(item.name);
-          if (ctor) {
-            for (const r of ctor.referencedIds) {
-              if (!visitRef(r, item.name)) {
-                ok = false;
-                break;
-              }
-            }
-          }
-          if (!ok) break;
-          for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
-            if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
           }
         }
       }
@@ -3133,13 +4103,27 @@ export function computeCongruentUnchangedCallers(
         for (const ce of calleeEntries) {
           for (const ax of ce.axioms ?? []) axiomSet.add(ax);
         }
-        result.set(`${f.afterPath}::${e.name}`, {
-          provenCallees: calleeList,
-          proofMethod: allTypeErasure ? "type-erasure" : "lean",
-          axioms: [...axiomSet].sort(),
-        });
+        const entryKey = `${f.afterPath}::${e.name}`;
+        if (!result.has(entryKey)) {
+          const proofMethod = allTypeErasure ? "type-erasure" : "lean";
+          const axioms = [...axiomSet].sort();
+          result.set(entryKey, {
+            provenCallees: calleeList,
+            proofMethod,
+            axioms,
+          });
+          e.verdict = "proven";
+          e.proofMethod = proofMethod;
+          e.customAxioms = 0;
+          e.axioms = axioms;
+          e.congruent = true;
+          provenCrossFileUnits.add(`${absF}::${e.name}`);
+          progressed = true;
+        }
       }
     }
+    }
+    if (!progressed) break;
   }
 
   return result;
