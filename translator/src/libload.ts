@@ -6,10 +6,10 @@
 // bare specifiers) and executes the real code — for inference (see
 // inferlib.ts) and for counterexample evaluation. Resolution/execution
 // failure is a loud LibraryLoadError, never a guessed semantics.
-import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { resolveTsConfigPathTargets } from "./resolve-types.js";
@@ -63,19 +63,33 @@ function isValidSubpath(subpath: string): boolean {
   return subpath.split("/").every(isSafePathSegment);
 }
 
+function resolveRealPathWithMissingTail(p: string): string | null {
+  const abs = resolve(p);
+  const tail: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      // Fail closed on dangling symlinks rather than pretending they stay in-root.
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return null;
+      } catch {
+        // Path segment genuinely does not exist; walk up to nearest existing ancestor.
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
 export function isPathContainedIn(rootDir: string, candidatePath: string): boolean {
-  let rootReal: string;
-  let candReal: string;
-  try {
-    rootReal = realpathSync(rootDir);
-  } catch {
-    rootReal = resolve(rootDir);
-  }
-  try {
-    candReal = realpathSync(candidatePath);
-  } catch {
-    candReal = resolve(candidatePath);
-  }
+  const rootReal = resolveRealPathWithMissingTail(rootDir);
+  const candReal = resolveRealPathWithMissingTail(candidatePath);
+  if (rootReal === null || candReal === null) return false;
   const rel = relative(rootReal, candReal);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
@@ -406,7 +420,13 @@ function pickPackageImportTarget(
     const obj = value as Record<string, unknown>;
     for (const cond of EXPORT_CONDITION_PRIORITY) {
       if (Object.prototype.hasOwnProperty.call(obj, cond)) {
-        const hit = pickPackageImportTarget(obj[cond], pkgDir, wildcardMatch, opts);
+        const sub = obj[cond];
+        if (sub === null) {
+          throw new LibraryLoadError(
+            `package import condition '${cond}' in '${pkgDir}' is explicitly blocked (null)`,
+          );
+        }
+        const hit = pickPackageImportTarget(sub, pkgDir, wildcardMatch, opts);
         if (hit) return hit;
       }
     }
@@ -475,6 +495,9 @@ export function resolvePackageImports(
   const map = importsField as Record<string, unknown>;
 
   if (Object.prototype.hasOwnProperty.call(map, spec)) {
+    if (map[spec] === null) {
+      throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' is explicitly blocked`);
+    }
     const hit = pickPackageImportTarget(map[spec], pkgDir, undefined, opts);
     if (hit) return hit;
     throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' did not resolve to a loadable target`);
@@ -494,12 +517,16 @@ export function resolvePackageImports(
     }
   }
   patternMatches.sort((a, b) => b.prefixLen - a.prefixLen || b.suffixLen - a.suffixLen);
-  for (const m of patternMatches) {
-    if (m.target === null) {
+  if (patternMatches.length > 0) {
+    // Per Node.js PACKAGE_IMPORTS_EXPORTS_RESOLVE spec, only the single highest-specificity
+    // matching `*` pattern applies; never fall back to less-specific patterns on null/failure.
+    const best = patternMatches[0]!;
+    if (best.target === null) {
       throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' is explicitly blocked`);
     }
-    const hit = pickPackageImportTarget(m.target, pkgDir, m.matched, opts);
+    const hit = pickPackageImportTarget(best.target, pkgDir, best.matched, opts);
     if (hit) return hit;
+    throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' did not resolve to a loadable target`);
   }
   throw new LibraryLoadError(`cannot resolve package import '${spec}' in '${pkgDir}'`);
 }
@@ -583,10 +610,25 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
       if (CJS_WRAPPER_PARAM_NAMES.has(n)) colliding.add(n);
     };
 
+    const collectModuleScopeHoistedVars = (node: ts.Node, out: Set<string>): void => {
+      if (
+        ts.isFunctionLike(node) ||
+        ts.isClassDeclaration(node) ||
+        ts.isClassExpression(node) ||
+        ts.isClassStaticBlockDeclaration(node)
+      ) {
+        return;
+      }
+      if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+        for (const d of node.declarations) collectBindingIdentifiers(d.name, out);
+      }
+      ts.forEachChild(node, (c) => collectModuleScopeHoistedVars(c, out));
+    };
+
     for (const stmt of sf.statements) {
       if (ts.isVariableStatement(stmt)) {
         const isBlockScoped = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
-        if (isBlockScoped) {
+        if (isBlockScoped || isEsm) {
           const ids = new Set<string>();
           for (const d of stmt.declarationList.declarations) collectBindingIdentifiers(d.name, ids);
           for (const id of ids) checkName(id);
@@ -606,6 +648,10 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
         }
       } else if (ts.isImportEqualsDeclaration(stmt) && !stmt.isTypeOnly) {
         checkName(stmt.name.text);
+      } else if (isEsm) {
+        const hoisted = new Set<string>();
+        collectModuleScopeHoistedVars(stmt, hoisted);
+        for (const id of hoisted) checkName(id);
       }
     }
 
@@ -706,6 +752,86 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
       );
     };
 
+    const visitShadowedBindingName = (b: ts.BindingName): ts.BindingName => {
+      if (ts.isIdentifier(b)) return b;
+      if (ts.isObjectBindingPattern(b)) {
+        return f.updateObjectBindingPattern(
+          b,
+          b.elements.map((el) => {
+            const propName =
+              el.propertyName && ts.isComputedPropertyName(el.propertyName)
+                ? f.updateComputedPropertyName(
+                    el.propertyName,
+                    ts.visitNode(el.propertyName.expression, visit) as ts.Expression,
+                  )
+                : el.propertyName;
+            const init = el.initializer
+              ? (ts.visitNode(el.initializer, visit) as ts.Expression)
+              : undefined;
+            return f.updateBindingElement(
+              el,
+              el.dotDotDotToken,
+              propName,
+              visitShadowedBindingName(el.name),
+              init,
+            );
+          }),
+        );
+      }
+      return f.updateArrayBindingPattern(
+        b,
+        b.elements.map((el) => {
+          if (!ts.isBindingElement(el)) return el;
+          const init = el.initializer
+            ? (ts.visitNode(el.initializer, visit) as ts.Expression)
+            : undefined;
+          return f.updateBindingElement(
+            el,
+            el.dotDotDotToken,
+            el.propertyName,
+            visitShadowedBindingName(el.name),
+            init,
+          );
+        }),
+      );
+    };
+
+    let fnDepth = 0;
+
+    const visitClassNode = <T extends ts.ClassDeclaration | ts.ClassExpression>(
+      node: T,
+      shadowOwnName: boolean,
+    ): T => {
+      const cShadow = new Set<string>();
+      if (shadowOwnName && node.name) cShadow.add(node.name.text);
+      shadowed.push(cShadow);
+      fnDepth += 1;
+      try {
+        const visitMember = (m: ts.ClassElement): ts.ClassElement => {
+          if (ts.isPropertyDeclaration(m)) {
+            const mName = ts.isComputedPropertyName(m.name)
+              ? f.updateComputedPropertyName(m.name, ts.visitNode(m.name.expression, visit) as ts.Expression)
+              : m.name;
+            const init = m.initializer ? (ts.visitNode(m.initializer, visit) as ts.Expression) : undefined;
+            return f.updatePropertyDeclaration(m, m.modifiers, mName, m.questionToken ?? m.exclamationToken, m.type, init);
+          }
+          return ts.visitNode(m, visit) as ts.ClassElement;
+        };
+        const newHeritage = node.heritageClauses
+          ? node.heritageClauses.map((hc) => ts.visitNode(hc, visit) as ts.HeritageClause)
+          : undefined;
+        const newMembers = node.members.map(visitMember);
+        return (
+          ts.isClassDeclaration(node)
+            ? f.updateClassDeclaration(node, node.modifiers, node.name, node.typeParameters, newHeritage, newMembers)
+            : f.updateClassExpression(node, node.modifiers, node.name, node.typeParameters, newHeritage, newMembers)
+        ) as T;
+      } finally {
+        fnDepth -= 1;
+        shadowed.pop();
+      }
+    };
+
     const visit = (node: ts.Node): ts.Node => {
       if (ts.isExpressionWithTypeArguments(node)) {
         return f.updateExpressionWithTypeArguments(
@@ -778,16 +904,18 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
         const paramShadow = new Set<string>();
         if (ts.isFunctionExpression(node) && node.name) paramShadow.add(node.name.text);
         shadowed.push(paramShadow);
+        fnDepth += 1;
         try {
           const newParams = node.parameters.map((p) => {
+            const newName = visitShadowedBindingName(p.name);
             const newInit = p.initializer ? (ts.visitNode(p.initializer, visit) as ts.Expression) : undefined;
             collectBindingIdentifiers(p.name, paramShadow);
-            if (newInit === p.initializer) return p;
+            if (newName === p.name && newInit === p.initializer) return p;
             return f.updateParameterDeclaration(
               p,
               p.modifiers,
               p.dotDotDotToken,
-              p.name,
+              newName,
               p.questionToken,
               p.type,
               newInit,
@@ -835,6 +963,7 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
           }
           return node;
         } finally {
+          fnDepth -= 1;
           shadowed.pop();
         }
       }
@@ -869,9 +998,20 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
         if (node.variableDeclaration) collectBindingIdentifiers(node.variableDeclaration.name, cShadow);
         shadowed.push(cShadow);
         try {
+          const newVarDecl = node.variableDeclaration
+            ? f.updateVariableDeclaration(
+                node.variableDeclaration,
+                visitShadowedBindingName(node.variableDeclaration.name),
+                node.variableDeclaration.exclamationToken,
+                node.variableDeclaration.type,
+                node.variableDeclaration.initializer
+                  ? (ts.visitNode(node.variableDeclaration.initializer, visit) as ts.Expression)
+                  : undefined,
+              )
+            : undefined;
           return f.updateCatchClause(
             node,
-            node.variableDeclaration,
+            newVarDecl,
             ts.visitNode(node.block, visit) as ts.Block,
           );
         } finally {
@@ -891,34 +1031,20 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
         }
       }
       if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
-        const cShadow = new Set<string>();
-        if (node.name) cShadow.add(node.name.text);
-        shadowed.push(cShadow);
-        try {
-          const visitMember = (m: ts.ClassElement): ts.ClassElement => {
-            if (ts.isPropertyDeclaration(m)) {
-              const mName = ts.isComputedPropertyName(m.name)
-                ? f.updateComputedPropertyName(m.name, ts.visitNode(m.name.expression, visit) as ts.Expression)
-                : m.name;
-              const init = m.initializer ? (ts.visitNode(m.initializer, visit) as ts.Expression) : undefined;
-              return f.updatePropertyDeclaration(m, m.modifiers, mName, m.questionToken ?? m.exclamationToken, m.type, init);
-            }
-            return ts.visitNode(m, visit) as ts.ClassElement;
-          };
-          const newHeritage = node.heritageClauses
-            ? node.heritageClauses.map((hc) => ts.visitNode(hc, visit) as ts.HeritageClause)
-            : undefined;
-          const newMembers = node.members.map(visitMember);
-          return ts.isClassDeclaration(node)
-            ? f.updateClassDeclaration(node, node.modifiers, node.name, node.typeParameters, newHeritage, newMembers)
-            : f.updateClassExpression(node, node.modifiers, node.name, node.typeParameters, newHeritage, newMembers);
-        } finally {
-          shadowed.pop();
-        }
+        return visitClassNode(node, true);
+      }
+      if (ts.isVariableDeclarationList(node)) {
+        const isModuleHoistedVar = isEsm && fnDepth === 0 && (node.flags & ts.NodeFlags.BlockScoped) === 0;
+        const newDecls = node.declarations.map((d) => {
+          const newInit = d.initializer ? (ts.visitNode(d.initializer, visit) as ts.Expression) : undefined;
+          const newName = isModuleHoistedVar ? renameBindingName(d.name) : visitShadowedBindingName(d.name);
+          return f.updateVariableDeclaration(d, newName, d.exclamationToken, d.type, newInit);
+        });
+        return f.updateVariableDeclarationList(node, newDecls);
       }
       if (ts.isVariableDeclaration(node)) {
         const init = node.initializer ? (ts.visitNode(node.initializer, visit) as ts.Expression) : undefined;
-        return f.updateVariableDeclaration(node, node.name, node.exclamationToken, node.type, init);
+        return f.updateVariableDeclaration(node, visitShadowedBindingName(node.name), node.exclamationToken, node.type, init);
       }
       return ts.visitEachChild(node, visit, context);
     };
@@ -942,7 +1068,7 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
     const newStmts: ts.Statement[] = [];
 
     for (const stmt of sf.statements) {
-      if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0) {
+      if (ts.isVariableStatement(stmt) && ((stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0 || isEsm)) {
         const ids = new Set<string>();
         for (const d of stmt.declarationList.declarations) collectBindingIdentifiers(d.name, ids);
         const hits = [...ids].filter((id) => renames.has(id));
@@ -1002,7 +1128,7 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
         const orig = stmt.name.text;
         const rn = renames.get(orig)!;
         const { rest, hasExport, hasDefault } = stripExportModifiers(stmt.modifiers);
-        const visited = visit(stmt) as ts.ClassDeclaration;
+        const visited = visitClassNode(stmt, false);
         newStmts.push(
           f.updateClassDeclaration(
             visited,

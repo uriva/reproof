@@ -1344,6 +1344,85 @@ export const unusedConst = 99;
     "readFlag",
     2,
   );
+  // Wave 4A review fix #1: transitive local side effect, external pkg side effect, and parameter decorators MUST NOT be pruned.
+  writeFileSync(
+    join(tmp, "trans_mutates_global.ts"),
+    `(globalThis as any).__w4a_trans = 7;
+export const transVal = 42;
+`,
+  );
+  writeFileSync(
+    join(tmp, "bridge_with_fs.ts"),
+    `import fs from "node:fs/promises";
+import { transVal } from "./trans_mutates_global.js";
+export async function readBridge(p: string) { return fs.readFile(p, "utf8"); }
+export function unusedBridge(): number { return transVal; }
+`,
+  );
+  check(
+    "unused-import-transitive-side-effect-not-pruned-catch-bug",
+    `import { unusedBridge } from "./bridge_with_fs.js";
+    export function otherCaller(): number { return unusedBridge(); }
+    export function readTrans(x: number): number { return x + ((globalThis as any).__w4a_trans ?? 0); }`,
+    `export function readTrans(x: number): number { return x + ((globalThis as any).__w4a_trans ?? 0); }`,
+    "readTrans",
+    2,
+    "before: 7",
+  );
+  writeFileSync(
+    join(tmp, "bridge_both_used.ts"),
+    `import fs from "node:fs/promises";
+import { transVal } from "./trans_mutates_global.js";
+export function unusedBridgeBoth(): number { return transVal + Number(Boolean(fs)); }
+`,
+  );
+  check(
+    "unused-import-transitive-side-effect-and-fs-blocked",
+    `import { unusedBridgeBoth } from "./bridge_both_used.js";
+    export function otherCaller(): number { return unusedBridgeBoth(); }
+    export function readTrans(x: number): number { return x + ((globalThis as any).__w4a_trans ?? 0); }`,
+    `export function readTrans(x: number): number { return x + ((globalThis as any).__w4a_trans ?? 0); }`,
+    "readTrans",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  const effectPkgDir = join(tmp, "node_modules", "mock-effect-pkg");
+  mkdirSync(effectPkgDir, { recursive: true });
+  writeFileSync(
+    join(effectPkgDir, "package.json"),
+    JSON.stringify({ name: "mock-effect-pkg", version: "1.0.0", main: "./index.js" }),
+  );
+  writeFileSync(
+    join(effectPkgDir, "index.js"),
+    `import fs from "node:fs/promises";
+globalThis.__w4a_pkg_eff = 1;
+export function unusedPkgFn(p) { return fs.readFile(p, "utf8"); }
+`,
+  );
+  check(
+    "unused-import-ext-pkg-side-effect-not-pruned-blocked",
+    `import { unusedPkgFn } from "mock-effect-pkg";
+    export function otherPkg(p: string) { return unusedPkgFn(p); }
+    export function readPkgEff(x: number): number { return x + ((globalThis as any).__w4a_pkg_eff ?? 0); }`,
+    `export function readPkgEff(x: number): number { return x + ((globalThis as any).__w4a_pkg_eff ?? 0); }`,
+    "readPkgEff",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  check(
+    "unused-import-param-decorator-not-pruned-blocked",
+    `import fs from "node:fs/promises";
+    function tagParam(_t: unknown, _k: unknown, _i: number) { void fs; }
+    export class DecBox { m(@tagParam x: number) { return x; } }
+    export function inc(x: number): number { return x + 1; }`,
+    `import fs from "node:fs/promises";
+    function tagParam(_t: unknown, _k: unknown, _i: number) { void fs; }
+    export class DecBox { m(@tagParam x: number) { return x; } }
+    export function inc(x: number): number { return 1 + x; }`,
+    "inc",
+    1,
+    "blocked unsafe Node builtin",
+  );
 
   // 53. Wave 4A Item 2: ESM `const require = createRequire(...)` + `__filename`/`__dirname` CJS wrapper collision fix
   writeFileSync(join(tmp, "esm_createreq_data.json"), JSON.stringify({ factor: 4 }));
@@ -1417,6 +1496,85 @@ export function peekLazy() {
     2,
     "blocked unsafe Node builtin",
   );
+  // Wave 4A review fix #2: class self-ref, destructured defaults/computed keys/catch, and ESM top-level `var` collisions
+  writeFileSync(
+    join(tmp, "esm_class_require.mjs"),
+    `export class require {
+  constructor(v) { this.v = v; }
+  static make(v) { return new require(v); }
+}
+`,
+  );
+  check(
+    "cjs-collision-class-self-reference-pass",
+    `import { require as ReqBox } from "./esm_class_require.mjs";
+    export function buildBox(n: number): number { return ReqBox.make(n).v + 1; }`,
+    `import { require as ReqBox } from "./esm_class_require.mjs";
+    export function buildBox(n: number): number { return 1 + ReqBox.make(n).v; }`,
+    "buildBox",
+    0,
+  );
+  check(
+    "cjs-collision-class-self-reference-catch-bug",
+    `import { require as ReqBox } from "./esm_class_require.mjs";
+    export function buildBox(n: number): number { return ReqBox.make(n).v + 1; }`,
+    `import { require as ReqBox } from "./esm_class_require.mjs";
+    export function buildBox(n: number): number { return ReqBox.make(n).v + 2; }`,
+    "buildBox",
+    2,
+  );
+  writeFileSync(
+    join(tmp, "esm_destructured_dirname.mjs"),
+    `const __dirname = "CUSTOM_DIR";
+export function readAll(obj) {
+  const f = ({ dir = __dirname } = {}) => dir;
+  const { [__dirname]: mapped = __dirname } = obj || {};
+  let caught = "";
+  try { throw {}; } catch ({ dir = __dirname }) { caught = dir; }
+  return f() + "|" + mapped + "|" + caught;
+}
+`,
+  );
+  check(
+    "cjs-collision-destructured-defaults-and-catch-pass",
+    `import { readAll } from "./esm_destructured_dirname.mjs";
+    export function checkCustomDir(n: number): boolean {
+      const s = readAll({});
+      return n === n && s === "CUSTOM_DIR|CUSTOM_DIR|CUSTOM_DIR";
+    }`,
+    `export function checkCustomDir(n: number): boolean {
+      return n === n;
+    }`,
+    "checkCustomDir",
+    0,
+  );
+  writeFileSync(
+    join(tmp, "esm_var_exports_require.mjs"),
+    `import { createRequire } from "node:module";
+var require = createRequire(import.meta.url);
+var exports = { val: 7 };
+const cfg = require("./esm_createreq_data.json");
+export function getVal(n) {
+  return n * cfg.factor + exports.val;
+}
+`,
+  );
+  check(
+    "cjs-collision-esm-var-exports-and-require-pass",
+    `import { getVal } from "./esm_var_exports_require.mjs";
+    export function calcVar(n: number): number { return getVal(n); }`,
+    `export function calcVar(n: number): number { return n * 4 + 7; }`,
+    "calcVar",
+    0,
+  );
+  check(
+    "cjs-collision-esm-var-exports-and-require-catch-bug",
+    `import { getVal } from "./esm_var_exports_require.mjs";
+    export function calcVar(n: number): number { return getVal(n); }`,
+    `export function calcVar(n: number): number { return n * 4 + 8; }`,
+    "calcVar",
+    2,
+  );
 
   // 54. Wave 4A Item 3A: Node package.json `"imports"` (`#...`) subpath resolution & security containment
   const mockHashPkgDir = join(tmp, "node_modules", "mock-hash-pkg");
@@ -1431,7 +1589,10 @@ export function peekLazy() {
       main: "./src/index.js",
       imports: {
         "#style": { node: "./src/style-node.js", default: "./src/style-default.js" },
+        "#extless": "./src/style-node",
+        "#node-blocked": { node: null, default: "./src/style-default.js" },
         "#util/secret/*": null,
+        "#util/blocked/*": { node: null },
         "#util/*": "./src/utils/*.js",
         "#crypto": "node:crypto",
         "#blocked": null,
@@ -1441,6 +1602,8 @@ export function peekLazy() {
       },
     }),
   );
+  const linkedHashPkgDir = join(tmp, "linked_hash_pkg");
+  symlinkSync(mockHashPkgDir, linkedHashPkgDir);
   writeFileSync(
     join(mockHashPkgDir, "src", "style-node.js"),
     `export function wrapTag(s) { return "[" + s + "]"; }\n`,
@@ -1498,12 +1661,19 @@ export function formatDigest(s) {
       if (okCrypto.kind !== "builtin" || okCrypto.spec !== "crypto") {
         throw new Error(`expected crypto builtin, got ${JSON.stringify(okCrypto)}`);
       }
+      // Extensionless target inside a symlinked package root MUST resolve cleanly.
+      const okLinked = resolvePackageImports("#extless", join(linkedHashPkgDir, "src"), { pkgRoot: linkedHashPkgDir });
+      if (okLinked.kind !== "file" || !okLinked.entryFile.endsWith("style-node.js")) {
+        throw new Error(`expected style-node.js in symlinked root, got ${JSON.stringify(okLinked)}`);
+      }
       const blockedSpecs = [
         ["#escape-rel", /escaping package root/],
         ["#sym-escape", /escaping package root/],
         ["#escape-unsafe", /blocked unsafe Node builtin/],
-        ["#blocked", /did not resolve/],
+        ["#blocked", /explicitly blocked/],
+        ["#node-blocked", /explicitly blocked/],
         ["#util/secret/foo", /explicitly blocked/],
+        ["#util/blocked/pad", /explicitly blocked/],
         ["#../etc", /invalid package import specifier/],
         ["#", /invalid package import specifier/],
         ["#/", /invalid package import specifier/],
@@ -1527,7 +1697,7 @@ export function formatDigest(s) {
     }
   }
 
-  // 55. Wave 4A Item 3B: Imported string-literal-union / `typeof ARR[number]` / `keyof typeof OBJ` alias fuzzing
+  // 55. Wave 4A Item 3B: Imported string-literal-union / `typeof ARR[number]` / `keyof typeof OBJ` / computed enum alias fuzzing
   writeFileSync(
     join(tmp, "mode_types.ts"),
     `export type LogTier = "trace" | "notice" | "alert";
@@ -1535,6 +1705,8 @@ export const STATUS_LIST = ["idle", "busy"] as const;
 export type RunState = typeof STATUS_LIST[number];
 export const LEVEL_MAP = { low: 1, high: 2 } as const;
 export type LevelKey = keyof typeof LEVEL_MAP;
+export enum BitTag { A = 1 << 0, B = "tagB" }
+export enum DynTag { First = Math.floor(1.5), Second = "sec" }
 `,
   );
   check(
@@ -1597,6 +1769,27 @@ export type LevelKey = keyof typeof LEVEL_MAP;
     }`,
     "tierWeight",
     0,
+  );
+  // Wave 4A review fix #5: computed enum member `BitTag.A` (1 << 0) & non-constant `DynTag.First` must never misalign to `B`/`Second`.
+  check(
+    "imported-computed-enum-member-catch-bug",
+    `import type { BitTag } from "./mode_types.js";
+    export function checkBit(x: BitTag.A): number { return x === 1 ? 10 : 0; }`,
+    `import type { BitTag } from "./mode_types.js";
+    export function checkBit(x: BitTag.A): number { return x === 1 ? 99 : 0; }`,
+    "checkBit",
+    2,
+    "1",
+  );
+  check(
+    "imported-nonconst-enum-member-no-misalign-catch-bug",
+    `import type { DynTag } from "./mode_types.js";
+    export function checkDyn(x: DynTag.First): number { return x === 1 ? 10 : 0; }`,
+    `import type { DynTag } from "./mode_types.js";
+    export function checkDyn(x: DynTag.First): number { return x === 1 ? 99 : 0; }`,
+    "checkDyn",
+    2,
+    "1",
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

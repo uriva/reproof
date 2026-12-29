@@ -315,6 +315,16 @@ function isModuleLoadSideEffectFree(sourceText: string, fileName: string): boole
       }
       for (const m of stmt.members) {
         if (ts.canHaveDecorators(m) && (ts.getDecorators(m)?.length ?? 0) > 0) return false;
+        if (
+          ts.isMethodDeclaration(m) ||
+          ts.isConstructorDeclaration(m) ||
+          ts.isGetAccessorDeclaration(m) ||
+          ts.isSetAccessorDeclaration(m)
+        ) {
+          for (const p of m.parameters) {
+            if (ts.canHaveDecorators(p) && (ts.getDecorators(p)?.length ?? 0) > 0) return false;
+          }
+        }
         if (ts.isClassStaticBlockDeclaration(m)) return false;
         if ("name" in m && m.name && ts.isComputedPropertyName(m.name)) return false;
         if (
@@ -630,6 +640,18 @@ function pruneUnusedBlockedImports(
         if (ts.canHaveDecorators(m)) {
           for (const dec of ts.getDecorators(m) ?? []) markNodeRefs(dec);
         }
+        if (
+          ts.isMethodDeclaration(m) ||
+          ts.isConstructorDeclaration(m) ||
+          ts.isGetAccessorDeclaration(m) ||
+          ts.isSetAccessorDeclaration(m)
+        ) {
+          for (const p of m.parameters) {
+            if (ts.canHaveDecorators(p)) {
+              for (const dec of ts.getDecorators(p) ?? []) markNodeRefs(dec);
+            }
+          }
+        }
         if (ts.isClassStaticBlockDeclaration(m)) {
           markNodeRefs(m);
         } else {
@@ -784,7 +806,10 @@ export function collectTranspiledBundle(
   const prunedLocalRoots = new Map<string, Set<string> | "ALL">();
 
   /** Bounded static check (zero execution) whether loading `spec` from `fromDir` would
-   *  fail on a blocked unsafe Node builtin, absolute path, or unresolvable module. */
+   *  fail on a blocked unsafe Node builtin, absolute path, or unresolvable module, AND
+   *  for any module-backed target, every module in its ENTIRE transitive closure (local
+   *  and external packages alike, failing closed if the 64-module cap is reached) is
+   *  verified load-time side-effect-free so pruning never drops a global mutation. */
   const specWouldFailInSandbox = (
     spec: string,
     fromDir: string,
@@ -797,27 +822,40 @@ export function collectTranspiledBundle(
       startFromPkg: boolean,
       startPkgRoot?: string,
     ): boolean => {
+      const MAX_VISITED = 64;
       const seen = new Set<string>();
       const queue: Array<{ abs: string; text: string; fromPkg: boolean; pkgRoot?: string }> = [
         { abs: startFile, text: startText, fromPkg: startFromPkg, pkgRoot: startPkgRoot },
       ];
-      while (queue.length > 0 && seen.size < 64) {
+      let sawFailure = false;
+      while (queue.length > 0) {
         const cur = queue.pop()!;
         if (seen.has(cur.abs)) continue;
+        // Fail closed on cap: uninspected transitive dependencies may have load-time side effects.
+        if (seen.size >= MAX_VISITED) return false;
         seen.add(cur.abs);
         if (cur.abs.endsWith(".json")) continue;
+        // EVERY visited module (local AND external package) must be load-time side-effect-free.
+        if (!isModuleLoadSideEffectFree(cur.text, cur.abs)) return false;
         let cjs: string;
         try {
           cjs = transpileToCommonJs(cur.text, cur.abs);
         } catch {
-          return true;
+          sawFailure = true;
+          continue;
         }
         const curDir = dirname(cur.abs);
         for (const s of extractRequireSpecifiers(cjs, cur.abs)) {
           const norm = normalizeBuiltinSpecifier(s);
           if (norm === "module" || isSafeNodeBuiltin(s)) continue;
-          if (s.startsWith("node:") || isBuiltin(s)) return true;
-          if (s.startsWith("/")) return true;
+          if (s.startsWith("node:") || isBuiltin(s)) {
+            sawFailure = true;
+            continue;
+          }
+          if (s.startsWith("/")) {
+            sawFailure = true;
+            continue;
+          }
           if (s.startsWith("#")) {
             try {
               const hit = resolvePackageImports(s, curDir, {
@@ -827,7 +865,10 @@ export function collectTranspiledBundle(
               });
               if (hit.kind === "builtin") continue;
               const txt = hit.isExternalPkg ? readDiskFile(hit.entryFile) : readFile(hit.entryFile);
-              if (txt === null) return true;
+              if (txt === null) {
+                sawFailure = true;
+                continue;
+              }
               queue.push({
                 abs: hit.entryFile,
                 text: txt,
@@ -836,19 +877,29 @@ export function collectTranspiledBundle(
               });
               continue;
             } catch {
-              return true;
+              sawFailure = true;
+              continue;
             }
           }
           if (s.startsWith("./") || s.startsWith("../") || s === "." || s === "..") {
             if (cur.fromPkg) {
               const hf = tryResolveFileCandidate(resolve(curDir, s));
-              if (!hf || (cur.pkgRoot && !isPathContainedIn(cur.pkgRoot, hf))) return true;
+              if (!hf || (cur.pkgRoot && !isPathContainedIn(cur.pkgRoot, hf))) {
+                sawFailure = true;
+                continue;
+              }
               const txt = readDiskFile(hf);
-              if (txt === null) return true;
+              if (txt === null) {
+                sawFailure = true;
+                continue;
+              }
               queue.push({ abs: hf, text: txt, fromPkg: true, pkgRoot: cur.pkgRoot });
             } else {
               const hit = tryResolveVirtualLocal(resolve(curDir, s), readFile);
-              if (!hit) return true;
+              if (!hit) {
+                sawFailure = true;
+                continue;
+              }
               queue.push({ abs: hit.filePath, text: hit.text, fromPkg: false });
             }
             continue;
@@ -856,7 +907,10 @@ export function collectTranspiledBundle(
           try {
             const rp = resolveLibrary(s, curDir);
             const txt = readDiskFile(rp.entryFile);
-            if (txt === null) return true;
+            if (txt === null) {
+              sawFailure = true;
+              continue;
+            }
             queue.push({ abs: rp.entryFile, text: txt, fromPkg: true, pkgRoot: rp.pkgDir });
           } catch {
             const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(
@@ -873,11 +927,11 @@ export function collectTranspiledBundle(
                 break;
               }
             }
-            if (!matched) return true;
+            if (!matched) sawFailure = true;
           }
         }
       }
-      return false;
+      return sawFailure;
     };
 
     const norm = normalizeBuiltinSpecifier(spec);
@@ -894,7 +948,6 @@ export function collectTranspiledBundle(
         if (hit.kind === "builtin") return false;
         const txt = hit.isExternalPkg ? readDiskFile(hit.entryFile) : readFile(hit.entryFile);
         if (txt === null) return true;
-        if (!hit.isExternalPkg && !isModuleLoadSideEffectFree(txt, hit.entryFile)) return false;
         return checkModuleTransitiveFail(hit.entryFile, txt, hit.isExternalPkg, hit.isExternalPkg ? hit.pkgDir : undefined);
       } catch {
         return true;
@@ -903,8 +956,6 @@ export function collectTranspiledBundle(
     if (spec.startsWith("./") || spec.startsWith("../") || spec === "." || spec === "..") {
       const hit = tryResolveVirtualLocal(resolve(fromDir, spec), readFile);
       if (!hit) return true;
-      // Never prune a local module that has load-time side effects (e.g. setting globals).
-      if (!isModuleLoadSideEffectFree(hit.text, hit.filePath)) return false;
       return checkModuleTransitiveFail(hit.filePath, hit.text, false);
     }
     try {
@@ -917,7 +968,6 @@ export function collectTranspiledBundle(
       for (const target of [...pathTargets, ...baseUrlTargets]) {
         const hit = tryResolveVirtualLocal(target, readFile);
         if (hit) {
-          if (!isModuleLoadSideEffectFree(hit.text, hit.filePath)) return false;
           return checkModuleTransitiveFail(hit.filePath, hit.text, false);
         }
       }

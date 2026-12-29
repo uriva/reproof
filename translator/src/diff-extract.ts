@@ -7,11 +7,12 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isBuiltin } from "node:module";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { collectReferencedIds } from "./desugar-classes.js";
+import { resolvePackageImports } from "./libload.js";
 import { erasedJsTokensEqual } from "./prove.js";
-import { readDiskTsFile, resolveTsModuleFile, type VirtualFileReader } from "./resolve-types.js";
+import { readDiskTsFile, resolveTsConfigPathTargets, resolveTsModuleFile, type VirtualFileReader } from "./resolve-types.js";
 
 export interface DiffSpec {
   cwd: string;
@@ -217,124 +218,7 @@ export function filterAuditableChangedFiles(
   const repoFiles = opts?.repoTsFiles ?? listRepoTsFiles(normCwd);
   const beforeRepoFiles = opts?.beforeRepoTsFiles ?? [];
 
-  const candAbsSet = new Set<string>();
-  const candStems: string[] = [];
-  for (const f of candidates) {
-    const bAbs = resolve(normCwd, f.beforePath);
-    const aAbs = resolve(normCwd, f.afterPath);
-    candAbsSet.add(bAbs);
-    candAbsSet.add(aAbs);
-    const addStemsFor = (p: string): void => {
-      const segs = p.replace(/\\/g, "/").split("/").filter((s) => s.length > 0);
-      const base = segs[segs.length - 1] ?? "";
-      const stem = base.replace(/\.[cm]?[jt]sx?$/i, "");
-      if (stem) candStems.push(stem);
-      if (stem.toLowerCase() === "index" && segs.length >= 2) {
-        candStems.push(segs[segs.length - 2]!);
-      }
-    };
-    addStemsFor(f.beforePath);
-    addStemsFor(f.afterPath);
-  }
-  const uniqueStems = [...new Set(candStems.filter((s) => s.length > 0))];
-
-  const importedCandAbs = new Set<string>();
-  const scanTextForCandImports = (
-    absF: string,
-    text: string,
-    reader: VirtualFileReader,
-    fallbackReader?: VirtualFileReader,
-  ): void => {
-    if (!uniqueStems.some((st) => text.includes(st)) && !text.includes("__tests__") && !text.includes("__mocks__") && !text.includes("__fixtures__")) {
-      return;
-    }
-    const dirF = dirname(absF);
-    const sf = ts.createSourceFile(absF, text, ts.ScriptTarget.Latest, true);
-    const tryResolve = (dirs: string[], spec: string, r: VirtualFileReader): boolean => {
-      const hit = resolveTsModuleFile(dirs, spec, r);
-      if (!hit) return false;
-      const hitAbs = resolve(hit.filePath);
-      if (candAbsSet.has(hitAbs)) {
-        importedCandAbs.add(hitAbs);
-        return true;
-      }
-      return false;
-    };
-    const checkSpec = (spec: string): void => {
-      if (tryResolve([dirF], spec, reader)) return;
-      if (fallbackReader && fallbackReader !== reader && tryResolve([dirF], spec, fallbackReader)) return;
-      if (spec.startsWith("@/") || spec.startsWith("~/") || spec.startsWith("#/")) {
-        const stripped = `./${spec.slice(2)}`;
-        const aliasDirs = [normCwd, join(normCwd, "src")];
-        if (tryResolve(aliasDirs, stripped, reader)) return;
-        if (fallbackReader && fallbackReader !== reader) tryResolve(aliasDirs, stripped, fallbackReader);
-      }
-    };
-    const walk = (n: ts.Node): void => {
-      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
-        checkSpec(n.moduleSpecifier.text);
-        return;
-      }
-      if (ts.isExportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier)) {
-        checkSpec(n.moduleSpecifier.text);
-        return;
-      }
-      if (
-        ts.isImportEqualsDeclaration(n) &&
-        ts.isExternalModuleReference(n.moduleReference) &&
-        ts.isStringLiteral(n.moduleReference.expression)
-      ) {
-        checkSpec(n.moduleReference.expression.text);
-        return;
-      }
-      if (
-        ts.isCallExpression(n) &&
-        ((ts.isIdentifier(n.expression) && n.expression.text === "require") ||
-          n.expression.kind === ts.SyntaxKind.ImportKeyword) &&
-        n.arguments.length >= 1 &&
-        (ts.isStringLiteral(n.arguments[0]!) || ts.isNoSubstitutionTemplateLiteral(n.arguments[0]!))
-      ) {
-        checkSpec(n.arguments[0]!.text);
-        return;
-      }
-      ts.forEachChild(n, walk);
-    };
-    walk(sf);
-  };
-
-  // Scan all non-test repo files at HEAD and BEFORE, plus changed non-test files.
-  const scannedAfter = new Set<string>();
-  for (const rel of repoFiles) {
-    if (isTestFilePath(rel)) continue;
-    const absF = resolve(normCwd, rel);
-    scannedAfter.add(absF);
-    const txt = afterReader(absF);
-    if (txt !== null) scanTextForCandImports(absF, txt, afterReader, beforeReader);
-  }
-  const scannedBefore = new Set<string>();
-  for (const rel of beforeRepoFiles) {
-    if (isTestFilePath(rel)) continue;
-    const absF = resolve(normCwd, rel);
-    scannedBefore.add(absF);
-    const txt = beforeReader(absF);
-    if (txt !== null) scanTextForCandImports(absF, txt, beforeReader, afterReader);
-  }
-  for (const f of changedFiles) {
-    if (!isTestFilePath(f.afterPath) && f.afterText !== null) {
-      const absF = resolve(normCwd, f.afterPath);
-      if (!scannedAfter.has(absF)) {
-        scanTextForCandImports(absF, f.afterText, afterReader, beforeReader);
-      }
-    }
-    if (!isTestFilePath(f.beforePath) && f.beforeText !== null) {
-      const absF = resolve(normCwd, f.beforePath);
-      if (!scannedBefore.has(absF)) {
-        scanTextForCandImports(absF, f.beforeText, beforeReader, afterReader);
-      }
-    }
-  }
-
-  // Also ensure none of the candidate test files is exposed as a package.json entrypoint.
+  // Check whether any ancestor `package.json` exposes `absTarget` as a runtime entrypoint.
   const isPkgEntrypoint = (absTarget: string, reader: VirtualFileReader): boolean => {
     let dir = dirname(absTarget);
     for (;;) {
@@ -366,6 +250,286 @@ export function filterAuditableChangedFiles(
     }
     return false;
   };
+
+  // Detect whether any enclosing package.json defines `"imports"` or tsconfig.json defines `paths`/`baseUrl`
+  // so the fast text prefilter never skips files importing test-named modules via `#...` or path aliases.
+  let repoHasHashImports = false;
+  let repoHasTsPaths = false;
+  const checkedPkgDirs = new Set<string>();
+  const inspectAncestors = (absPath: string, reader: VirtualFileReader): void => {
+    let dir = dirname(absPath);
+    for (;;) {
+      const key = `${reader === beforeReader ? "B" : "A"}:${dir}`;
+      if (!checkedPkgDirs.has(key)) {
+        checkedPkgDirs.add(key);
+        const pkgText = reader(join(dir, "package.json"));
+        if (pkgText !== null) {
+          try {
+            const pkg = JSON.parse(pkgText) as Record<string, unknown>;
+            if (pkg.imports && typeof pkg.imports === "object") repoHasHashImports = true;
+          } catch {
+            repoHasHashImports = true;
+          }
+        }
+        const tsText = reader(join(dir, "tsconfig.json"));
+        if (tsText !== null && (tsText.includes('"paths"') || tsText.includes('"baseUrl"'))) {
+          repoHasTsPaths = true;
+        }
+      }
+      if (dir === normCwd) break;
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  };
+
+  const stemsForPath = (p: string): string[] => {
+    const segs = p.replace(/\\/g, "/").split("/").filter((s) => s.length > 0);
+    const base = segs[segs.length - 1] ?? "";
+    const stem = base.replace(/\.[cm]?[jt]sx?$/i, "");
+    const out: string[] = [];
+    if (stem) out.push(stem);
+    if (stem.toLowerCase() === "index" && segs.length >= 2) {
+      out.push(segs[segs.length - 2]!);
+    }
+    return out;
+  };
+
+  // Map each abs path known to reach candidate test file(s) -> set of candidate abs paths it reaches.
+  const reachesCands = new Map<string, Set<string>>();
+  const addReaches = (absPath: string, cands: Iterable<string>): boolean => {
+    let cur = reachesCands.get(absPath);
+    let grew = false;
+    if (!cur) {
+      cur = new Set<string>();
+      reachesCands.set(absPath, cur);
+    }
+    for (const c of cands) {
+      if (!cur.has(c)) {
+        cur.add(c);
+        grew = true;
+      }
+    }
+    return grew;
+  };
+
+  const initialFrontier = new Set<string>();
+  for (const f of candidates) {
+    const bAbs = resolve(normCwd, f.beforePath);
+    const aAbs = resolve(normCwd, f.afterPath);
+    addReaches(bAbs, [bAbs]);
+    addReaches(aAbs, [aAbs]);
+    initialFrontier.add(bAbs);
+    initialFrontier.add(aAbs);
+    inspectAncestors(aAbs, afterReader);
+    inspectAncestors(bAbs, beforeReader);
+  }
+
+  // Build deduplicated scan entries across HEAD, BEFORE, and changedFiles (including BOTH
+  // non-test files and test-named files so transitive chains prod -> a-test -> b-test are traced).
+  interface ScanEntry {
+    rel: string;
+    abs: string;
+    isTest: boolean;
+    text: string;
+    reader: VirtualFileReader;
+    fallbackReader: VirtualFileReader;
+    parsedSpecs?: string[];
+  }
+  const scanEntries: ScanEntry[] = [];
+  const seenEntryKeys = new Set<string>();
+  const pushScanEntry = (
+    rel: string,
+    abs: string,
+    text: string | null,
+    reader: VirtualFileReader,
+    fallbackReader: VirtualFileReader,
+    tag: "A" | "B",
+  ): void => {
+    if (text === null) return;
+    const key = `${tag}:${abs}`;
+    if (seenEntryKeys.has(key)) return;
+    seenEntryKeys.add(key);
+    scanEntries.push({ rel, abs, isTest: isTestFilePath(rel), text, reader, fallbackReader });
+  };
+
+  for (const rel of repoFiles) {
+    const absF = resolve(normCwd, rel);
+    pushScanEntry(rel, absF, afterReader(absF), afterReader, beforeReader, "A");
+  }
+  for (const rel of beforeRepoFiles) {
+    const absF = resolve(normCwd, rel);
+    pushScanEntry(rel, absF, beforeReader(absF), beforeReader, afterReader, "B");
+  }
+  for (const f of changedFiles) {
+    if (f.afterText !== null) {
+      pushScanEntry(f.afterPath, resolve(normCwd, f.afterPath), f.afterText, afterReader, beforeReader, "A");
+    }
+    if (f.beforeText !== null) {
+      pushScanEntry(f.beforePath, resolve(normCwd, f.beforePath), f.beforeText, beforeReader, afterReader, "B");
+    }
+  }
+
+  const extractModuleSpecifiers = (entry: ScanEntry): string[] => {
+    if (entry.parsedSpecs !== undefined) return entry.parsedSpecs;
+    const specs: string[] = [];
+    const sf = ts.createSourceFile(entry.abs, entry.text, ts.ScriptTarget.Latest, true);
+    const walk = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
+        specs.push(n.moduleSpecifier.text);
+        return;
+      }
+      if (ts.isExportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier)) {
+        specs.push(n.moduleSpecifier.text);
+        return;
+      }
+      if (
+        ts.isImportEqualsDeclaration(n) &&
+        ts.isExternalModuleReference(n.moduleReference) &&
+        ts.isStringLiteral(n.moduleReference.expression)
+      ) {
+        specs.push(n.moduleReference.expression.text);
+        return;
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ((ts.isIdentifier(n.expression) && n.expression.text === "require") ||
+          n.expression.kind === ts.SyntaxKind.ImportKeyword) &&
+        n.arguments.length >= 1 &&
+        (ts.isStringLiteral(n.arguments[0]!) || ts.isNoSubstitutionTemplateLiteral(n.arguments[0]!))
+      ) {
+        specs.push(n.arguments[0]!.text);
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+    entry.parsedSpecs = specs;
+    return specs;
+  };
+
+  const resolveLocalFromBase = (absBase: string, r: VirtualFileReader): string | undefined => {
+    const direct = resolveTsModuleFile([dirname(absBase)], `./${basename(absBase)}`, r)?.filePath;
+    if (direct) return direct;
+    const relFromRoot = relative(normCwd, absBase).split(sep).join("/");
+    const m = /^(?:dist|build|out|esm|cjs)\/(.+)$/.exec(relFromRoot);
+    if (m) {
+      for (const prefix of ["src", "lib", ""]) {
+        const mapped = prefix ? join(normCwd, prefix, m[1]!) : join(normCwd, m[1]!);
+        const hit = resolveTsModuleFile([dirname(mapped)], `./${basename(mapped)}`, r)?.filePath;
+        if (hit) return hit;
+      }
+    }
+    return undefined;
+  };
+
+  const resolveSpecToAbs = (
+    dirF: string,
+    spec: string,
+    reader: VirtualFileReader,
+    fallbackReader: VirtualFileReader,
+  ): string[] => {
+    const hits: string[] = [];
+    const tryReader = (r: VirtualFileReader): void => {
+      if (spec.startsWith("#")) {
+        try {
+          const pkgHit = resolvePackageImports(spec, dirF, {
+            readFile: r,
+            resolveLocal: (absBase) => resolveLocalFromBase(absBase, r),
+          });
+          if (pkgHit.kind === "file") {
+            hits.push(resolve(pkgHit.entryFile));
+            return;
+          }
+        } catch {
+          // fall through to optional #/ root-relative fallback below
+        }
+      }
+      const relHit = resolveTsModuleFile([dirF], spec, r);
+      if (relHit) {
+        hits.push(resolve(relHit.filePath));
+        return;
+      }
+      if (spec.startsWith("@/") || spec.startsWith("~/") || spec.startsWith("#/")) {
+        const stripped = `./${spec.slice(2)}`;
+        const aliasHit = resolveTsModuleFile([normCwd, join(normCwd, "src")], stripped, r);
+        if (aliasHit) {
+          hits.push(resolve(aliasHit.filePath));
+          return;
+        }
+      }
+      if (!spec.startsWith(".") && !spec.startsWith("/") && !spec.startsWith("#") && !spec.startsWith("node:") && !isBuiltin(spec)) {
+        const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(dirF, spec, r);
+        for (const target of [...pathTargets, ...baseUrlTargets]) {
+          const pHit = resolveLocalFromBase(target, r);
+          if (pHit) {
+            hits.push(resolve(pHit));
+            return;
+          }
+        }
+      }
+    };
+    tryReader(reader);
+    if (hits.length === 0 && fallbackReader !== reader) tryReader(fallbackReader);
+    return hits;
+  };
+
+  const importedCandAbs = new Set<string>();
+  const resolvedSpecCache = new Map<string, string[]>();
+
+  // Fixed-point reverse propagation: trace imports upward from candidate test files
+  // through any test-named intermediates so `prod -> a-test -> b-test` (or `#...` / `tsconfig` paths)
+  // always marks `b-test` as production-reachable.
+  let frontier = initialFrontier;
+  for (let iter = 0; iter < 16 && frontier.size > 0; iter++) {
+    const frontierStems = new Set<string>();
+    for (const fAbs of frontier) {
+      for (const st of stemsForPath(fAbs)) frontierStems.add(st);
+    }
+    const stemArr = [...frontierStems];
+    const nextFrontier = new Set<string>();
+
+    for (const entry of scanEntries) {
+      const txt = entry.text;
+      const mayMatch =
+        stemArr.some((st) => txt.includes(st)) ||
+        txt.includes("__tests__") ||
+        txt.includes("__mocks__") ||
+        txt.includes("__fixtures__") ||
+        (repoHasHashImports && txt.includes("#")) ||
+        (repoHasTsPaths && (txt.includes("from ") || txt.includes("require(") || txt.includes("import(")));
+      if (!mayMatch) continue;
+
+      const specs = extractModuleSpecifiers(entry);
+      if (specs.length === 0) continue;
+      const dirF = dirname(entry.abs);
+      const rTag = entry.reader === beforeReader ? "B" : "A";
+      for (const spec of specs) {
+        const cacheKey = `${rTag}:${dirF}::${spec}`;
+        let targets = resolvedSpecCache.get(cacheKey);
+        if (!targets) {
+          targets = resolveSpecToAbs(dirF, spec, entry.reader, entry.fallbackReader);
+          resolvedSpecCache.set(cacheKey, targets);
+        }
+        for (const tAbs of targets) {
+          const reached = reachesCands.get(tAbs);
+          if (!reached) continue;
+          if (!entry.isTest) {
+            for (const c of reached) importedCandAbs.add(c);
+          } else {
+            if (isPkgEntrypoint(entry.abs, entry.reader) || isPkgEntrypoint(entry.abs, entry.fallbackReader)) {
+              for (const c of reached) importedCandAbs.add(c);
+            }
+            if (addReaches(entry.abs, reached)) {
+              nextFrontier.add(entry.abs);
+              inspectAncestors(entry.abs, entry.reader);
+            }
+          }
+        }
+      }
+    }
+    frontier = nextFrontier;
+  }
 
   return changedFiles.filter((f) => {
     if (!isTestFilePath(f.beforePath) || !isTestFilePath(f.afterPath)) return true;

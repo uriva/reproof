@@ -4371,26 +4371,41 @@ export class ParseIssue extends Error {
       mkdirSync(join(tmpDir, "src", "testing"), { recursive: true });
       mkdirSync(join(tmpDir, "test", "sub"), { recursive: true });
 
-      writeFileSync(join(tmpDir, "src", "app.ts"), `import { helperVal } from "./helper-test";\nexport const x = helperVal;\n`);
+      writeFileSync(
+        join(tmpDir, "src", "app.ts"),
+        `import { helperVal } from "./helper-test";\nimport { hashVal } from "#helper";\nimport { midVal } from "./mid-test";\nexport const x = helperVal + hashVal + midVal;\n`,
+      );
       writeFileSync(join(tmpDir, "src", "loader.ts"), `export async function load() { return import("./dyn-spec"); }\n`);
       writeFileSync(join(tmpDir, "src", "helper-test.ts"), `export const helperVal = 1;\n`);
+      writeFileSync(join(tmpDir, "src", "hash-helper-test.ts"), `export const hashVal = 10;\n`);
+      writeFileSync(join(tmpDir, "src", "mid-test.ts"), `import { leafVal } from "./leaf-test";\nexport const midVal = leafVal;\n`);
+      writeFileSync(join(tmpDir, "src", "leaf-test.ts"), `export const leafVal = 20;\n`);
       writeFileSync(join(tmpDir, "src", "dyn-spec.ts"), `export const dynVal = 2;\n`);
       writeFileSync(join(tmpDir, "src", "entry-test.ts"), `export const entryVal = 3;\n`);
-      writeFileSync(join(tmpDir, "test", "sub", "util-tests.ts"), `export function runTest() { return 1; }\n`);
+      writeFileSync(join(tmpDir, "test", "sub", "only-test-helper-test.ts"), `export const th = 5;\n`);
+      writeFileSync(join(tmpDir, "test", "sub", "util-tests.ts"), `import { th } from "./only-test-helper-test";\nexport function runTest() { return th; }\n`);
       writeFileSync(join(tmpDir, "src", "calc_test.ts"), `export function runCalc() { return 2; }\n`);
       writeFileSync(join(tmpDir, "src", "test-runner", "index.ts"), `export function run() { return 1; }\n`);
       writeFileSync(join(tmpDir, "src", "testing", "helpers.ts"), `export function mk() { return 1; }\n`);
       writeFileSync(
         join(tmpDir, "package.json"),
-        JSON.stringify({ name: "pkg", exports: { "./entry": "./dist/entry-test.js" } }),
+        JSON.stringify({
+          name: "pkg",
+          exports: { "./entry": "./dist/entry-test.js" },
+          imports: { "#helper": "./src/hash-helper-test.ts" },
+        }),
       );
 
       const repoTsFiles = [
         "src/app.ts",
         "src/loader.ts",
         "src/helper-test.ts",
+        "src/hash-helper-test.ts",
+        "src/mid-test.ts",
+        "src/leaf-test.ts",
         "src/dyn-spec.ts",
         "src/entry-test.ts",
+        "test/sub/only-test-helper-test.ts",
         "test/sub/util-tests.ts",
         "src/calc_test.ts",
         "src/test-runner/index.ts",
@@ -4398,24 +4413,30 @@ export class ParseIssue extends Error {
       ];
       const changed = [
         { status: "M", beforePath: "test/sub/util-tests.ts", afterPath: "test/sub/util-tests.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "test/sub/only-test-helper-test.ts", afterPath: "test/sub/only-test-helper-test.ts", beforeText: "", afterText: "" },
         { status: "A", beforePath: "src/calc_test.ts", afterPath: "src/calc_test.ts", beforeText: null, afterText: "" },
         { status: "M", beforePath: "src/test-runner/index.ts", afterPath: "src/test-runner/index.ts", beforeText: "", afterText: "" },
         { status: "M", beforePath: "src/testing/helpers.ts", afterPath: "src/testing/helpers.ts", beforeText: "", afterText: "" },
         { status: "R", beforePath: "src/prod.ts", afterPath: "src/prod.test.ts", beforeText: "", afterText: "" },
         { status: "R", beforePath: "src/a_test.ts", afterPath: "src/a.ts", beforeText: "", afterText: "" },
         { status: "M", beforePath: "src/helper-test.ts", afterPath: "src/helper-test.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/hash-helper-test.ts", afterPath: "src/hash-helper-test.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/leaf-test.ts", afterPath: "src/leaf-test.ts", beforeText: "", afterText: "" },
         { status: "M", beforePath: "src/dyn-spec.ts", afterPath: "src/dyn-spec.ts", beforeText: "", afterText: "" },
         { status: "M", beforePath: "src/entry-test.ts", afterPath: "src/entry-test.ts", beforeText: "", afterText: "" },
       ];
       const kept = filterAuditableChangedFiles(changed, tmpDir, { repoTsFiles });
       const keptAfter = kept.map((f) => f.afterPath);
       assert.equal(keptAfter.includes("test/sub/util-tests.ts"), false, "unimported -tests.ts should be skipped");
+      assert.equal(keptAfter.includes("test/sub/only-test-helper-test.ts"), false, "test-only transitive helper should be skipped");
       assert.equal(keptAfter.includes("src/calc_test.ts"), false, "unimported _test.ts should be skipped");
       assert.equal(keptAfter.includes("src/test-runner/index.ts"), true, "src/test-runner/ must NOT be skipped");
       assert.equal(keptAfter.includes("src/testing/helpers.ts"), true, "src/testing/ must NOT be skipped");
       assert.equal(keptAfter.includes("src/prod.test.ts"), true, "prod->test rename must NOT be skipped");
       assert.equal(keptAfter.includes("src/a.ts"), true, "test->prod rename must NOT be skipped");
       assert.equal(keptAfter.includes("src/helper-test.ts"), true, "statically imported test helper must NOT be skipped");
+      assert.equal(keptAfter.includes("src/hash-helper-test.ts"), true, "package.json #imports test helper must NOT be skipped");
+      assert.equal(keptAfter.includes("src/leaf-test.ts"), true, "transitively production-imported test helper (app -> mid-test -> leaf-test) must NOT be skipped");
       assert.equal(keptAfter.includes("src/dyn-spec.ts"), true, "dynamically imported test helper must NOT be skipped");
       assert.equal(keptAfter.includes("src/entry-test.ts"), true, "package.json exported test file must NOT be skipped");
 

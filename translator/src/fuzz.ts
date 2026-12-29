@@ -70,43 +70,83 @@ function maybeDesugarForEntry(
   }
 }
 
-function extractEnumLiterals(decl: ts.EnumDeclaration): Array<string | number> {
-  const out: Array<string | number> = [];
+function evalConstEnumNumber(
+  expr: ts.Expression,
+  prevMembers: ReadonlyMap<string, string | number>,
+): number | undefined {
+  const u = unwrapConstExpr(expr);
+  if (ts.isNumericLiteral(u)) {
+    const n = Number(u.text);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  if (ts.isIdentifier(u)) {
+    const v = prevMembers.get(u.text);
+    return typeof v === "number" ? v : undefined;
+  }
+  if (ts.isPrefixUnaryExpression(u)) {
+    const inner = evalConstEnumNumber(u.operand, prevMembers);
+    if (inner === undefined) return undefined;
+    if (u.operator === ts.SyntaxKind.PlusToken) return +inner;
+    if (u.operator === ts.SyntaxKind.MinusToken) return -inner;
+    if (u.operator === ts.SyntaxKind.TildeToken) return ~inner;
+    return undefined;
+  }
+  if (ts.isBinaryExpression(u)) {
+    const l = evalConstEnumNumber(u.left, prevMembers);
+    const r = evalConstEnumNumber(u.right, prevMembers);
+    if (l === undefined || r === undefined) return undefined;
+    switch (u.operatorToken.kind) {
+      case ts.SyntaxKind.PlusToken: return l + r;
+      case ts.SyntaxKind.MinusToken: return l - r;
+      case ts.SyntaxKind.AsteriskToken: return l * r;
+      case ts.SyntaxKind.SlashToken: return r !== 0 ? l / r : undefined;
+      case ts.SyntaxKind.PercentToken: return r !== 0 ? l % r : undefined;
+      case ts.SyntaxKind.LessThanLessThanToken: return l << r;
+      case ts.SyntaxKind.GreaterThanGreaterThanToken: return l >> r;
+      case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken: return l >>> r;
+      case ts.SyntaxKind.BarToken: return l | r;
+      case ts.SyntaxKind.AmpersandToken: return l & r;
+      case ts.SyntaxKind.CaretToken: return l ^ r;
+      default: return undefined;
+    }
+  }
+  return undefined;
+}
+
+function extractEnumMemberLiterals(decl: ts.EnumDeclaration): Map<string, string | number> {
+  const out = new Map<string, string | number>();
   let nextNum: number | undefined = 0;
   for (const m of decl.members) {
+    const memberName =
+      ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) || ts.isNumericLiteral(m.name)
+        ? m.name.text
+        : undefined;
     if (!m.initializer) {
       if (nextNum !== undefined) {
-        out.push(nextNum);
+        if (memberName !== undefined) out.set(memberName, nextNum);
         nextNum += 1;
       }
-    } else if (ts.isStringLiteral(m.initializer) || ts.isNoSubstitutionTemplateLiteral(m.initializer)) {
-      out.push(m.initializer.text);
-      nextNum = undefined;
-    } else if (ts.isNumericLiteral(m.initializer)) {
-      const n = Number(m.initializer.text);
-      if (Number.isFinite(n)) {
-        out.push(n);
-        nextNum = n + 1;
-      } else {
-        nextNum = undefined;
-      }
-    } else if (
-      ts.isPrefixUnaryExpression(m.initializer) &&
-      m.initializer.operator === ts.SyntaxKind.MinusToken &&
-      ts.isNumericLiteral(m.initializer.operand)
-    ) {
-      const n = -Number(m.initializer.operand.text);
-      if (Number.isFinite(n)) {
-        out.push(n);
-        nextNum = n + 1;
-      } else {
-        nextNum = undefined;
-      }
     } else {
-      nextNum = undefined;
+      const init = unwrapConstExpr(m.initializer);
+      if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) {
+        if (memberName !== undefined) out.set(memberName, init.text);
+        nextNum = undefined;
+      } else {
+        const n = evalConstEnumNumber(init, out);
+        if (n !== undefined && Number.isFinite(n)) {
+          if (memberName !== undefined) out.set(memberName, n);
+          nextNum = n + 1;
+        } else {
+          nextNum = undefined;
+        }
+      }
     }
   }
   return out;
+}
+
+function extractEnumLiterals(decl: ts.EnumDeclaration): Array<string | number> {
+  return [...extractEnumMemberLiterals(decl).values()];
 }
 
 function unwrapConstExpr(e: ts.Expression): ts.Expression {
@@ -361,10 +401,9 @@ function classifyTypeNode(
     const rightName = t.typeName.right.text;
     const enm = resolveEnumCrossFile(env, leftName, loader);
     if (enm) {
-      const lits = extractEnumLiterals(enm.node);
-      const memberIdx = enm.node.members.findIndex((m) => ts.isIdentifier(m.name) && m.name.text === rightName);
-      if (memberIdx >= 0 && memberIdx < lits.length) {
-        return { kind: "literal-union", literals: [lits[memberIdx]!] };
+      const byName = extractEnumMemberLiterals(enm.node);
+      if (byName.has(rightName)) {
+        return { kind: "literal-union", literals: [byName.get(rightName)!] };
       }
     }
     const nsSpec = env.namespaceImports.get(leftName);
