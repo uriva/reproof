@@ -12,6 +12,8 @@ import {
   computeCongruentUnchangedCallers,
   computeCrossFileCoveredAddedCallables,
   extractChangedCallables,
+  filterAuditableChangedFiles,
+  isTestFilePath,
   resolveCrossFileImportReplacements,
 } from "../dist/diff-extract.js";
 import { fuzzSourcePair } from "../dist/fuzz.js";
@@ -4321,6 +4323,225 @@ export class ParseIssue extends Error {
     assert.equal(bad.status, 2, `expected exit 2 on regression in extracted helper, got ${bad.status}\n${bad.stdout}`);
     const badReport = JSON.parse(bad.stdout);
     assert.ok(badReport.counts.semanticChange >= 1, "expected regression in dedup-pos::formatPos to be flagged semantic-change");
+  });
+
+  // ---- Wave 4A Item 4: Conservative test-file suffix recognition & safe filtering ----
+  await test("unit: isTestFilePath matches conservative test suffixes and rejects production files", () => {
+    const positive = [
+      "src/calc.test.ts",
+      "src/calc.spec.tsx",
+      "src/calc.tests.ts",
+      "src/calc.specs.mts",
+      "test/sub/util-tests.ts",
+      "test/util-test.ts",
+      "src/calc_test.ts",
+      "src/calc_tests.ts",
+      "src/calc-spec.ts",
+      "src/calc-specs.ts",
+      "src/calc_spec.ts",
+      "src/calc_specs.ts",
+      "src/__tests__/a.ts",
+      "src/__mocks__/b.ts",
+      "src/__fixtures__/c.ts",
+    ];
+    for (const p of positive) {
+      assert.equal(isTestFilePath(p), true, `expected isTestFilePath('${p}') === true`);
+    }
+    const negative = [
+      "src/test-runner/index.ts",
+      "src/testing/helpers.ts",
+      "src/testUtils.ts",
+      "src/test-utils.ts",
+      "src/test.ts",
+      "src/spec.ts",
+      "src/contest.ts",
+      "src/latest.ts",
+      "src/protest.ts",
+      "src/inspect.ts",
+    ];
+    for (const p of negative) {
+      assert.equal(isTestFilePath(p), false, `expected isTestFilePath('${p}') === false`);
+    }
+  });
+
+  await test("unit: filterAuditableChangedFiles skips unimported test files and preserves production files, renames, imported test helpers, and package entrypoints", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-test-filter-"));
+    try {
+      mkdirSync(join(tmpDir, "src", "test-runner"), { recursive: true });
+      mkdirSync(join(tmpDir, "src", "testing"), { recursive: true });
+      mkdirSync(join(tmpDir, "test", "sub"), { recursive: true });
+
+      writeFileSync(
+        join(tmpDir, "src", "app.ts"),
+        `import { helperVal } from "./helper-test";\nimport { hashVal } from "#helper";\nimport { midVal } from "./mid-test";\nexport const x = helperVal + hashVal + midVal;\n`,
+      );
+      writeFileSync(join(tmpDir, "src", "loader.ts"), `export async function load() { return import("./dyn-spec"); }\n`);
+      writeFileSync(join(tmpDir, "src", "helper-test.ts"), `export const helperVal = 1;\n`);
+      writeFileSync(join(tmpDir, "src", "hash-helper-test.ts"), `export const hashVal = 10;\n`);
+      writeFileSync(join(tmpDir, "src", "mid-test.ts"), `import { leafVal } from "./leaf-test";\nexport const midVal = leafVal;\n`);
+      writeFileSync(join(tmpDir, "src", "leaf-test.ts"), `export const leafVal = 20;\n`);
+      writeFileSync(join(tmpDir, "src", "dyn-spec.ts"), `export const dynVal = 2;\n`);
+      writeFileSync(join(tmpDir, "src", "entry-test.ts"), `export const entryVal = 3;\n`);
+      writeFileSync(join(tmpDir, "test", "sub", "only-test-helper-test.ts"), `export const th = 5;\n`);
+      writeFileSync(join(tmpDir, "test", "sub", "util-tests.ts"), `import { th } from "./only-test-helper-test";\nexport function runTest() { return th; }\n`);
+      writeFileSync(join(tmpDir, "src", "calc_test.ts"), `export function runCalc() { return 2; }\n`);
+      writeFileSync(join(tmpDir, "src", "test-runner", "index.ts"), `export function run() { return 1; }\n`);
+      writeFileSync(join(tmpDir, "src", "testing", "helpers.ts"), `export function mk() { return 1; }\n`);
+      writeFileSync(
+        join(tmpDir, "package.json"),
+        JSON.stringify({
+          name: "pkg",
+          exports: { "./entry": "./dist/entry-test.js" },
+          imports: { "#helper": "./src/hash-helper-test.ts" },
+        }),
+      );
+
+      const repoTsFiles = [
+        "src/app.ts",
+        "src/loader.ts",
+        "src/helper-test.ts",
+        "src/hash-helper-test.ts",
+        "src/mid-test.ts",
+        "src/leaf-test.ts",
+        "src/dyn-spec.ts",
+        "src/entry-test.ts",
+        "test/sub/only-test-helper-test.ts",
+        "test/sub/util-tests.ts",
+        "src/calc_test.ts",
+        "src/test-runner/index.ts",
+        "src/testing/helpers.ts",
+      ];
+      const changed = [
+        { status: "M", beforePath: "test/sub/util-tests.ts", afterPath: "test/sub/util-tests.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "test/sub/only-test-helper-test.ts", afterPath: "test/sub/only-test-helper-test.ts", beforeText: "", afterText: "" },
+        { status: "A", beforePath: "src/calc_test.ts", afterPath: "src/calc_test.ts", beforeText: null, afterText: "" },
+        { status: "M", beforePath: "src/test-runner/index.ts", afterPath: "src/test-runner/index.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/testing/helpers.ts", afterPath: "src/testing/helpers.ts", beforeText: "", afterText: "" },
+        { status: "R", beforePath: "src/prod.ts", afterPath: "src/prod.test.ts", beforeText: "", afterText: "" },
+        { status: "R", beforePath: "src/a_test.ts", afterPath: "src/a.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/helper-test.ts", afterPath: "src/helper-test.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/hash-helper-test.ts", afterPath: "src/hash-helper-test.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/leaf-test.ts", afterPath: "src/leaf-test.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/dyn-spec.ts", afterPath: "src/dyn-spec.ts", beforeText: "", afterText: "" },
+        { status: "M", beforePath: "src/entry-test.ts", afterPath: "src/entry-test.ts", beforeText: "", afterText: "" },
+      ];
+      const kept = filterAuditableChangedFiles(changed, tmpDir, { repoTsFiles });
+      const keptAfter = kept.map((f) => f.afterPath);
+      assert.equal(keptAfter.includes("test/sub/util-tests.ts"), false, "unimported -tests.ts should be skipped");
+      assert.equal(keptAfter.includes("test/sub/only-test-helper-test.ts"), false, "test-only transitive helper should be skipped");
+      assert.equal(keptAfter.includes("src/calc_test.ts"), false, "unimported _test.ts should be skipped");
+      assert.equal(keptAfter.includes("src/test-runner/index.ts"), true, "src/test-runner/ must NOT be skipped");
+      assert.equal(keptAfter.includes("src/testing/helpers.ts"), true, "src/testing/ must NOT be skipped");
+      assert.equal(keptAfter.includes("src/prod.test.ts"), true, "prod->test rename must NOT be skipped");
+      assert.equal(keptAfter.includes("src/a.ts"), true, "test->prod rename must NOT be skipped");
+      assert.equal(keptAfter.includes("src/helper-test.ts"), true, "statically imported test helper must NOT be skipped");
+      assert.equal(keptAfter.includes("src/hash-helper-test.ts"), true, "package.json #imports test helper must NOT be skipped");
+      assert.equal(keptAfter.includes("src/leaf-test.ts"), true, "transitively production-imported test helper (app -> mid-test -> leaf-test) must NOT be skipped");
+      assert.equal(keptAfter.includes("src/dyn-spec.ts"), true, "dynamically imported test helper must NOT be skipped");
+      assert.equal(keptAfter.includes("src/entry-test.ts"), true, "package.json exported test file must NOT be skipped");
+
+      // Malformed package.json must fail closed and keep test files audited.
+      writeFileSync(join(tmpDir, "package.json"), "{ invalid json");
+      const keptMalformed = filterAuditableChangedFiles(
+        [{ status: "M", beforePath: "test/sub/util-tests.ts", afterPath: "test/sub/util-tests.ts", beforeText: "", afterText: "" }],
+        tmpDir,
+        { repoTsFiles },
+      );
+      assert.equal(keptMalformed.length, 1, "malformed package.json must fail closed");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- E2E Wave 4A: test-file suffix filtering + unused node:fs/promises fuzzer isolation + prod test-runner guard ----
+  writeRel(
+    "src/w4a-calc.ts",
+    `import fs from "node:fs/promises";
+
+export async function saveResult(path: string, text: string): Promise<void> {
+  await fs.writeFile(path, text, "utf8");
+}
+
+export function computeSum(x: number): number {
+  return x + x;
+}
+`,
+  );
+  writeRel(
+    "test/w4a-calc-tests.ts",
+    `export function checkSum(x: number): boolean {
+  return x >= 0;
+}
+`,
+  );
+  writeRel(
+    "src/test-runner/w4a-run.ts",
+    `export function runScore(n: number): number {
+  return n + 1;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "w4a base");
+  const w4aBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/w4a-calc.ts",
+    `import fs from "node:fs/promises";
+
+export async function saveResult(path: string, text: string): Promise<void> {
+  await fs.writeFile(path, text, "utf8");
+}
+
+export function computeSum(x: number): number {
+  return x * 2;
+}
+`,
+  );
+  writeRel(
+    "test/w4a-calc-tests.ts",
+    `export function checkSum(x: number): boolean {
+  return x > -100 && Date.now() > 0;
+}
+`,
+  );
+  writeRel(
+    "src/w4a-calc_test.ts",
+    `export function extraAssertion(): number {
+  return Math.random();
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "w4a clean refactor with test edits");
+  const w4aClean = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/test-runner/w4a-run.ts",
+    `export function runScore(n: number): number {
+  return n + 2;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "w4a bug in src/test-runner");
+  const w4aRunnerBug = git("rev-parse", "HEAD");
+
+  await test("e2e: Wave 4A skips unimported -tests.ts/_test.ts, isolates unused fs import in fuzzer, and catches bugs in src/test-runner/", () => {
+    const clean = runDiff([`${w4aBase}..${w4aClean}`, "--strict", "--json"]);
+    assert.equal(clean.status, 0, `expected exit 0 under --strict, got ${clean.status}\n${clean.stdout}\n${clean.stderr}`);
+    const cleanReport = JSON.parse(clean.stdout);
+    assert.equal(cleanReport.counts.semanticChange, 0);
+    assert.equal(cleanReport.counts.unverified, 0);
+    assert.equal(cleanReport.counts.proven, 1);
+    const sumEntry = cleanReport.entries.find((e) => e.displayName === "computeSum");
+    assert.ok(sumEntry && sumEntry.verdict === "proven" && sumEntry.customAxioms === 0);
+    assert.equal(sumEntry.fuzz.status, "passed", `expected JS fuzz passed with unused fs import isolated, got ${JSON.stringify(sumEntry.fuzz)}`);
+
+    const bug = runDiff([`${w4aClean}..${w4aRunnerBug}`, "--strict", "--json"]);
+    assert.equal(bug.status, 2, `expected exit 2 for bug in src/test-runner/, got ${bug.status}\n${bug.stdout}`);
+    const bugReport = JSON.parse(bug.stdout);
+    assert.ok(bugReport.counts.semanticChange >= 1, "expected bug in src/test-runner/w4a-run.ts to be flagged semantic-change");
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

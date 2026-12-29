@@ -6,10 +6,10 @@
 // bare specifiers) and executes the real code — for inference (see
 // inferlib.ts) and for counterexample evaluation. Resolution/execution
 // failure is a loud LibraryLoadError, never a guessed semantics.
-import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
 import { resolveTsConfigPathTargets } from "./resolve-types.js";
@@ -63,19 +63,33 @@ function isValidSubpath(subpath: string): boolean {
   return subpath.split("/").every(isSafePathSegment);
 }
 
-function isPathContainedIn(rootDir: string, candidatePath: string): boolean {
-  let rootReal: string;
-  let candReal: string;
-  try {
-    rootReal = realpathSync(rootDir);
-  } catch {
-    rootReal = resolve(rootDir);
+function resolveRealPathWithMissingTail(p: string): string | null {
+  const abs = resolve(p);
+  const tail: string[] = [];
+  let cur = abs;
+  for (;;) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length > 0 ? join(real, ...tail.reverse()) : real;
+    } catch {
+      // Fail closed on dangling symlinks rather than pretending they stay in-root.
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return null;
+      } catch {
+        // Path segment genuinely does not exist; walk up to nearest existing ancestor.
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      tail.push(basename(cur));
+      cur = parent;
+    }
   }
-  try {
-    candReal = realpathSync(candidatePath);
-  } catch {
-    candReal = resolve(candidatePath);
-  }
+}
+
+export function isPathContainedIn(rootDir: string, candidatePath: string): boolean {
+  const rootReal = resolveRealPathWithMissingTail(rootDir);
+  const candReal = resolveRealPathWithMissingTail(candidatePath);
+  if (rootReal === null || candReal === null) return false;
   const rel = relative(rootReal, candReal);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
@@ -333,6 +347,190 @@ function nodeModulesPackage(name: string, fromDir: string, subpath = ""): Resolv
   return undefined;
 }
 
+export type ResolvedPackageImport =
+  | { kind: "file"; pkgDir: string; entryFile: string; isExternalPkg: boolean }
+  | { kind: "builtin"; spec: string };
+
+export interface PackageImportResolveOptions {
+  /** When loading from inside an installed package, never walk above `pkgRoot`
+   *  for `package.json` and enforce containment inside `pkgRoot`. */
+  pkgRoot?: string;
+  /** Optional custom reader for `package.json` (used for virtual git-ref local modules). */
+  readFile?: (absPath: string) => string | null;
+  /** Optional custom file resolver for `./...` targets inside the local package. */
+  resolveLocal?: (absBase: string) => string | undefined;
+}
+
+function pickPackageImportTarget(
+  value: unknown,
+  pkgDir: string,
+  wildcardMatch: string | undefined,
+  opts?: PackageImportResolveOptions,
+): ResolvedPackageImport | undefined {
+  if (value == null) return undefined;
+  if (typeof value === "string") {
+    const rel = wildcardMatch !== undefined ? value.replace(/\*/g, wildcardMatch) : value;
+    if (!rel || isDeclFile(rel)) return undefined;
+    if (rel.startsWith("./")) {
+      const base = resolve(pkgDir, rel);
+      if (!isPathContainedIn(pkgDir, base)) {
+        throw new LibraryLoadError(
+          `blocked package import target '${rel}' escaping package root '${pkgDir}'`,
+        );
+      }
+      if (opts?.pkgRoot && !isPathContainedIn(opts.pkgRoot, base)) {
+        throw new LibraryLoadError(
+          `blocked package import target '${rel}' escaping package root '${opts.pkgRoot}'`,
+        );
+      }
+      const hit = opts?.resolveLocal ? opts.resolveLocal(base) : resolveFileCandidate(base);
+      if (!hit) return undefined;
+      if (!isPathContainedIn(pkgDir, hit)) {
+        throw new LibraryLoadError(
+          `blocked package import target '${rel}' escaping package root '${pkgDir}'`,
+        );
+      }
+      if (opts?.pkgRoot && !isPathContainedIn(opts.pkgRoot, hit)) {
+        throw new LibraryLoadError(
+          `blocked package import target '${rel}' escaping package root '${opts.pkgRoot}'`,
+        );
+      }
+      return { kind: "file", pkgDir, entryFile: hit, isExternalPkg: Boolean(opts?.pkgRoot) };
+    }
+    if (rel.startsWith("/") || rel.startsWith("..") || rel.startsWith("#")) {
+      throw new LibraryLoadError(`blocked invalid package import target '${rel}' in '${pkgDir}'`);
+    }
+    if (rel.startsWith("node:") || isBuiltin(rel)) {
+      if (!isSafeNodeBuiltin(rel)) {
+        throw new LibraryLoadError(`blocked unsafe Node builtin '${rel}'`);
+      }
+      return { kind: "builtin", spec: normalizeBuiltinSpecifier(rel) };
+    }
+    const resolved = resolveLibrary(rel, pkgDir);
+    return { kind: "file", pkgDir: resolved.pkgDir, entryFile: resolved.entryFile, isExternalPkg: true };
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = pickPackageImportTarget(item, pkgDir, wildcardMatch, opts);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    for (const cond of EXPORT_CONDITION_PRIORITY) {
+      if (Object.prototype.hasOwnProperty.call(obj, cond)) {
+        const sub = obj[cond];
+        if (sub === null) {
+          throw new LibraryLoadError(
+            `package import condition '${cond}' in '${pkgDir}' is explicitly blocked (null)`,
+          );
+        }
+        const hit = pickPackageImportTarget(sub, pkgDir, wildcardMatch, opts);
+        if (hit) return hit;
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Resolve a Node.js package-private `#...` subpath import against the nearest
+ *  enclosing `package.json`'s `"imports"` field (supporting conditions, `*` wildcards,
+ *  bare package/safe-builtin targets, and strict package-root containment). */
+export function resolvePackageImports(
+  spec: string,
+  fromDir: string,
+  opts?: PackageImportResolveOptions,
+): ResolvedPackageImport {
+  if (
+    !spec.startsWith("#") ||
+    spec.length <= 1 ||
+    spec.startsWith("#/") ||
+    !isValidSubpath(spec.slice(1))
+  ) {
+    throw new LibraryLoadError(`invalid package import specifier '${spec}'`);
+  }
+
+  let dir = resolve(fromDir);
+  let pkgDir: string | undefined;
+  let pkgText: string | null = null;
+  for (;;) {
+    if (opts?.pkgRoot && !isPathContainedIn(opts.pkgRoot, dir)) break;
+    const pjPath = join(dir, "package.json");
+    if (opts?.readFile) {
+      const txt = opts.readFile(pjPath);
+      if (txt !== null) {
+        pkgDir = dir;
+        pkgText = txt;
+        break;
+      }
+    } else if (isFile(pjPath)) {
+      try {
+        pkgDir = dir;
+        pkgText = readFileSync(pjPath, "utf8");
+      } catch {
+        pkgDir = undefined;
+        pkgText = null;
+      }
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  if (!pkgDir || pkgText === null) {
+    throw new LibraryLoadError(`cannot resolve package import '${spec}': no enclosing package.json from '${fromDir}'`);
+  }
+  let pj: Record<string, unknown>;
+  try {
+    pj = JSON.parse(pkgText) as Record<string, unknown>;
+  } catch {
+    throw new LibraryLoadError(`cannot resolve package import '${spec}': invalid package.json in '${pkgDir}'`);
+  }
+  const importsField = pj.imports;
+  if (!importsField || typeof importsField !== "object" || Array.isArray(importsField)) {
+    throw new LibraryLoadError(`cannot resolve package import '${spec}': no 'imports' map in '${join(pkgDir, "package.json")}'`);
+  }
+  const map = importsField as Record<string, unknown>;
+
+  if (Object.prototype.hasOwnProperty.call(map, spec)) {
+    if (map[spec] === null) {
+      throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' is explicitly blocked`);
+    }
+    const hit = pickPackageImportTarget(map[spec], pkgDir, undefined, opts);
+    if (hit) return hit;
+    throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' did not resolve to a loadable target`);
+  }
+
+  const patternMatches: Array<{ prefixLen: number; suffixLen: number; target: unknown; matched: string }> = [];
+  for (const pattern of Object.keys(map)) {
+    if (!pattern.startsWith("#")) continue;
+    const star = pattern.indexOf("*");
+    if (star < 0 || pattern.indexOf("*", star + 1) >= 0) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (spec.length >= prefix.length + suffix.length && spec.startsWith(prefix) && spec.endsWith(suffix)) {
+      const matched = spec.slice(prefix.length, spec.length - suffix.length);
+      if (!isValidSubpath(matched)) continue;
+      patternMatches.push({ prefixLen: prefix.length, suffixLen: suffix.length, target: map[pattern], matched });
+    }
+  }
+  patternMatches.sort((a, b) => b.prefixLen - a.prefixLen || b.suffixLen - a.suffixLen);
+  if (patternMatches.length > 0) {
+    // Per Node.js PACKAGE_IMPORTS_EXPORTS_RESOLVE spec, only the single highest-specificity
+    // matching `*` pattern applies; never fall back to less-specific patterns on null/failure.
+    const best = patternMatches[0]!;
+    if (best.target === null) {
+      throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' is explicitly blocked`);
+    }
+    const hit = pickPackageImportTarget(best.target, pkgDir, best.matched, opts);
+    if (hit) return hit;
+    throw new LibraryLoadError(`package import '${spec}' in '${pkgDir}' did not resolve to a loadable target`);
+  }
+  throw new LibraryLoadError(`cannot resolve package import '${spec}' in '${pkgDir}'`);
+}
+
 export function resolveLibrary(spec: string, fromDir: string): ResolvedPackage {
   const fail = (hint: string): never => {
     throw new LibraryLoadError(
@@ -365,6 +563,667 @@ export function resolveLibrary(spec: string, fromDir: string): ResolvedPackage {
 // resolveLibrary; node builtins delegate to the real require.
 // ---------------------------------------------------------------------------
 
+const CJS_WRAPPER_PARAM_NAMES = new Set(["require", "__filename", "__dirname", "module", "exports"]);
+
+function collectBindingIdentifiers(b: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(b)) out.add(b.text);
+  else if (ts.isObjectBindingPattern(b)) {
+    for (const el of b.elements) collectBindingIdentifiers(el.name, out);
+  } else if (ts.isArrayBindingPattern(b)) {
+    for (const el of b.elements) {
+      if (ts.isBindingElement(el)) collectBindingIdentifiers(el.name, out);
+    }
+  }
+}
+
+function isSourceFileEsm(sf: ts.SourceFile, absPath: string): boolean {
+  if (/\.(?:mjs|mts)$/i.test(absPath)) return true;
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) ||
+      ts.isExportDeclaration(stmt) ||
+      ts.isExportAssignment(stmt)
+    ) {
+      return true;
+    }
+    if (
+      ts.canHaveModifiers(stmt) &&
+      ts.getModifiers(stmt)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Rename top-level bindings that collide with CJS wrapper parameters (`require`,
+ *  `__filename`, `__dirname`, `module`, `exports` — e.g. ESM `const require = createRequire(import.meta.url)`)
+ *  to fresh hygienic identifiers BEFORE TypeScript emits CommonJS `require(...)` / `exports`
+ *  so `new Function("exports", "require", ...)` never throws `SyntaxError: Identifier 'require' has already been declared`
+ *  and hoisted ESM `function require()` never clobbers the CJS loader. */
+function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.TransformerFactory<ts.SourceFile> {
+  return (context) => (sf) => {
+    const isEsm = isSourceFileEsm(sf, absPath);
+    const colliding = new Set<string>();
+
+    const checkName = (n: string): void => {
+      if (CJS_WRAPPER_PARAM_NAMES.has(n)) colliding.add(n);
+    };
+
+    const collectModuleScopeHoistedVars = (node: ts.Node, out: Set<string>): void => {
+      if (
+        ts.isFunctionLike(node) ||
+        ts.isClassDeclaration(node) ||
+        ts.isClassExpression(node) ||
+        ts.isClassStaticBlockDeclaration(node)
+      ) {
+        return;
+      }
+      if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+        for (const d of node.declarations) collectBindingIdentifiers(d.name, out);
+      }
+      ts.forEachChild(node, (c) => collectModuleScopeHoistedVars(c, out));
+    };
+
+    for (const stmt of sf.statements) {
+      if (ts.isVariableStatement(stmt)) {
+        const isBlockScoped = (stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0;
+        if (isBlockScoped || isEsm) {
+          const ids = new Set<string>();
+          for (const d of stmt.declarationList.declarations) collectBindingIdentifiers(d.name, ids);
+          for (const id of ids) checkName(id);
+        }
+      } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+        checkName(stmt.name.text);
+      } else if (isEsm && ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+        checkName(stmt.name.text);
+      } else if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+        if (stmt.importClause.name) checkName(stmt.importClause.name.text);
+        const nb = stmt.importClause.namedBindings;
+        if (nb && ts.isNamespaceImport(nb)) checkName(nb.name.text);
+        else if (nb && ts.isNamedImports(nb)) {
+          for (const el of nb.elements) {
+            if (!el.isTypeOnly) checkName(el.name.text);
+          }
+        }
+      } else if (ts.isImportEqualsDeclaration(stmt) && !stmt.isTypeOnly) {
+        checkName(stmt.name.text);
+      } else if (isEsm) {
+        const hoisted = new Set<string>();
+        collectModuleScopeHoistedVars(stmt, hoisted);
+        for (const id of hoisted) checkName(id);
+      }
+    }
+
+    if (colliding.size === 0) return sf;
+
+    const allIds = new Set<string>();
+    const gatherIds = (n: ts.Node): void => {
+      if (ts.isIdentifier(n)) allIds.add(n.text);
+      ts.forEachChild(n, gatherIds);
+    };
+    gatherIds(sf);
+
+    const renames = new Map<string, string>();
+    for (const name of colliding) {
+      let cand = `__reproof_esm_${name}`;
+      let idx = 1;
+      while (allIds.has(cand)) cand = `__reproof_esm_${name}_${idx++}`;
+      allIds.add(cand);
+      renames.set(name, cand);
+    }
+
+    const f = context.factory;
+    const shadowed: Set<string>[] = [];
+    const activeRename = (name: string): string | undefined => {
+      const target = renames.get(name);
+      if (!target) return undefined;
+      for (let i = shadowed.length - 1; i >= 0; i--) {
+        if (shadowed[i]!.has(name)) return undefined;
+      }
+      return target;
+    };
+
+    const collectDirectBlockDecls = (stmts: readonly ts.Statement[], out: Set<string>): void => {
+      for (const st of stmts) {
+        if (ts.isVariableStatement(st) && (st.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0) {
+          for (const d of st.declarationList.declarations) collectBindingIdentifiers(d.name, out);
+        } else if (ts.isFunctionDeclaration(st) && st.name) {
+          out.add(st.name.text);
+        } else if (ts.isClassDeclaration(st) && st.name) {
+          out.add(st.name.text);
+        }
+      }
+    };
+
+    const collectFnBodyHoistedVars = (node: ts.Node, out: Set<string>): void => {
+      if (
+        ts.isFunctionLike(node) ||
+        ts.isClassDeclaration(node) ||
+        ts.isClassExpression(node) ||
+        ts.isClassStaticBlockDeclaration(node)
+      ) {
+        return;
+      }
+      if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+        for (const d of node.declarations) collectBindingIdentifiers(d.name, out);
+      }
+      ts.forEachChild(node, (c) => collectFnBodyHoistedVars(c, out));
+    };
+
+    const renameBindingName = (b: ts.BindingName): ts.BindingName => {
+      if (ts.isIdentifier(b)) {
+        const rn = activeRename(b.text);
+        return rn ? f.createIdentifier(rn) : b;
+      }
+      if (ts.isObjectBindingPattern(b)) {
+        return f.updateObjectBindingPattern(
+          b,
+          b.elements.map((el) => {
+            const propName =
+              el.propertyName && ts.isComputedPropertyName(el.propertyName)
+                ? f.updateComputedPropertyName(
+                    el.propertyName,
+                    ts.visitNode(el.propertyName.expression, visit) as ts.Expression,
+                  )
+                : el.propertyName;
+            const init = el.initializer
+              ? (ts.visitNode(el.initializer, visit) as ts.Expression)
+              : undefined;
+            if (!el.propertyName && ts.isIdentifier(el.name)) {
+              const rn = activeRename(el.name.text);
+              if (rn) {
+                return f.updateBindingElement(el, el.dotDotDotToken, el.name, f.createIdentifier(rn), init);
+              }
+            }
+            return f.updateBindingElement(el, el.dotDotDotToken, propName, renameBindingName(el.name), init);
+          }),
+        );
+      }
+      return f.updateArrayBindingPattern(
+        b,
+        b.elements.map((el) => {
+          if (!ts.isBindingElement(el)) return el;
+          const init = el.initializer
+            ? (ts.visitNode(el.initializer, visit) as ts.Expression)
+            : undefined;
+          return f.updateBindingElement(el, el.dotDotDotToken, el.propertyName, renameBindingName(el.name), init);
+        }),
+      );
+    };
+
+    const visitShadowedBindingName = (b: ts.BindingName): ts.BindingName => {
+      if (ts.isIdentifier(b)) return b;
+      if (ts.isObjectBindingPattern(b)) {
+        return f.updateObjectBindingPattern(
+          b,
+          b.elements.map((el) => {
+            const propName =
+              el.propertyName && ts.isComputedPropertyName(el.propertyName)
+                ? f.updateComputedPropertyName(
+                    el.propertyName,
+                    ts.visitNode(el.propertyName.expression, visit) as ts.Expression,
+                  )
+                : el.propertyName;
+            const init = el.initializer
+              ? (ts.visitNode(el.initializer, visit) as ts.Expression)
+              : undefined;
+            return f.updateBindingElement(
+              el,
+              el.dotDotDotToken,
+              propName,
+              visitShadowedBindingName(el.name),
+              init,
+            );
+          }),
+        );
+      }
+      return f.updateArrayBindingPattern(
+        b,
+        b.elements.map((el) => {
+          if (!ts.isBindingElement(el)) return el;
+          const init = el.initializer
+            ? (ts.visitNode(el.initializer, visit) as ts.Expression)
+            : undefined;
+          return f.updateBindingElement(
+            el,
+            el.dotDotDotToken,
+            el.propertyName,
+            visitShadowedBindingName(el.name),
+            init,
+          );
+        }),
+      );
+    };
+
+    let fnDepth = 0;
+
+    const visitClassNode = <T extends ts.ClassDeclaration | ts.ClassExpression>(
+      node: T,
+      shadowOwnName: boolean,
+    ): T => {
+      const cShadow = new Set<string>();
+      if (shadowOwnName && node.name) cShadow.add(node.name.text);
+      shadowed.push(cShadow);
+      fnDepth += 1;
+      try {
+        const visitMember = (m: ts.ClassElement): ts.ClassElement => {
+          if (ts.isPropertyDeclaration(m)) {
+            const mName = ts.isComputedPropertyName(m.name)
+              ? f.updateComputedPropertyName(m.name, ts.visitNode(m.name.expression, visit) as ts.Expression)
+              : m.name;
+            const init = m.initializer ? (ts.visitNode(m.initializer, visit) as ts.Expression) : undefined;
+            return f.updatePropertyDeclaration(m, m.modifiers, mName, m.questionToken ?? m.exclamationToken, m.type, init);
+          }
+          return ts.visitNode(m, visit) as ts.ClassElement;
+        };
+        const newHeritage = node.heritageClauses
+          ? node.heritageClauses.map((hc) => ts.visitNode(hc, visit) as ts.HeritageClause)
+          : undefined;
+        const newMembers = node.members.map(visitMember);
+        return (
+          ts.isClassDeclaration(node)
+            ? f.updateClassDeclaration(node, node.modifiers, node.name, node.typeParameters, newHeritage, newMembers)
+            : f.updateClassExpression(node, node.modifiers, node.name, node.typeParameters, newHeritage, newMembers)
+        ) as T;
+      } finally {
+        fnDepth -= 1;
+        shadowed.pop();
+      }
+    };
+
+    const visit = (node: ts.Node): ts.Node => {
+      if (ts.isExpressionWithTypeArguments(node)) {
+        return f.updateExpressionWithTypeArguments(
+          node,
+          ts.visitNode(node.expression, visit) as ts.LeftHandSideExpression,
+          node.typeArguments,
+        );
+      }
+      if (
+        ts.isTypeNode(node) ||
+        ts.isTypeAliasDeclaration(node) ||
+        ts.isInterfaceDeclaration(node) ||
+        ts.isTypeParameterDeclaration(node)
+      ) {
+        return node;
+      }
+      if (ts.isIdentifier(node)) {
+        const rn = activeRename(node.text);
+        return rn ? f.createIdentifier(rn) : node;
+      }
+      if (ts.isPropertyAccessExpression(node)) {
+        return f.updatePropertyAccessExpression(
+          node,
+          ts.visitNode(node.expression, visit) as ts.Expression,
+          node.name,
+        );
+      }
+      if (ts.isPropertyAssignment(node)) {
+        const name = ts.isComputedPropertyName(node.name)
+          ? f.updateComputedPropertyName(node.name, ts.visitNode(node.name.expression, visit) as ts.Expression)
+          : node.name;
+        return f.updatePropertyAssignment(node, name, ts.visitNode(node.initializer, visit) as ts.Expression);
+      }
+      if (ts.isShorthandPropertyAssignment(node)) {
+        const rn = activeRename(node.name.text);
+        if (rn) {
+          const val = node.objectAssignmentInitializer
+            ? f.createBinaryExpression(
+                f.createIdentifier(rn),
+                ts.SyntaxKind.EqualsToken,
+                ts.visitNode(node.objectAssignmentInitializer, visit) as ts.Expression,
+              )
+            : f.createIdentifier(rn);
+          return f.createPropertyAssignment(node.name, val);
+        }
+        return ts.visitEachChild(node, visit, context);
+      }
+      if (ts.isLabeledStatement(node)) {
+        return f.updateLabeledStatement(node, node.label, ts.visitNode(node.statement, visit) as ts.Statement);
+      }
+      if (ts.isBreakOrContinueStatement(node)) {
+        return node;
+      }
+      if (
+        ts.isFunctionDeclaration(node) ||
+        ts.isFunctionExpression(node) ||
+        ts.isArrowFunction(node) ||
+        ts.isMethodDeclaration(node) ||
+        ts.isGetAccessorDeclaration(node) ||
+        ts.isSetAccessorDeclaration(node) ||
+        ts.isConstructorDeclaration(node)
+      ) {
+        const computedName =
+          (ts.isMethodDeclaration(node) ||
+            ts.isGetAccessorDeclaration(node) ||
+            ts.isSetAccessorDeclaration(node)) &&
+          ts.isComputedPropertyName(node.name)
+            ? f.updateComputedPropertyName(node.name, ts.visitNode(node.name.expression, visit) as ts.Expression)
+            : undefined;
+        const paramShadow = new Set<string>();
+        if (ts.isFunctionExpression(node) && node.name) paramShadow.add(node.name.text);
+        shadowed.push(paramShadow);
+        fnDepth += 1;
+        try {
+          const newParams = node.parameters.map((p) => {
+            const newName = visitShadowedBindingName(p.name);
+            const newInit = p.initializer ? (ts.visitNode(p.initializer, visit) as ts.Expression) : undefined;
+            collectBindingIdentifiers(p.name, paramShadow);
+            if (newName === p.name && newInit === p.initializer) return p;
+            return f.updateParameterDeclaration(
+              p,
+              p.modifiers,
+              p.dotDotDotToken,
+              newName,
+              p.questionToken,
+              p.type,
+              newInit,
+            );
+          });
+          const bodyShadow = new Set<string>();
+          if (node.body) {
+            collectFnBodyHoistedVars(node.body, bodyShadow);
+            if (ts.isBlock(node.body)) collectDirectBlockDecls(node.body.statements, bodyShadow);
+          }
+          shadowed.push(bodyShadow);
+          let newBody = node.body;
+          try {
+            if (node.body) {
+              newBody = ts.isBlock(node.body)
+                ? f.updateBlock(
+                    node.body,
+                    node.body.statements.map((st) => ts.visitNode(st, visit) as ts.Statement),
+                  )
+                : (ts.visitNode(node.body, visit) as ts.ConciseBody);
+            }
+          } finally {
+            shadowed.pop();
+          }
+          if (ts.isArrowFunction(node)) {
+            return f.updateArrowFunction(node, node.modifiers, node.typeParameters, newParams, node.type, node.equalsGreaterThanToken, newBody as ts.ConciseBody);
+          }
+          if (ts.isFunctionExpression(node)) {
+            return f.updateFunctionExpression(node, node.modifiers, node.asteriskToken, node.name, node.typeParameters, newParams, node.type, newBody as ts.Block);
+          }
+          if (ts.isFunctionDeclaration(node)) {
+            return f.updateFunctionDeclaration(node, node.modifiers, node.asteriskToken, node.name, node.typeParameters, newParams, node.type, newBody as ts.Block | undefined);
+          }
+          if (ts.isMethodDeclaration(node)) {
+            return f.updateMethodDeclaration(node, node.modifiers, node.asteriskToken, computedName ?? node.name, node.questionToken, node.typeParameters, newParams, node.type, newBody as ts.Block | undefined);
+          }
+          if (ts.isGetAccessorDeclaration(node)) {
+            return f.updateGetAccessorDeclaration(node, node.modifiers, computedName ?? node.name, newParams, node.type, newBody as ts.Block | undefined);
+          }
+          if (ts.isSetAccessorDeclaration(node)) {
+            return f.updateSetAccessorDeclaration(node, node.modifiers, computedName ?? node.name, newParams, newBody as ts.Block | undefined);
+          }
+          if (ts.isConstructorDeclaration(node)) {
+            return f.updateConstructorDeclaration(node, node.modifiers, newParams, newBody as ts.Block | undefined);
+          }
+          return node;
+        } finally {
+          fnDepth -= 1;
+          shadowed.pop();
+        }
+      }
+      if (ts.isBlock(node)) {
+        const bShadow = new Set<string>();
+        collectDirectBlockDecls(node.statements, bShadow);
+        shadowed.push(bShadow);
+        try {
+          return f.updateBlock(
+            node,
+            node.statements.map((st) => ts.visitNode(st, visit) as ts.Statement),
+          );
+        } finally {
+          shadowed.pop();
+        }
+      }
+      if (ts.isCaseBlock(node)) {
+        const cShadow = new Set<string>();
+        for (const cl of node.clauses) collectDirectBlockDecls(cl.statements, cShadow);
+        shadowed.push(cShadow);
+        try {
+          return f.updateCaseBlock(
+            node,
+            node.clauses.map((cl) => ts.visitNode(cl, visit) as ts.CaseOrDefaultClause),
+          );
+        } finally {
+          shadowed.pop();
+        }
+      }
+      if (ts.isCatchClause(node)) {
+        const cShadow = new Set<string>();
+        if (node.variableDeclaration) collectBindingIdentifiers(node.variableDeclaration.name, cShadow);
+        shadowed.push(cShadow);
+        try {
+          const newVarDecl = node.variableDeclaration
+            ? f.updateVariableDeclaration(
+                node.variableDeclaration,
+                visitShadowedBindingName(node.variableDeclaration.name),
+                node.variableDeclaration.exclamationToken,
+                node.variableDeclaration.type,
+                node.variableDeclaration.initializer
+                  ? (ts.visitNode(node.variableDeclaration.initializer, visit) as ts.Expression)
+                  : undefined,
+              )
+            : undefined;
+          return f.updateCatchClause(
+            node,
+            newVarDecl,
+            ts.visitNode(node.block, visit) as ts.Block,
+          );
+        } finally {
+          shadowed.pop();
+        }
+      }
+      if (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+        const lShadow = new Set<string>();
+        if (node.initializer && ts.isVariableDeclarationList(node.initializer) && (node.initializer.flags & ts.NodeFlags.BlockScoped) !== 0) {
+          for (const d of node.initializer.declarations) collectBindingIdentifiers(d.name, lShadow);
+        }
+        shadowed.push(lShadow);
+        try {
+          return ts.visitEachChild(node, visit, context);
+        } finally {
+          shadowed.pop();
+        }
+      }
+      if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+        return visitClassNode(node, true);
+      }
+      if (ts.isVariableDeclarationList(node)) {
+        const isModuleHoistedVar = isEsm && fnDepth === 0 && (node.flags & ts.NodeFlags.BlockScoped) === 0;
+        const newDecls = node.declarations.map((d) => {
+          const newInit = d.initializer ? (ts.visitNode(d.initializer, visit) as ts.Expression) : undefined;
+          const newName = isModuleHoistedVar ? renameBindingName(d.name) : visitShadowedBindingName(d.name);
+          return f.updateVariableDeclaration(d, newName, d.exclamationToken, d.type, newInit);
+        });
+        return f.updateVariableDeclarationList(node, newDecls);
+      }
+      if (ts.isVariableDeclaration(node)) {
+        const init = node.initializer ? (ts.visitNode(node.initializer, visit) as ts.Expression) : undefined;
+        return f.updateVariableDeclaration(node, visitShadowedBindingName(node.name), node.exclamationToken, node.type, init);
+      }
+      return ts.visitEachChild(node, visit, context);
+    };
+
+    const stripExportModifiers = (
+      mods: readonly ts.ModifierLike[] | undefined,
+    ): { rest: ts.ModifierLike[] | undefined; hasExport: boolean; hasDefault: boolean } => {
+      if (!mods) return { rest: undefined, hasExport: false, hasDefault: false };
+      let hasExport = false;
+      let hasDefault = false;
+      const kept: ts.ModifierLike[] = [];
+      for (const m of mods) {
+        if (m.kind === ts.SyntaxKind.ExportKeyword) hasExport = true;
+        else if (m.kind === ts.SyntaxKind.DefaultKeyword) hasDefault = true;
+        else kept.push(m);
+      }
+      return { rest: kept.length > 0 ? kept : undefined, hasExport, hasDefault };
+    };
+
+    const extraExports: ts.Statement[] = [];
+    const newStmts: ts.Statement[] = [];
+
+    for (const stmt of sf.statements) {
+      if (ts.isVariableStatement(stmt) && ((stmt.declarationList.flags & ts.NodeFlags.BlockScoped) !== 0 || isEsm)) {
+        const ids = new Set<string>();
+        for (const d of stmt.declarationList.declarations) collectBindingIdentifiers(d.name, ids);
+        const hits = [...ids].filter((id) => renames.has(id));
+        const newDecls = stmt.declarationList.declarations.map((d) => {
+          const newInit = d.initializer ? (ts.visitNode(d.initializer, visit) as ts.Expression) : undefined;
+          return f.updateVariableDeclaration(d, renameBindingName(d.name), d.exclamationToken, d.type, newInit);
+        });
+        const newList = f.updateVariableDeclarationList(stmt.declarationList, newDecls);
+        if (hits.length > 0) {
+          const { rest, hasExport } = stripExportModifiers(stmt.modifiers);
+          newStmts.push(f.updateVariableStatement(stmt, rest, newList));
+          if (hasExport) {
+            const specs = [...ids].map((orig) => {
+              const rn = renames.get(orig);
+              return rn
+                ? f.createExportSpecifier(false, f.createIdentifier(rn), f.createIdentifier(orig))
+                : f.createExportSpecifier(false, undefined, f.createIdentifier(orig));
+            });
+            extraExports.push(f.createExportDeclaration(undefined, false, f.createNamedExports(specs)));
+          }
+        } else {
+          newStmts.push(f.updateVariableStatement(stmt, stmt.modifiers, newList));
+        }
+        continue;
+      }
+      if (isEsm && ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body && renames.has(stmt.name.text)) {
+        const orig = stmt.name.text;
+        const rn = renames.get(orig)!;
+        const { rest, hasExport, hasDefault } = stripExportModifiers(stmt.modifiers);
+        const visited = visit(stmt) as ts.FunctionDeclaration;
+        newStmts.push(
+          f.updateFunctionDeclaration(
+            visited,
+            rest,
+            visited.asteriskToken,
+            f.createIdentifier(rn),
+            visited.typeParameters,
+            visited.parameters,
+            visited.type,
+            visited.body,
+          ),
+        );
+        if (hasExport && hasDefault) {
+          extraExports.push(f.createExportAssignment(undefined, undefined, f.createIdentifier(rn)));
+        } else if (hasExport) {
+          extraExports.push(
+            f.createExportDeclaration(
+              undefined,
+              false,
+              f.createNamedExports([f.createExportSpecifier(false, f.createIdentifier(rn), f.createIdentifier(orig))]),
+            ),
+          );
+        }
+        continue;
+      }
+      if (ts.isClassDeclaration(stmt) && stmt.name && renames.has(stmt.name.text)) {
+        const orig = stmt.name.text;
+        const rn = renames.get(orig)!;
+        const { rest, hasExport, hasDefault } = stripExportModifiers(stmt.modifiers);
+        const visited = visitClassNode(stmt, false);
+        newStmts.push(
+          f.updateClassDeclaration(
+            visited,
+            rest,
+            f.createIdentifier(rn),
+            visited.typeParameters,
+            visited.heritageClauses,
+            visited.members,
+          ),
+        );
+        if (hasExport && hasDefault) {
+          extraExports.push(f.createExportAssignment(undefined, undefined, f.createIdentifier(rn)));
+        } else if (hasExport) {
+          extraExports.push(
+            f.createExportDeclaration(
+              undefined,
+              false,
+              f.createNamedExports([f.createExportSpecifier(false, f.createIdentifier(rn), f.createIdentifier(orig))]),
+            ),
+          );
+        }
+        continue;
+      }
+      if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
+        const cl = stmt.importClause;
+        const newDef = cl.name && renames.has(cl.name.text) ? f.createIdentifier(renames.get(cl.name.text)!) : cl.name;
+        let newNb = cl.namedBindings;
+        if (newNb && ts.isNamespaceImport(newNb) && renames.has(newNb.name.text)) {
+          newNb = f.updateNamespaceImport(newNb, f.createIdentifier(renames.get(newNb.name.text)!));
+        } else if (newNb && ts.isNamedImports(newNb)) {
+          newNb = f.updateNamedImports(
+            newNb,
+            newNb.elements.map((el) => {
+              if (el.isTypeOnly || !renames.has(el.name.text)) return el;
+              const rn = renames.get(el.name.text)!;
+              return f.updateImportSpecifier(el, false, el.propertyName ?? el.name, f.createIdentifier(rn));
+            }),
+          );
+        }
+        newStmts.push(
+          f.updateImportDeclaration(
+            stmt,
+            stmt.modifiers,
+            f.updateImportClause(cl, cl.isTypeOnly, newDef, newNb),
+            stmt.moduleSpecifier,
+            stmt.attributes,
+          ),
+        );
+        continue;
+      }
+      if (ts.isImportEqualsDeclaration(stmt) && !stmt.isTypeOnly && renames.has(stmt.name.text)) {
+        newStmts.push(
+          f.updateImportEqualsDeclaration(
+            stmt,
+            stmt.modifiers,
+            false,
+            f.createIdentifier(renames.get(stmt.name.text)!),
+            stmt.moduleReference,
+          ),
+        );
+        continue;
+      }
+      if (
+        ts.isExportDeclaration(stmt) &&
+        !stmt.isTypeOnly &&
+        !stmt.moduleSpecifier &&
+        stmt.exportClause &&
+        ts.isNamedExports(stmt.exportClause)
+      ) {
+        const newEls = stmt.exportClause.elements.map((el) => {
+          if (el.isTypeOnly) return el;
+          const localId = el.propertyName ?? el.name;
+          const rn = renames.get(localId.text);
+          if (!rn) return el;
+          return f.updateExportSpecifier(el, false, f.createIdentifier(rn), el.name);
+        });
+        newStmts.push(
+          f.updateExportDeclaration(
+            stmt,
+            stmt.modifiers,
+            false,
+            f.updateNamedExports(stmt.exportClause, newEls),
+            stmt.moduleSpecifier,
+            stmt.attributes,
+          ),
+        );
+        continue;
+      }
+      newStmts.push(ts.visitNode(stmt, visit) as ts.Statement);
+    }
+
+    return f.updateSourceFile(sf, [...newStmts, ...extraExports]);
+  };
+}
+
 const rewriteImportMetaTransformer: ts.TransformerFactory<ts.SourceFile> = (context) => (sf) => {
   const visit = (node: ts.Node): ts.Node => {
     if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword && node.name.text === "meta") {
@@ -376,8 +1235,9 @@ const rewriteImportMetaTransformer: ts.TransformerFactory<ts.SourceFile> = (cont
 };
 
 /** Transpile TS/ESM/CJS source to CommonJS while rewriting `import.meta` to
- *  the injected `__reproof_import_meta` binding so ESM modules can run inside
- *  CJS wrappers without SyntaxError. */
+ *  the injected `__reproof_import_meta` binding and hygienically renaming any
+ *  top-level bindings colliding with CJS wrapper parameters (`require`, `__filename`,
+ *  `__dirname`, `module`, `exports`) so ESM modules run cleanly inside CJS wrappers. */
 export function transpileToCommonJs(source: string, absPath: string): string {
   const { outputText } = ts.transpileModule(source, {
     fileName: absPath.replace(/\.[cm]js$/, ".js"),
@@ -386,7 +1246,7 @@ export function transpileToCommonJs(source: string, absPath: string): string {
       target: ts.ScriptTarget.ES2022,
       esModuleInterop: true,
     },
-    transformers: { before: [rewriteImportMetaTransformer] },
+    transformers: { before: [makeRenameCjsWrapperCollisionsTransformer(absPath), rewriteImportMetaTransformer] },
   });
   return outputText;
 }
@@ -452,6 +1312,11 @@ function makeRequire(dir: string, pkgRoot?: string): (spec: string) => unknown {
         throw new LibraryLoadError(`blocked relative import '${spec}' escaping package root '${pkgRoot}'`);
       }
       return loadModuleFile(f, pkgRoot);
+    }
+    if (spec.startsWith("#")) {
+      const hit = resolvePackageImports(spec, dir, { pkgRoot });
+      if (hit.kind === "builtin") return realRequire(hit.spec);
+      return loadModuleFile(hit.entryFile, hit.pkgDir);
     }
     if (spec.startsWith("node:") || isBuiltin(spec)) {
       if (!isSafeNodeBuiltin(spec)) {
@@ -554,10 +1419,10 @@ function findDefiningFile(pkgDir: string, name: string): string | undefined {
       return;
     }
     for (const e of entries) {
-      if (e === "node_modules" || e.startsWith(".")) continue;
+      if (e === "node_modules" || e.startsWith(".") || /^(?:__tests__|__mocks__|__fixtures__)$/i.test(e)) continue;
       const p = join(dir, e);
       if (isDir(p)) walk(p, depth + 1);
-      else if (/\.(js|mjs|ts)$/.test(e) && !e.endsWith(".d.ts") && !e.includes(".test.")) {
+      else if (/\.(js|mjs|ts)$/.test(e) && !e.endsWith(".d.ts") && !/[._-](?:test|tests|spec|specs)\.[cm]?[jt]sx?$/i.test(e)) {
         try {
           const text = readFileSync(p, "utf8");
           if (text.length > 2_000_000) continue;

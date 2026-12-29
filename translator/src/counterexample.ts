@@ -97,11 +97,13 @@ export function findCounterexample(
     entryName: entry,
     desugarMode: "always",
     readFile: beforeReadFile,
+    pruneUnusedImports: true,
   });
   const afterBundle = collectTranspiledBundle(afterText, afterFile, {
     entryName: afterEntry,
     desugarMode: "always",
     readFile: afterReadFile,
+    pruneUnusedImports: true,
   });
 
   const allowUndefined = /\bundefined\b/.test(beforeText) || /\bundefined\b/.test(afterText);
