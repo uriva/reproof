@@ -69,8 +69,9 @@ export function findLeanCwd(start: string): string {
   return searchUp(start) ?? searchUp(dirname(fileURLToPath(import.meta.url))) ?? resolve(start);
 }
 
-/** True when `before` and `after` transpile to identical JavaScript token streams
- *  (after TypeScript type & comment erasure), proving zero runtime semantic change. */
+/** True when `before` and `after` transpile to identical parsed JavaScript ASTs and
+ *  grammar-lexed leaf tokens (after TypeScript type & comment erasure), proving zero
+ *  runtime semantic change without losing regex/template whitespace or ASI structure. */
 export function erasedJsTokensEqual(
   beforeText: string,
   afterText: string,
@@ -85,18 +86,36 @@ export function erasedJsTokensEqual(
   };
   const jsA = ts.transpileModule(beforeText, { fileName: beforeName, compilerOptions }).outputText;
   const jsB = ts.transpileModule(afterText, { fileName: afterName, compilerOptions }).outputText;
-  const scanTokens = (js: string): string[] => {
-    const sc = ts.createScanner(ts.ScriptTarget.ESNext, true);
-    sc.setText(js);
+  const parseAndSerialize = (js: string, origName: string): string[] | null => {
+    const isJsx = /\.[cm]?[jt]sx$/i.test(origName);
+    const jsName = origName.replace(/\.[cm]?tsx?$/i, isJsx ? ".jsx" : ".js");
+    const sf = ts.createSourceFile(
+      jsName,
+      js,
+      ts.ScriptTarget.ESNext,
+      true,
+      isJsx ? ts.ScriptKind.JSX : ts.ScriptKind.JS,
+    );
+    const parseDiags = (sf as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics;
+    if (parseDiags && parseDiags.length > 0) return null;
     const out: string[] = [];
-    while (sc.scan() !== ts.SyntaxKind.EndOfFileToken) {
-      out.push(`${sc.getToken()}:${sc.getTokenText()}`);
-    }
+    const walk = (node: ts.Node): void => {
+      if (node.kind === ts.SyntaxKind.EndOfFileToken) return;
+      const children = node.getChildren(sf);
+      if (children.length === 0) {
+        out.push(`T:${node.kind}:${node.getText(sf)}`);
+        return;
+      }
+      out.push(`(${node.kind}`);
+      for (const ch of children) walk(ch);
+      out.push(")");
+    };
+    walk(sf);
     return out;
   };
-  const tokA = scanTokens(jsA);
-  const tokB = scanTokens(jsB);
-  if (tokA.length !== tokB.length) return false;
+  const tokA = parseAndSerialize(jsA, beforeName);
+  const tokB = parseAndSerialize(jsB, afterName);
+  if (!tokA || !tokB || tokA.length !== tokB.length) return false;
   for (let i = 0; i < tokA.length; i++) {
     if (tokA[i] !== tokB[i]) return false;
   }
@@ -161,10 +180,11 @@ function collectModuleScopeNameCounts(sf: ts.SourceFile): Map<string, number> {
       return;
     }
     if (
-      ts.isFunctionExpression(node) ||
-      ts.isArrowFunction(node) ||
+      ts.isFunctionLike(node) ||
       ts.isClassDeclaration(node) ||
-      ts.isClassExpression(node)
+      ts.isClassExpression(node) ||
+      ts.isClassStaticBlockDeclaration(node) ||
+      ts.isModuleDeclaration(node)
     ) {
       return;
     }
@@ -226,8 +246,24 @@ function fileMayReassignName(sf: ts.SourceFile, name: string): boolean {
     return false;
   };
   let hit = false;
+  const unwrapParens = (e: ts.Expression): ts.Expression => {
+    let cur = e;
+    while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+    return cur;
+  };
   const walk = (n: ts.Node): void => {
     if (hit) return;
+    if (ts.isWithStatement(n)) {
+      hit = true;
+      return;
+    }
+    if (ts.isCallExpression(n)) {
+      const callee = unwrapParens(n.expression);
+      if (ts.isIdentifier(callee) && callee.text === "eval") {
+        hit = true;
+        return;
+      }
+    }
     if (
       ts.isBinaryExpression(n) &&
       n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
@@ -294,7 +330,10 @@ function nodeUsesModuleOrThisSyntax(root: ts.Node): boolean {
       n.kind === ts.SyntaxKind.ImportKeyword ||
       ts.isMetaProperty(n) ||
       ts.isDecorator(n) ||
-      ts.isWithStatement(n)
+      ts.isWithStatement(n) ||
+      ts.isJsxElement(n) ||
+      ts.isJsxSelfClosingElement(n) ||
+      ts.isJsxFragment(n)
     ) {
       bad = true;
       return;
@@ -353,11 +392,11 @@ function forEachFreeRef(
   // are hoisted only into their own immediate block (strict-mode semantics).
   const collectFunctionBodyHoistedVars = (node: ts.Node, fnScope: Set<string>): void => {
     if (
-      ts.isFunctionDeclaration(node) ||
-      ts.isFunctionExpression(node) ||
-      ts.isArrowFunction(node) ||
+      ts.isFunctionLike(node) ||
       ts.isClassDeclaration(node) ||
-      ts.isClassExpression(node)
+      ts.isClassExpression(node) ||
+      ts.isClassStaticBlockDeclaration(node) ||
+      ts.isModuleDeclaration(node)
     ) {
       return;
     }
@@ -656,7 +695,13 @@ function isSelfContainedVerbatimMove(
   const aCounts = collectModuleScopeNameCounts(aSf);
   const bTsCounts = collectModuleScopeNameCounts(bTsSf);
   const aTsCounts = collectModuleScopeNameCounts(aTsSf);
-  const moduleNames = new Set<string>([...MODULE_SENSITIVE_IDS, ...bCounts.keys(), ...aCounts.keys()]);
+  const moduleNames = new Set<string>([
+    ...MODULE_SENSITIVE_IDS,
+    ...bCounts.keys(),
+    ...aCounts.keys(),
+    ...bTsCounts.keys(),
+    ...aTsCounts.keys(),
+  ]);
 
   const verified = new Set<string>();
   const worklist: string[] = [beforeEntry];

@@ -3779,6 +3779,16 @@ export function matchesFlags(
           before: `${innerFn}function stamp(s: string): number { return new Date(inner(s)).getTime() + stamp.length; }\n`,
           after: `${innerFn}export function stamp(s: string): number { return new Date(inner(s)).getTime() + stamp.length; }\nObject.defineProperty(stamp, "length", { value: 9 });\n`,
         },
+        {
+          label: "surrounding module direct eval() can reassign callee",
+          before: `${innerFn}${stampFn("")}`,
+          after: `${innerFn}${stampFn("export ")}export function hijack(code: string): void { eval(code); }\n`,
+        },
+        {
+          label: "surrounding module with statement can reassign callee",
+          before: `${innerFn}${stampFn("")}`,
+          after: `${innerFn}${stampFn("export ")}export function hijack(o: Record<string, unknown>): void { with (o) {} }\n`,
+        },
       ];
       for (const vc of closureBadCases) {
         const res = provePair(
@@ -3790,6 +3800,63 @@ export function matchesFlags(
           { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
         );
         assert.notEqual(res.verdict, "proven", `verbatim closure case '${vc.label}' MUST NOT prove, got ${JSON.stringify(res)}`);
+      }
+
+      // 3a'''. #483 soundness guards: object-literal method/getter var hoisting, declare const enum, JSX factory/pragma, regex/template spacing.
+      const h483Cases = [
+        {
+          label: "object-literal method var must not mask free module binding",
+          bName: "src/a.ts",
+          aName: "src/b.ts",
+          before: `export const KEEP = 1;\nconst secret = 10;\nfunction helper(x: number): number { const o = { m() { var secret = 0; return secret; } }; return new Date(x + secret + o.m()).getTime(); }\n`,
+          after: `const secret = 999;\nexport function helper(x: number): number { const o = { m() { var secret = 0; return secret; } }; return new Date(x + secret + o.m()).getTime(); }\n`,
+        },
+        {
+          label: "object-literal getter var must not mask free module binding",
+          bName: "src/a.ts",
+          aName: "src/b.ts",
+          before: `export const KEEP = 1;\nconst secret = 10;\nfunction helper(x: number): number { const o = { get m() { var secret = 0; return secret; } }; return new Date(x + secret + o.m).getTime(); }\n`,
+          after: `const secret = 999;\nexport function helper(x: number): number { const o = { get m() { var secret = 0; return secret; } }; return new Date(x + secret + o.m).getTime(); }\n`,
+        },
+        {
+          label: "declare const enum inlined differently across files",
+          bName: "src/a.ts",
+          aName: "src/b.ts",
+          before: `export const KEEP = 1;\ndeclare const enum Mode { A = 1 }\nfunction helper(x: number): number { return new Date(x + Mode.A).getTime(); }\n`,
+          after: `declare const enum Mode { A = 2 }\nexport function helper(x: number): number { return new Date(x + Mode.A).getTime(); }\n`,
+        },
+        {
+          label: "JSX element with different local React factory",
+          bName: "src/a.tsx",
+          aName: "src/b.tsx",
+          before: `export const KEEP = 1;\nconst React = { createElement: () => 1 };\nfunction helper(): unknown { return <div />; }\n`,
+          after: `const React = { createElement: () => 2 };\nexport function helper(): unknown { return <div />; }\n`,
+        },
+        {
+          label: "regex literal interior whitespace change",
+          bName: "src/a.ts",
+          aName: "src/b.ts",
+          before: `export const KEEP = 1;\nfunction helper(s: string): number { return /a b/.test(s) ? new Date(1).getTime() : 0; }\n`,
+          after: `export function helper(s: string): number { return /a  b/.test(s) ? new Date(1).getTime() : 0; }\n`,
+        },
+        {
+          label: "template tail interior whitespace change",
+          bName: "src/a.ts",
+          aName: "src/b.ts",
+          before: `export const KEEP = 1;\nfunction helper(s: string): number { return new Date(\`a \${s} b\`).getTime(); }\n`,
+          after: `export function helper(s: string): number { return new Date(\`a \${s}  b\`).getTime(); }\n`,
+        },
+      ];
+      for (const vc of h483Cases) {
+        const res = provePair(
+          vc.before,
+          vc.after,
+          join(uWork, vc.bName),
+          join(uWork, vc.aName),
+          "helper",
+          { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+        );
+        assert.notEqual(res.verdict, "proven", `#483 case '${vc.label}' MUST NOT prove, got ${JSON.stringify(res)}`);
       }
 
       // 3b. Import-order, import-equals, and unreadable transitive-dep guards in resolveCrossFileImportReplacements.
