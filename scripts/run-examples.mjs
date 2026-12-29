@@ -299,6 +299,12 @@ const cases = [
   { dir: "246-static-map-exported-or-mutated-reject", entry: "lookupCode", expect: 1 },
   { dir: "247-static-map-nan-key-reject", entry: "lookupVal", expect: 1 },
   { dir: "248-static-map-nullable-val-reject", entry: "lookupVal", expect: 1 },
+  { dir: "249-narrowed-union-nested-if-shadow-reject", entry: "pickValue", expect: 1 },
+  { dir: "250-set-array-ops-and-spread-reject", entry: "countUnique", expect: 1 },
+  { dir: "251-set-isarray-false-equiv", entry: "checkNotArray", expect: 0 },
+  { dir: "252-hof-2arg-mutmap-reject", entry: "filterWithMutMap", expect: 1 },
+  { dir: "253-static-map-class-static-block-mutate-reject", entry: "lookupCode", expect: 1 },
+  { dir: "254-hof-2arg-switch-break-reject", entry: "filterInSwitch", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
