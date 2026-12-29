@@ -52,6 +52,8 @@ const SUPPORTED_INSTANCE_METHODS = new Set([
   "slice",
   "join",
   "trim",
+  "trimStart",
+  "trimEnd",
   "toLowerCase",
   "toUpperCase",
   "forEach",

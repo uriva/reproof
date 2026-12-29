@@ -43,6 +43,7 @@ import {
   extractStringKeys,
   isRelativeSpecifier,
   resolveConstInitCrossFile,
+  resolvePackageDtsExport,
   resolveTsModuleFile,
   type ModuleTypeEnv,
   type VirtualFileReader,
@@ -87,6 +88,7 @@ import {
   tupleProj,
   typeKey,
   typeofUnionType,
+  type ExceptLeanType,
   type FunLeanType,
   type LeanType,
   type OpaqueLeanType,
@@ -205,6 +207,98 @@ interface TypedExpr {
   staticRegex?: StaticRegexInfo;
   /** True when `type` is `Option T` (or `Except TsErr (Option T)`) and `none` is provably `undefined` (never `null`). */
   undefOnly?: boolean;
+  /** True when `type` is `Option T` (or `WorldVal (Option T)`) and `none` is provably `null` (never `undefined`). */
+  nullOnly?: boolean;
+  /** True when the expression comes from an unchecked `as` cast from `unknown`/`any` (blocks constant-folding `Array.isArray`/`typeof`). */
+  fromUncheckedCast?: boolean;
+}
+
+type EnumInfo =
+  | { kind: "string"; members: Map<string, string> }
+  | { kind: "int"; members: Map<string, number> };
+
+function evalEnumDecl(decl: ts.EnumDeclaration): EnumInfo | undefined {
+  if (decl.members.length === 0) return undefined;
+  let kind: "string" | "int" | undefined;
+  const strMembers = new Map<string, string>();
+  const intMembers = new Map<string, number>();
+  let nextInt: number | undefined = 0;
+
+  const evalIntExpr = (e: ts.Expression): number | undefined => {
+    let cur = e;
+    while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+    if (ts.isNumericLiteral(cur)) {
+      const n = Number(cur.text);
+      return Number.isSafeInteger(n) ? n : undefined;
+    }
+    if (ts.isIdentifier(cur)) {
+      return intMembers.get(cur.text);
+    }
+    if (ts.isPropertyAccessExpression(cur) && ts.isIdentifier(cur.expression) && cur.expression.text === decl.name.text) {
+      return intMembers.get(cur.name.text);
+    }
+    if (ts.isPrefixUnaryExpression(cur)) {
+      const inner = evalIntExpr(cur.operand);
+      if (inner === undefined) return undefined;
+      if (cur.operator === ts.SyntaxKind.PlusToken) return inner;
+      if (cur.operator === ts.SyntaxKind.MinusToken) return Number.isSafeInteger(-inner) ? -inner : undefined;
+      if (cur.operator === ts.SyntaxKind.TildeToken) return ~inner;
+      return undefined;
+    }
+    if (ts.isBinaryExpression(cur)) {
+      const l = evalIntExpr(cur.left);
+      const r = evalIntExpr(cur.right);
+      if (l === undefined || r === undefined) return undefined;
+      let v: number;
+      switch (cur.operatorToken.kind) {
+        case ts.SyntaxKind.PlusToken: v = l + r; break;
+        case ts.SyntaxKind.MinusToken: v = l - r; break;
+        case ts.SyntaxKind.AsteriskToken: v = l * r; break;
+        case ts.SyntaxKind.BarToken: v = l | r; break;
+        case ts.SyntaxKind.AmpersandToken: v = l & r; break;
+        case ts.SyntaxKind.CaretToken: v = l ^ r; break;
+        case ts.SyntaxKind.LessThanLessThanToken: v = l << r; break;
+        case ts.SyntaxKind.GreaterThanGreaterThanToken: v = l >> r; break;
+        case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken: v = l >>> r; break;
+        default: return undefined;
+      }
+      return Number.isSafeInteger(v) ? v : undefined;
+    }
+    return undefined;
+  };
+
+  for (const m of decl.members) {
+    const mName = ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : undefined;
+    if (!mName) return undefined;
+    if (!m.initializer) {
+      if (kind === "string" || nextInt === undefined || !Number.isSafeInteger(nextInt)) return undefined;
+      kind = "int";
+      intMembers.set(mName, nextInt);
+      nextInt = nextInt + 1;
+      continue;
+    }
+    let init = m.initializer;
+    while (ts.isParenthesizedExpression(init)) init = init.expression;
+    if (ts.isStringLiteral(init) || ts.isNoSubstitutionTemplateLiteral(init)) {
+      if (kind === "int") return undefined;
+      kind = "string";
+      strMembers.set(mName, init.text);
+      nextInt = undefined;
+      continue;
+    }
+    const numVal = evalIntExpr(init);
+    if (numVal !== undefined) {
+      if (kind === "string") return undefined;
+      kind = "int";
+      intMembers.set(mName, numVal);
+      nextInt = numVal + 1;
+      continue;
+    }
+    return undefined;
+  }
+  if (kind === "string") return { kind: "string", members: strMembers };
+  if (kind === "int") return { kind: "int", members: intMembers };
+  return undefined;
 }
 
 type ExportTarget =
@@ -230,7 +324,9 @@ interface LoadedModule {
   typeEnv: ModuleTypeEnv;
   fnLikes: Map<string, FnLike>;
   globalDecls: Map<string, GlobalDeclInfo>;
+  enums: Map<string, EnumInfo>;
   imports: Map<string, { spec: string; exportedName: string }>;
+  namespaceImports: Map<string, string>;
   typeImports: Set<string>;
   exports: Map<string, ExportTarget>;
   starReexports: string[];
@@ -313,12 +409,19 @@ interface StmtCtx {
   /** Non-mutable Option identifiers whose `none` case is strictly `undefined` (never `null`,
    *  e.g. `arr[i]` on a non-nullish array or a `T | undefined` parameter/field). */
   undefOnlyVars?: Set<string>;
+  /** Non-mutable Option identifiers whose `none` case is strictly `null` (never `undefined`,
+   *  e.g. a `T | null` parameter or `.d.ts` return). */
+  nullOnlyVars?: Set<string>;
   /** Non-mutable local `const` RegExp literals for sound stateless `.test()`/`.match()`/`.replace()`. */
   localRegexes?: Map<string, StaticRegexInfo>;
   /** Non-mutable string identifiers whose values belong to a statically known closed string-literal union. */
   closedStringSets?: Map<string, ReadonlySet<string>>;
+  /** Identifiers bound from an unchecked `as` cast from `unknown`/`any` (blocks constant-folding `Array.isArray`/`typeof`). */
+  uncheckedCastVars?: Set<string>;
   /** True inside a `return` statement of an unannotated function (allows `null`/`undefined` unification). */
   inferringReturn?: boolean;
+  /** True when the enclosing function's explicit return annotation allows `undefined` (and not `null`). */
+  returnUndefOnly?: boolean;
 }
 
 export interface TranslateOptions {
@@ -597,7 +700,9 @@ export function translateSource(
       typeEnv: modTypeEnv,
       fnLikes: new Map(),
       globalDecls: new Map(),
+      enums: new Map(),
       imports: new Map(),
+      namespaceImports: new Map(),
       typeImports: new Set(),
       exports: new Map(),
       starReexports: [],
@@ -636,12 +741,15 @@ export function translateSource(
         if (clause.name) {
           const defLocal = clause.name.text;
           mod.typeImports.add(defLocal);
-          if (!spec.startsWith("node:")) {
-            mod.imports.set(defLocal, { spec, exportedName: "default" });
-          }
+          mod.imports.set(defLocal, { spec, exportedName: "default" });
         }
         const bindings = clause.namedBindings;
-        if (!bindings || !ts.isNamedImports(bindings)) continue;
+        if (!bindings) continue;
+        if (ts.isNamespaceImport(bindings)) {
+          mod.namespaceImports.set(bindings.name.text, spec);
+          continue;
+        }
+        if (!ts.isNamedImports(bindings)) continue;
         for (const el of bindings.elements) {
           if (el.isTypeOnly) {
             mod.typeImports.add(el.name.text);
@@ -812,7 +920,12 @@ export function translateSource(
             else mod.exports.set(cName, { kind: "local", localName: cName });
           }
         } else if (ts.isEnumDeclaration(stmt)) {
-          mod.skippedDecls.set(stmt.name.text, "enums are not supported in the reproof subset");
+          const evaluated = evalEnumDecl(stmt);
+          if (evaluated) {
+            mod.enums.set(stmt.name.text, evaluated);
+          } else {
+            mod.skippedDecls.set(stmt.name.text, `enum '${stmt.name.text}' has unsupported or mixed member initializers`);
+          }
           if (hasExportModifier(stmt)) mod.exports.set(stmt.name.text, { kind: "local", localName: stmt.name.text });
         } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
           mod.skippedDecls.set(stmt.name.text, "namespaces are not supported in the reproof subset");
@@ -904,6 +1017,7 @@ export function translateSource(
   type ResolvedIdent =
     | { kind: "fn"; canon: string }
     | { kind: "global"; canon: string }
+    | { kind: "enum"; info: EnumInfo }
     | { kind: "library"; spec: string; exportedName: string }
     | { kind: "skipped"; reason: string };
 
@@ -917,6 +1031,9 @@ export function translateSource(
       const fn = mod.fnLikes.get(localName)!;
       if (!fnLikes.has(fn.name)) fnLikes.set(fn.name, fn);
       return { kind: "fn", canon: fn.name };
+    }
+    if (mod.enums.has(localName)) {
+      return { kind: "enum", info: mod.enums.get(localName)! };
     }
     if (mod.globalDecls.has(localName)) {
       const gd = mod.globalDecls.get(localName)!;
@@ -956,6 +1073,9 @@ export function translateSource(
         const fn = tMod.fnLikes.get(tLocal)!;
         if (!fnLikes.has(fn.name)) fnLikes.set(fn.name, fn);
         return { kind: "fn", canon: fn.name };
+      }
+      if (tMod.enums.has(tLocal)) {
+        return { kind: "enum", info: tMod.enums.get(tLocal)! };
       }
       if (tMod.globalDecls.has(tLocal)) {
         const gd = tMod.globalDecls.get(tLocal)!;
@@ -1017,6 +1137,23 @@ export function translateSource(
     } finally {
       currentTypeParams = prev;
     }
+  };
+
+  const nodeContainsTry = (node: ts.Node): boolean => {
+    let found = false;
+    const walk = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isFunctionDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) {
+        if (n !== node) return;
+      }
+      if (ts.isTryStatement(n)) {
+        found = true;
+        return;
+      }
+      n.forEachChild(walk);
+    };
+    walk(node);
+    return found;
   };
 
   const objectOpaqueTypes = new Set<string>();
@@ -1100,8 +1237,10 @@ export function translateSource(
     const nextProtoFree = new Set(ctx.protoFreeStrings ?? []);
     const nextProtoFreeOpt = new Set(ctx.protoFreeOptionVars ?? []);
     const nextUndefOnly = new Set(ctx.undefOnlyVars ?? []);
+    const nextNullOnly = new Set(ctx.nullOnlyVars ?? []);
     const nextLocalRegexes = new Map(ctx.localRegexes ?? []);
     const nextClosedStrings = new Map(ctx.closedStringSets ?? []);
+    const nextUncheckedCast = new Set(ctx.uncheckedCastVars ?? []);
     const nextNarrowedProps = new Map(ctx.narrowedProps ?? []);
     const nextNarrowedUnion = new Map(ctx.narrowedUnion ?? []);
     for (const n of names) {
@@ -1114,8 +1253,10 @@ export function translateSource(
       nextProtoFree.delete(n);
       nextProtoFreeOpt.delete(n);
       nextUndefOnly.delete(n);
+      nextNullOnly.delete(n);
       nextLocalRegexes.delete(n);
       nextClosedStrings.delete(n);
+      nextUncheckedCast.delete(n);
       nextNarrowedUnion.delete(n);
       for (const k of [...nextNarrowedProps.keys()]) {
         if (k === n || k.startsWith(`${n}.`)) nextNarrowedProps.delete(k);
@@ -1132,8 +1273,10 @@ export function translateSource(
       protoFreeStrings: nextProtoFree,
       protoFreeOptionVars: nextProtoFreeOpt,
       undefOnlyVars: nextUndefOnly,
+      nullOnlyVars: nextNullOnly,
       localRegexes: nextLocalRegexes,
       closedStringSets: nextClosedStrings,
+      uncheckedCastVars: nextUncheckedCast,
       narrowedProps: nextNarrowedProps,
       narrowedUnion: nextNarrowedUnion,
     };
@@ -1609,6 +1752,49 @@ export function translateSource(
     return recordType(fields);
   };
 
+  const sfEnumsCache = new Map<string, Map<string, EnumInfo>>();
+  const getEnumsInSourceFile = (sf: ts.SourceFile): Map<string, EnumInfo> => {
+    const cached = sfEnumsCache.get(sf.fileName);
+    if (cached) return cached;
+    const map = new Map<string, EnumInfo>();
+    for (const st of sf.statements) {
+      if (ts.isEnumDeclaration(st)) {
+        const info = evalEnumDecl(st);
+        if (info) map.set(st.name.text, info);
+      }
+    }
+    sfEnumsCache.set(sf.fileName, map);
+    return map;
+  };
+  const resolveEnumInTypeEnv = (
+    typeEnv: ModuleTypeEnv,
+    name: string,
+    visited: Set<string> = new Set(),
+  ): EnumInfo | undefined => {
+    const key = `${typeEnv.sf.fileName}:${name}`;
+    if (visited.has(key)) return undefined;
+    visited.add(key);
+    const direct = getEnumsInSourceFile(typeEnv.sf).get(name);
+    if (direct) return direct;
+    const aliased = typeEnv.localExports.get(name);
+    if (aliased && aliased !== name) {
+      const hit = resolveEnumInTypeEnv(typeEnv, aliased, visited);
+      if (hit) return hit;
+    }
+    const imp = typeEnv.reexports.get(name) ?? typeEnv.importedFrom.get(name);
+    if (imp) {
+      const next = typeLoader.loadModule(typeEnv.dir, imp.spec);
+      if (next) return resolveEnumInTypeEnv(next, imp.exportedName, visited);
+    }
+    for (const spec of typeEnv.starReexports) {
+      const next = typeLoader.loadModule(typeEnv.dir, spec);
+      if (!next) continue;
+      const hit = resolveEnumInTypeEnv(next, name, visited);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
   /** Parse a discriminated union of object-literal/interface branches, e.g.
    *  `{ ok: true; value: T } | { ok: false; error: E }` or `{ kind: "a"; x: number } | { kind: "b" }`. */
   const tryParseTaggedUnion = (
@@ -1643,9 +1829,18 @@ export function translateSource(
     type LiteralTag = { tagType: "Bool" | "String"; tagKey: string; tagCode: string };
     const getPropName = (m: ts.PropertySignature): string | undefined =>
       ts.isIdentifier(m.name) || ts.isStringLiteral(m.name) ? m.name.text : undefined;
-    const getLiteralTag = (t: ts.TypeNode | undefined): LiteralTag | undefined => {
+    const getLiteralTag = (t: ts.TypeNode | undefined, envForTag: ModuleTypeEnv): LiteralTag | undefined => {
       if (!t) return undefined;
-      if (ts.isParenthesizedTypeNode(t)) return getLiteralTag(t.type);
+      if (ts.isParenthesizedTypeNode(t)) return getLiteralTag(t.type, envForTag);
+      if (ts.isTypeReferenceNode(t) && ts.isQualifiedName(t.typeName) && ts.isIdentifier(t.typeName.left)) {
+        const enumInfo = resolveEnumInTypeEnv(envForTag, t.typeName.left.text);
+        if (enumInfo?.kind === "string") {
+          const val = enumInfo.members.get(t.typeName.right.text);
+          if (val !== undefined) {
+            return { tagType: "String", tagKey: val, tagCode: JSON.stringify(val) };
+          }
+        }
+      }
       if (!ts.isLiteralTypeNode(t)) return undefined;
       if (t.literal.kind === ts.SyntaxKind.TrueKeyword) return { tagType: "Bool", tagKey: "true", tagCode: "true" };
       if (t.literal.kind === ts.SyntaxKind.FalseKeyword) return { tagType: "Bool", tagKey: "false", tagCode: "false" };
@@ -1665,7 +1860,7 @@ export function translateSource(
       if (!ts.isPropertySignature(m) || m.questionToken) continue;
       const pname = getPropName(m);
       if (!pname) continue;
-      const firstTag = getLiteralTag(m.type);
+      const firstTag = getLiteralTag(m.type, branchInfos[0]!.env);
       if (!firstTag) continue;
       const tags: LiteralTag[] = [firstTag];
       const seenKeys = new Set<string>([firstTag.tagKey]);
@@ -1675,7 +1870,7 @@ export function translateSource(
           (bm) => ts.isPropertySignature(bm) && !bm.questionToken && getPropName(bm) === pname,
         ) as ts.PropertySignature | undefined;
         if (!matchProp) { ok = false; break; }
-        const tag = getLiteralTag(matchProp.type);
+        const tag = getLiteralTag(matchProp.type, branchInfos[i]!.env);
         if (!tag || tag.tagType !== firstTag.tagType || seenKeys.has(tag.tagKey)) {
           ok = false;
           break;
@@ -1807,7 +2002,21 @@ export function translateSource(
       return true;
     }
     if (ts.isUnionTypeNode(cur)) {
-      return cur.types.every((m) => ts.isLiteralTypeNode(m) || isNullishTypeNode(m));
+      const isPrimOrLit = (m: ts.TypeNode): boolean => {
+        let u = m;
+        while (ts.isParenthesizedTypeNode(u)) u = u.type;
+        return (
+          u.kind === ts.SyntaxKind.StringKeyword ||
+          u.kind === ts.SyntaxKind.NumberKeyword ||
+          u.kind === ts.SyntaxKind.BigIntKeyword ||
+          u.kind === ts.SyntaxKind.BooleanKeyword ||
+          ts.isLiteralTypeNode(u)
+        );
+      };
+      if (cur.types.every((m) => isPrimOrLit(m) || isNullishTypeNode(m))) return true;
+      const nonNullish = cur.types.filter((m) => !isNullishTypeNode(m));
+      if (nonNullish.length === 1) return true;
+      return nonNullish.some((m) => isPrimOrLit(m) || ts.isArrayTypeNode(m));
     }
     if (ts.isTypeReferenceNode(cur) && ts.isIdentifier(cur.typeName)) {
       const rn = cur.typeName.text;
@@ -2171,6 +2380,22 @@ export function translateSource(
       if (el === undefined) return fail(at, `${what} Promise element needs a type`);
       return asyncType(el);
     }
+    if (!typeArguments?.length) {
+      if (refName.includes(".")) {
+        const parts = refName.split(".");
+        if (parts.length === 2) {
+          const enumInfo = resolveEnumInTypeEnv(typeEnv, parts[0]!);
+          if (enumInfo && enumInfo.members.has(parts[1]!)) {
+            return enumInfo.kind === "string" ? "String" : "Int";
+          }
+        }
+      } else {
+        const enumInfo = resolveEnumInTypeEnv(typeEnv, refName);
+        if (enumInfo) {
+          return enumInfo.kind === "string" ? "String" : "Int";
+        }
+      }
+    }
     const localAliases = typeEnv === rootTypeEnv ? typeAliases : typeEnv.typeAliases;
     const localIfaces = typeEnv === rootTypeEnv ? interfaces : typeEnv.interfaces;
     const resKey = `${typeEnv.sf.fileName}:${refName}`;
@@ -2188,7 +2413,9 @@ export function translateSource(
       }
       if (!typeArguments?.length && localIfaces.has(refName)) {
         const clean = refName.replace(/[^A-Za-z0-9_]/g, "_");
-        if (isNonPrimitiveInterface(localIfaces.get(refName)!)) objectOpaqueTypes.add(clean);
+        const iface = localIfaces.get(refName)!;
+        if (isNonPrimitiveInterface(iface)) objectOpaqueTypes.add(clean);
+        if (isStrictObjectInterface(iface)) typeofObjectOpaqueTypes.add(clean);
         registerOpaqueAst(clean, ts.factory.createTypeReferenceNode(refName), typeEnv);
         return opaqueType(clean);
       }
@@ -3033,7 +3260,19 @@ export function translateSource(
     }
     if (ts.isLiteralTypeNode(node)) {
       if (ts.isStringLiteral(node.literal)) return "String";
-      if (ts.isNumericLiteral(node.literal)) return "Int";
+      if (ts.isNumericLiteral(node.literal)) {
+        const val = Number(node.literal.text);
+        if (Number.isInteger(val) && Number.isSafeInteger(val)) return "Int";
+      }
+      if (
+        ts.isPrefixUnaryExpression(node.literal) &&
+        (node.literal.operator === ts.SyntaxKind.MinusToken || node.literal.operator === ts.SyntaxKind.PlusToken) &&
+        ts.isNumericLiteral(node.literal.operand)
+      ) {
+        const val = Number(node.literal.operand.text);
+        if (Number.isInteger(val) && Number.isSafeInteger(val)) return "Int";
+      }
+      if (ts.isBigIntLiteral(node.literal)) return "Int";
       if (node.literal.kind === ts.SyntaxKind.TrueKeyword || node.literal.kind === ts.SyntaxKind.FalseKeyword) return "Bool";
     }
     if (ts.isUnionTypeNode(node)) {
@@ -3112,6 +3351,13 @@ export function translateSource(
             ) {
               objectOpaqueTypes.add(clean);
             }
+            if (
+              hit.kind === "class" ||
+              (hit.kind === "interface" && isStrictObjectInterface(hit.node)) ||
+              (hit.kind === "genericInterface" && isStrictObjectInterface(hit.node))
+            ) {
+              typeofObjectOpaqueTypes.add(clean);
+            }
             registerOpaqueAst(
               clean,
               node.typeArguments?.length ? node : ts.factory.createTypeReferenceNode(hit.declName),
@@ -3176,8 +3422,21 @@ export function translateSource(
         }
       }
     }
+    if (ts.isTypeReferenceNode(node) && ts.isQualifiedName(node.typeName) && ts.isIdentifier(node.typeName.left) && !node.typeArguments?.length) {
+      const enumInfo = resolveEnumInTypeEnv(typeEnv, node.typeName.left.text);
+      if (enumInfo?.kind === "string") {
+        const val = enumInfo.members.get(node.typeName.right.text);
+        if (val !== undefined) return [val];
+      }
+    }
     if (ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName)) {
       const refName = node.typeName.text;
+      if (!node.typeArguments?.length) {
+        const enumInfo = resolveEnumInTypeEnv(typeEnv, refName);
+        if (enumInfo?.kind === "string") {
+          return [...enumInfo.members.values()];
+        }
+      }
       if (refName === "Readonly" && node.typeArguments?.length === 1) {
         return extractClosedStringUnion(node.typeArguments[0], typeEnv, resolving);
       }
@@ -3690,9 +3949,20 @@ export function translateSource(
     if (!node) return false;
     if (ts.isParenthesizedTypeNode(node)) return isUndefOnlyTypeNode(node.type);
     if (ts.isUnionTypeNode(node)) {
-      const hasNull = node.types.some((m) => ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword);
+      const hasNull = node.types.some((m) => m.kind === ts.SyntaxKind.NullKeyword || (ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword));
       const hasUndef = node.types.some((m) => m.kind === ts.SyntaxKind.UndefinedKeyword);
       return hasUndef && !hasNull;
+    }
+    return false;
+  };
+
+  const isNullOnlyTypeNode = (node: ts.TypeNode | undefined): boolean => {
+    if (!node) return false;
+    if (ts.isParenthesizedTypeNode(node)) return isNullOnlyTypeNode(node.type);
+    if (ts.isUnionTypeNode(node)) {
+      const hasNull = node.types.some((m) => m.kind === ts.SyntaxKind.NullKeyword || (ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword));
+      const hasUndef = node.types.some((m) => m.kind === ts.SyntaxKind.UndefinedKeyword);
+      return hasNull && !hasUndef;
     }
     return false;
   };
@@ -3704,15 +3974,42 @@ export function translateSource(
     protoFreeStringParams: Set<string>;
     closedStringParams: Map<string, ReadonlySet<string>>;
     undefOnlyParams: Set<string>;
+    nullOnlyParams: Set<string>;
     annotatedReturn: LeanType | undefined;
+    returnUndefOnly: boolean;
+    returnNullOnly: boolean;
     isVoidEffect: boolean;
     inExcept: boolean;
     usesWorldState?: boolean;
     abstractWorldFn?: string;
     returnType?: LeanType;
     abstractParams?: ParamMeta[];
+    dtsMutatedTypes?: LeanType[];
+    dtsReturnedNonPrimTypes?: LeanType[];
+    hasAnyDtsCall?: boolean;
+    pureReadTypes?: LeanType[];
   }
   const canThrowFns = new Set<string>();
+  const tryFns = new Set<string>();
+  const computeFnHasTry = (name: string, seen: Set<string> = new Set()): boolean => {
+    if (tryFns.has(name)) return true;
+    if (seen.has(name)) return false;
+    seen.add(name);
+    const fn = fnLikes.get(name);
+    if (!fn) return false;
+    if (nodeContainsTry(fn.body)) {
+      tryFns.add(name);
+      return true;
+    }
+    for (const c of calleesOf(fn)) {
+      if (computeFnHasTry(c, seen)) {
+        tryFns.add(name);
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const name of order) computeFnHasTry(name);
   const sigs = new Map<string, Sig>();
   const sigErrors = new Map<string, TranslateError>();
   const buildFnSig = (name: string, fn: FnLike, tpBindings: Map<string, LeanType>): Sig =>
@@ -3722,6 +4019,7 @@ export function translateSource(
         const protoFreeStringParams = new Set<string>();
         const closedStringParams = new Map<string, ReadonlySet<string>>();
         const undefOnlyParams = new Set<string>();
+        const nullOnlyParams = new Set<string>();
         const params: ParamMeta[] = fn.params.map((p, idx) => {
           if (p.dotDotDotToken) fail(p, `rest parameters are not supported (parameter of '${name}')`);
           if (ts.isIdentifier(p.name)) {
@@ -3742,6 +4040,9 @@ export function translateSource(
             }
             if (isOptionType(paramT) && ((p.questionToken && !isOptionType(baseT)) || isUndefOnlyTypeNode(p.type))) {
               undefOnlyParams.add(pName.text);
+            }
+            if (isOptionType(paramT) && !p.questionToken && !p.initializer && isNullOnlyTypeNode(p.type)) {
+              nullOnlyParams.add(pName.text);
             }
             return { tsName: pName.text, leanName: leanIdent(pName.text), type: paramT };
           }
@@ -3788,7 +4089,10 @@ export function translateSource(
           protoFreeStringParams,
           closedStringParams,
           undefOnlyParams,
+          nullOnlyParams,
           annotatedReturn: isVoidEffect ? WORLD_TYPE : inExcept && rawRet ? exceptType(rawRet) : rawRet,
+          returnUndefOnly: isUndefOnlyTypeNode(fn.returnTypeNode),
+          returnNullOnly: isNullOnlyTypeNode(fn.returnTypeNode),
           isVoidEffect,
           inExcept,
         };
@@ -3857,11 +4161,52 @@ export function translateSource(
     return fail(at, `cannot convert value of type ${leanTypeCode(type)} to TsErr / unknown`);
   };
 
-  const liftToExceptExpr = (e: TypedExpr): TypedExpr =>
-    isExceptType(e.type) ? e : { code: `(Except.ok ${e.code})`, type: exceptType(e.type) };
+  const isWorldExceptType = (t: LeanType): t is Extract<LeanType, { kind: "prod" }> =>
+    isWorldValType(t) && isExceptType(t.snd);
+
+  const liftToExceptExpr = (e: TypedExpr): TypedExpr => {
+    if (isWorldExceptType(e.type)) return e;
+    if (isWorldValType(e.type)) {
+      return bindWorld(e, new Map(), (c, t) => ({ code: `(Except.ok ${c})`, type: exceptType(t) }));
+    }
+    return isExceptType(e.type) ? e : { code: `(Except.ok ${e.code})`, type: exceptType(e.type) };
+  };
 
   const liftToWorldVal = (e: TypedExpr): TypedExpr =>
-    isWorldValType(e.type) ? e : { code: `(${WORLD_VAR}, ${e.code})`, type: worldValType(e.type) };
+    isWorldValType(e.type)
+      ? e
+      : {
+        code: `(${WORLD_VAR}, ${e.code})`,
+        type: worldValType(e.type),
+        ...(e.undefOnly ? { undefOnly: true } : {}),
+        ...(e.nullOnly ? { nullOnly: true } : {}),
+      };
+
+  const liftToWorldExcept = (e: TypedExpr): TypedExpr => {
+    if (isWorldExceptType(e.type)) return e;
+    if (isExceptType(e.type)) {
+      return {
+        code: `(${WORLD_VAR}, ${e.code})`,
+        type: worldValType(e.type),
+        ...(e.undefOnly ? { undefOnly: true } : {}),
+        ...(e.nullOnly ? { nullOnly: true } : {}),
+      };
+    }
+    if (isWorldValType(e.type)) {
+      return bindWorld(e, new Map(), (c, t) => ({
+        code: `(Except.ok ${c})`,
+        type: exceptType(t),
+        ...(e.undefOnly ? { undefOnly: true } : {}),
+        ...(e.nullOnly ? { nullOnly: true } : {}),
+      }));
+    }
+    return {
+      code: `(${WORLD_VAR}, Except.ok ${e.code})`,
+      type: worldValType(exceptType(e.type)),
+      ...(e.undefOnly ? { undefOnly: true } : {}),
+      ...(e.nullOnly ? { nullOnly: true } : {}),
+    };
+  };
 
   /** Sequence a world-state-threading expression `e : TsWorld × T` before `body` (preserving pure fast-path). */
   const bindWorld = (
@@ -3876,6 +4221,8 @@ export function translateSource(
     return {
       code: `(let ${p} : ${leanTypeCode(e.type)} := ${e.code}; let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := ${p}.1; let ${v} : ${leanTypeCode(e.type.snd)} := ${p}.2; ${inner.code})`,
       type: inner.type,
+      ...(inner.undefOnly ? { undefOnly: true } : {}),
+      ...(inner.nullOnly ? { nullOnly: true } : {}),
     };
   };
 
@@ -3885,10 +4232,32 @@ export function translateSource(
     env: Map<string, LeanType>,
     body: (code: string, type: LeanType) => TypedExpr,
   ): TypedExpr => {
+    if (isWorldExceptType(e.type)) {
+      const exInner = e.type.snd as ExceptLeanType;
+      const p = freshVar("wRes", env);
+      const errV = freshVar("exErr", env);
+      const v = freshVar("exV", env);
+      const inner = liftToWorldExcept(body(v, exInner.elem));
+      return {
+        code: `(let ${p} : ${leanTypeCode(e.type)} := ${e.code}; let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := ${p}.1; match ${p}.2 with | .error ${errV} => (${WORLD_VAR}, Except.error ${errV}) | .ok ${v} => ${inner.code})`,
+        type: inner.type,
+        ...(inner.undefOnly ? { undefOnly: true } : {}),
+        ...(inner.nullOnly ? { nullOnly: true } : {}),
+      };
+    }
     if (isWorldValType(e.type)) return bindWorld(e, env, body);
     if (!isExceptType(e.type)) return body(e.code, e.type);
     const v = freshVar("exV", env);
-    const inner = liftToExceptExpr(body(v, e.type.elem));
+    const rawInner = body(v, e.type.elem);
+    if (isWorldValType(rawInner.type)) {
+      const errV = freshVar("exErr", env);
+      const wrapped = liftToWorldExcept(rawInner);
+      return {
+        code: `(match ${e.code} with | .error ${errV} => (${WORLD_VAR}, Except.error ${errV}) | .ok ${v} => ${wrapped.code})`,
+        type: wrapped.type,
+      };
+    }
+    const inner = liftToExceptExpr(rawInner);
     if (inner.code === `(Except.ok ${v})` && sameLeanType(inner.type, e.type)) {
       return e;
     }
@@ -3924,10 +4293,16 @@ export function translateSource(
       if (isNullishType(target)) return { code: expr.code, type: target };
       if (isExceptType(target) && isNullishType(target.elem)) return { code: `(Except.ok ${expr.code})`, type: target };
       if (isWorldValType(target) && isNullishType(target.snd)) return { code: `(${WORLD_VAR}, ${expr.code})`, type: target };
+      if (isWorldValType(target) && isExceptType(target.snd) && isNullishType(target.snd.elem)) {
+        return { code: `(${WORLD_VAR}, Except.ok ${expr.code})`, type: target };
+      }
       if (expr.code === "TsNullish.nullVal" || expr.code === "TsNullish.undefVal") {
         if (isOptionType(target)) return { code: "none", type: target };
         if (isExceptType(target) && isOptionType(target.elem)) return { code: "(Except.ok none)", type: target };
         if (isWorldValType(target) && isOptionType(target.snd)) return { code: `(${WORLD_VAR}, none)`, type: target };
+        if (isWorldValType(target) && isExceptType(target.snd) && isOptionType(target.snd.elem)) {
+          return { code: `(${WORLD_VAR}, Except.ok none)`, type: target };
+        }
       }
     }
     if (isExceptType(expr.type) && isNullishLitType(expr.type.elem) && isExceptType(target) && isNullishType(target.elem)) {
@@ -3941,10 +4316,13 @@ export function translateSource(
         return { code: `(TsNullish.val ${expr.code})`, type: target };
       }
       if (isOptionType(expr.type) && sameLeanType(expr.type.elem, target.elem)) {
-        if (!expr.undefOnly) {
-          return fail(at, `${context}: cannot lift nullable Option value with ambiguous null-vs-undefined kind into TsNullish (add an explicit return type annotation)`);
+        if (expr.undefOnly && !expr.nullOnly) {
+          return { code: `(Option.elim ${expr.code} TsNullish.undefVal TsNullish.val)`, type: target };
         }
-        return { code: `(Option.elim ${expr.code} TsNullish.undefVal TsNullish.val)`, type: target };
+        if (expr.nullOnly && !expr.undefOnly) {
+          return { code: `(Option.elim ${expr.code} TsNullish.nullVal TsNullish.val)`, type: target };
+        }
+        return fail(at, `${context}: cannot lift nullable Option value with ambiguous null-vs-undefined kind into TsNullish (add an explicit return type annotation)`);
       }
     }
     if (isTypeofUnionType(target)) {
@@ -4018,19 +4396,26 @@ export function translateSource(
       return { code: `(${castFn} ${expr.code})`, type: target };
     }
     if (isWorldValType(expr.type) && !isWorldValType(target)) {
-      return bindWorld(expr, new Map(), (c, t) => coerceExpr({ code: c, type: t }, target, at, context));
+      return bindWorld(expr, new Map(), (c, t) =>
+        coerceExpr({ code: c, type: t, undefOnly: expr.undefOnly, nullOnly: expr.nullOnly }, target, at, context),
+      );
     }
     if (!isWorldValType(expr.type) && isWorldValType(target)) {
       const coerced = coerceExpr(expr, target.snd, at, context);
       return { code: `(${WORLD_VAR}, ${coerced.code})`, type: target };
     }
     if (isWorldValType(expr.type) && isWorldValType(target)) {
-      return bindWorld(expr, new Map(), (c, t) => coerceExpr({ code: c, type: t }, target.snd, at, context));
+      if (isExceptType(expr.type.snd) && isNeverType(expr.type.snd.elem) && isExceptType(target.snd)) {
+        return { code: expr.code, type: target };
+      }
+      return bindWorld(expr, new Map(), (c, t) =>
+        coerceExpr({ code: c, type: t, undefOnly: expr.undefOnly, nullOnly: expr.nullOnly }, target.snd, at, context),
+      );
     }
     if (isExceptType(target)) {
       if (isExceptType(expr.type)) {
         const v = freshVar("exC", new Map());
-        const coercedInner = coerceExpr({ code: v, type: expr.type.elem }, target.elem, at, context);
+        const coercedInner = coerceExpr({ code: v, type: expr.type.elem, undefOnly: expr.undefOnly, nullOnly: expr.nullOnly }, target.elem, at, context);
         if (coercedInner.code === v) return { code: expr.code, type: target };
         return {
           code: `(Except.bind ${expr.code} (fun (${v} : ${leanTypeCode(expr.type.elem)}) => (Except.ok ${coercedInner.code})))`,
@@ -4054,10 +4439,11 @@ export function translateSource(
       return [a, b];
     }
     if (isNullishLitType(a.type) && !isNullishLitType(b.type)) {
+      const hasUnambiguousOptKind = Boolean(b.undefOnly) !== Boolean(b.nullOnly);
       const liftNullish = (inner: LeanType): LeanType => {
         if (isNullishType(inner)) return inner;
         if (isOptionType(inner)) {
-          if (!b.undefOnly) {
+          if (!hasUnambiguousOptKind) {
             return fail(at, `${what}: cannot infer nullable return type mixing 'null'/'undefined' with an Option value whose nullish kind is ambiguous (add an explicit return type annotation)`);
           }
           return nullishType(inner.elem);
@@ -4065,7 +4451,9 @@ export function translateSource(
         return nullishType(inner);
       };
       if (isWorldValType(b.type)) {
-        const wTarget = worldValType(liftNullish(b.type.snd));
+        const wTarget = isExceptType(b.type.snd)
+          ? worldValType(exceptType(liftNullish(b.type.snd.elem)))
+          : worldValType(liftNullish(b.type.snd));
         return [coerceExpr(a, wTarget, at, what), coerceExpr(b, wTarget, at, what)];
       }
       if (isExceptType(b.type)) {
@@ -4084,7 +4472,7 @@ export function translateSource(
       const lifted = isNullishType(inner)
         ? inner
         : isOptionType(inner)
-        ? (b.undefOnly ? nullishType(inner.elem) : fail(at, `${what}: cannot infer nullable return type mixing 'null'/'undefined' with an Option value whose nullish kind is ambiguous (add an explicit return type annotation)`))
+        ? ((Boolean(b.undefOnly) !== Boolean(b.nullOnly)) ? nullishType(inner.elem) : fail(at, `${what}: cannot infer nullable return type mixing 'null'/'undefined' with an Option value whose nullish kind is ambiguous (add an explicit return type annotation)`))
         : nullishType(inner);
       const exTarget = exceptType(lifted);
       return [{ code: a.code, type: exTarget }, coerceExpr(b, exTarget, at, what)];
@@ -4098,7 +4486,7 @@ export function translateSource(
       const lifted = isNullishType(bInner)
         ? bInner
         : isOptionType(bInner)
-        ? (b.undefOnly ? nullishType(bInner.elem) : fail(at, `${what}: cannot infer nullable return type mixing 'null'/'undefined' with an Option value whose nullish kind is ambiguous (add an explicit return type annotation)`))
+        ? ((Boolean(b.undefOnly) !== Boolean(b.nullOnly)) ? nullishType(bInner.elem) : fail(at, `${what}: cannot infer nullable return type mixing 'null'/'undefined' with an Option value whose nullish kind is ambiguous (add an explicit return type annotation)`))
         : nullishType(bInner);
       const wTarget = worldValType(lifted);
       return [{ code: a.code, type: wTarget }, coerceExpr(b, wTarget, at, what)];
@@ -4145,10 +4533,60 @@ export function translateSource(
       return unifyBranches(liftToWorldVal(a), b, at, what);
     }
     if (isWorldValType(a.type) && isWorldValType(b.type)) {
+      if (isExceptType(a.type.snd) && isNeverType(a.type.snd.elem)) {
+        const tgt = isExceptType(b.type.snd) ? b.type : worldValType(exceptType(b.type.snd));
+        return [{ code: a.code, type: tgt }, isExceptType(b.type.snd) ? b : coerceExpr(b, tgt, at, what)];
+      }
+      if (isExceptType(b.type.snd) && isNeverType(b.type.snd.elem)) {
+        const tgt = isExceptType(a.type.snd) ? a.type : worldValType(exceptType(a.type.snd));
+        return [isExceptType(a.type.snd) ? a : coerceExpr(a, tgt, at, what), { code: b.code, type: tgt }];
+      }
+      if (isExceptType(a.type.snd) && !isExceptType(b.type.snd)) {
+        return unifyBranches(a, coerceExpr(b, worldValType(exceptType(b.type.snd)), at, what), at, what);
+      }
+      if (isExceptType(b.type.snd) && !isExceptType(a.type.snd)) {
+        return unifyBranches(coerceExpr(a, worldValType(exceptType(a.type.snd)), at, what), b, at, what);
+      }
+      if (isExceptType(a.type.snd) && isExceptType(b.type.snd)) {
+        if (isOptionType(a.type.snd.elem) && sameLeanType(b.type.snd.elem, a.type.snd.elem.elem)) {
+          return [a, coerceExpr(b, a.type, at, what)];
+        }
+        if (isOptionType(b.type.snd.elem) && sameLeanType(a.type.snd.elem, b.type.snd.elem.elem)) {
+          return [coerceExpr(a, b.type, at, what), b];
+        }
+        if (
+          isNullishType(a.type.snd.elem) &&
+          (sameLeanType(b.type.snd.elem, a.type.snd.elem.elem) ||
+            (isOptionType(b.type.snd.elem) && sameLeanType(b.type.snd.elem.elem, a.type.snd.elem.elem)))
+        ) {
+          return [a, coerceExpr(b, a.type, at, what)];
+        }
+        if (
+          isNullishType(b.type.snd.elem) &&
+          (sameLeanType(a.type.snd.elem, b.type.snd.elem.elem) ||
+            (isOptionType(a.type.snd.elem) && sameLeanType(a.type.snd.elem.elem, b.type.snd.elem.elem)))
+        ) {
+          return [coerceExpr(a, b.type, at, what), b];
+        }
+      }
       if (isOptionType(a.type.snd) && sameLeanType(b.type.snd, a.type.snd.elem)) {
         return [a, coerceExpr(b, a.type, at, what)];
       }
       if (isOptionType(b.type.snd) && sameLeanType(a.type.snd, b.type.snd.elem)) {
+        return [coerceExpr(a, b.type, at, what), b];
+      }
+      if (
+        isNullishType(a.type.snd) &&
+        (sameLeanType(b.type.snd, a.type.snd.elem) ||
+          (isOptionType(b.type.snd) && sameLeanType(b.type.snd.elem, a.type.snd.elem)))
+      ) {
+        return [a, coerceExpr(b, a.type, at, what)];
+      }
+      if (
+        isNullishType(b.type.snd) &&
+        (sameLeanType(a.type.snd, b.type.snd.elem) ||
+          (isOptionType(a.type.snd) && sameLeanType(a.type.snd.elem, b.type.snd.elem)))
+      ) {
         return [coerceExpr(a, b.type, at, what), b];
       }
     }
@@ -4171,6 +4609,20 @@ export function translateSource(
         return [a, coerceExpr(b, a.type, at, what)];
       }
       if (isOptionType(b.type.elem) && sameLeanType(a.type.elem, b.type.elem.elem)) {
+        return [coerceExpr(a, b.type, at, what), b];
+      }
+      if (
+        isNullishType(a.type.elem) &&
+        (sameLeanType(b.type.elem, a.type.elem.elem) ||
+          (isOptionType(b.type.elem) && sameLeanType(b.type.elem.elem, a.type.elem.elem)))
+      ) {
+        return [a, coerceExpr(b, a.type, at, what)];
+      }
+      if (
+        isNullishType(b.type.elem) &&
+        (sameLeanType(a.type.elem, b.type.elem.elem) ||
+          (isOptionType(a.type.elem) && sameLeanType(a.type.elem.elem, b.type.elem.elem)))
+      ) {
         return [coerceExpr(a, b.type, at, what), b];
       }
     }
@@ -4519,6 +4971,425 @@ export function translateSource(
   const isCharCodePredType = (t: LeanType | undefined): t is FunLeanType =>
     t !== undefined && isFunType(t) && isCharCodeType(t.dom) && t.cod === "Bool";
 
+  let currentDtsNonPrimCalls: { callNode: ts.Node; argType: LeanType }[] | undefined;
+  let currentDtsReturnedNonPrims: { callNode: ts.Node; retType: LeanType }[] | undefined;
+  let currentAllDtsCallNodes: ts.Node[] | undefined;
+  let currentPureNonPrimReads: { readNode: ts.Node; recvType: LeanType }[] | undefined;
+  const dtsWorldLibCache = new Map<string, boolean>();
+
+  const isStrictlyImmutableType = (t: LeanType): boolean => {
+    if (t === "Int" || t === "String" || t === "Bool" || t === "Unit") return true;
+    if (typeof t === "string") return false;
+    switch (t.kind) {
+      case "charcode": return true;
+      case "option":
+      case "nullish": return isStrictlyImmutableType(t.elem);
+      case "typeofUnion": return t.branches.every((b) => isStrictlyImmutableType(b.type));
+      default: return false;
+    }
+  };
+  const typeContainsFun = (t: LeanType): boolean => {
+    if (typeof t === "string") return false;
+    switch (t.kind) {
+      case "fun": return true;
+      case "prod": return typeContainsFun(t.fst) || typeContainsFun(t.snd);
+      case "list":
+      case "option":
+      case "nullish":
+      case "async":
+      case "except": return typeContainsFun(t.elem);
+      case "record": return t.fields.some((f) => typeContainsFun(f.type));
+      case "taggedUnion": return t.branches.some((b) => typeContainsFun(b.payload));
+      case "typeofUnion": return t.branches.some((b) => typeContainsFun(b.type));
+      default: return false;
+    }
+  };
+  const collectNonPrimTypeKeys = (t: LeanType, out: Set<string>): void => {
+    if (isStrictlyImmutableType(t)) return;
+    if (typeof t === "string") {
+      out.add(t);
+      return;
+    }
+    switch (t.kind) {
+      case "option":
+      case "nullish":
+      case "async":
+      case "except":
+        collectNonPrimTypeKeys(t.elem, out);
+        return;
+      case "list":
+        out.add(typeKey(t));
+        collectNonPrimTypeKeys(t.elem, out);
+        return;
+      case "prod":
+        out.add(typeKey(t));
+        collectNonPrimTypeKeys(t.fst, out);
+        collectNonPrimTypeKeys(t.snd, out);
+        return;
+      case "record":
+        out.add(typeKey(t));
+        for (const f of t.fields) collectNonPrimTypeKeys(f.type, out);
+        return;
+      case "taggedUnion":
+        out.add(typeKey(t));
+        for (const b of t.branches) collectNonPrimTypeKeys(b.payload, out);
+        return;
+      case "typeofUnion":
+        for (const b of t.branches) collectNonPrimTypeKeys(b.type, out);
+        return;
+      case "opaque":
+        if (t.name === "any" || t.name === "unknown") out.add("__ANY_NONPRIM__");
+        else out.add(typeKey(t));
+        return;
+      default:
+        out.add(typeKey(t));
+    }
+  };
+  const typesMayAlias = (a: LeanType, b: LeanType): boolean => {
+    if (isStrictlyImmutableType(a) || isStrictlyImmutableType(b)) return false;
+    const ka = new Set<string>();
+    const kb = new Set<string>();
+    collectNonPrimTypeKeys(a, ka);
+    collectNonPrimTypeKeys(b, kb);
+    if (ka.has("__ANY_NONPRIM__") || kb.has("__ANY_NONPRIM__")) return true;
+    for (const k of ka) if (kb.has(k)) return true;
+    return false;
+  };
+  const recordPureNonPrimRead = (readNode: ts.Node, recvType: LeanType): void => {
+    if (!currentPureNonPrimReads || isStrictlyImmutableType(recvType)) return;
+    currentPureNonPrimReads.push({ readNode, recvType });
+  };
+  const readCanExecuteAfterCall = (root: ts.Node, callNode: ts.Node, readNode: ts.Node): boolean => {
+    // Collect ancestor chains from callNode and readNode up to root.
+    const ancestorsOf = (n: ts.Node): ts.Node[] => {
+      const chain: ts.Node[] = [];
+      let cur: ts.Node | undefined = n;
+      while (cur) {
+        chain.push(cur);
+        if (cur === root) break;
+        cur = cur.parent;
+      }
+      return chain;
+    };
+    const callChain = ancestorsOf(callNode);
+    const readChain = ancestorsOf(readNode);
+    // If readNode or callNode is nested inside a closure/local function below root, execution
+    // order (later invocation or hoisted function declaration) may defy textual source order.
+    const hasNestedFn = (chain: ts.Node[]): boolean => {
+      for (let i = 0; i < chain.length; i++) {
+        const a = chain[i]!;
+        if (a === root) break;
+        if (
+          ts.isArrowFunction(a) ||
+          ts.isFunctionExpression(a) ||
+          ts.isFunctionDeclaration(a) ||
+          ts.isMethodDeclaration(a)
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (hasNestedFn(readChain) || hasNestedFn(callChain)) return true;
+    const callSet = new Set(callChain);
+    let lcaIdxInRead = -1;
+    for (let i = 0; i < readChain.length; i++) {
+      if (callSet.has(readChain[i]!)) {
+        lcaIdxInRead = i;
+        break;
+      }
+    }
+    const lca = lcaIdxInRead >= 0 ? readChain[lcaIdxInRead]! : root;
+    const lcaIdxInCall = callChain.indexOf(lca);
+    const callChild = lcaIdxInCall > 0 ? callChain[lcaIdxInCall - 1] : undefined;
+    const readChild = lcaIdxInRead > 0 ? readChain[lcaIdxInRead - 1] : undefined;
+    // If callNode is inside any loop that ALSO encloses readNode (including callNode === readNode
+    // for a helper call inside a loop that both reads and passes an object to a .d.ts call),
+    // a later iteration can execute readNode after callNode even if readNode is textually earlier.
+    for (let i = lcaIdxInRead; i < readChain.length; i++) {
+      const a = readChain[i]!;
+      if (ts.isForStatement(a) || ts.isForOfStatement(a) || ts.isForInStatement(a) || ts.isWhileStatement(a) || ts.isDoStatement(a)) {
+        return true;
+      }
+    }
+    if (callNode === readNode) return false;
+    // Mutually exclusive branches of the same if / conditional / switch cannot execute sequentially.
+    if (ts.isIfStatement(lca) && callChild && readChild && callChild !== readChild) {
+      const inThen = (c: ts.Node) => c === lca.thenStatement;
+      const inElse = (c: ts.Node) => lca.elseStatement !== undefined && c === lca.elseStatement;
+      if ((inThen(callChild) && inElse(readChild)) || (inElse(callChild) && inThen(readChild))) {
+        return false;
+      }
+    }
+    if (ts.isConditionalExpression(lca) && callChild && readChild && callChild !== readChild) {
+      if ((callChild === lca.whenTrue && readChild === lca.whenFalse) || (callChild === lca.whenFalse && readChild === lca.whenTrue)) {
+        return false;
+      }
+    }
+    if (ts.isCaseBlock(lca) && callChild && readChild && callChild !== readChild) {
+      const clauses = lca.clauses;
+      const callIdx = clauses.findIndex((c) => c === callChild);
+      const readIdx = clauses.findIndex((c) => c === readChild);
+      if (callIdx >= 0 && readIdx >= 0) {
+        if (readIdx < callIdx) return false;
+        const noFallthrough = clauses.slice(callIdx, readIdx).every((cl) => {
+          const last = cl.statements[cl.statements.length - 1];
+          return last !== undefined && (ts.isReturnStatement(last) || ts.isThrowStatement(last) || ts.isBreakStatement(last));
+        });
+        if (noFallthrough) return false;
+      }
+    }
+    // Conservative source-order check (including readNode nested inside callNode's later arguments).
+    return readNode.getEnd() > callNode.getStart();
+  };
+
+  const isFreshImmutableLiteral = (node: ts.Expression, t: LeanType): boolean => {
+    let cur = node;
+    while (ts.isParenthesizedExpression(cur) || ts.isAsExpression(cur)) cur = cur.expression;
+    if (ts.isObjectLiteralExpression(cur)) {
+      return cur.properties.every((p) => {
+        if (ts.isPropertyAssignment(p)) {
+          let v = p.initializer;
+          while (ts.isParenthesizedExpression(v)) v = v.expression;
+          return ts.isStringLiteral(v) || ts.isNumericLiteral(v) || v.kind === ts.SyntaxKind.TrueKeyword || v.kind === ts.SyntaxKind.FalseKeyword || v.kind === ts.SyntaxKind.NullKeyword;
+        }
+        return false;
+      });
+    }
+    return isStrictlyImmutableType(t);
+  };
+
+  const tryTransDtsWorldCall = (
+    name: string,
+    spec: string,
+    expr: ts.CallExpression,
+    env: Map<string, LeanType>,
+    sctx: StmtCtx,
+    memberName?: string,
+  ): TypedExpr | undefined => {
+    if ((!sctx.canUseWorldState && !sctx.inVoidEffect) || sctx.inAsync || sctx.tryTarget) return undefined;
+    const dts = resolvePackageDtsExport(typeLoader, currentMod.dir, spec, name);
+    if (!dts) return undefined;
+    let decls: ts.FunctionDeclaration[] | undefined;
+    let declEnv = dts.env;
+    if (memberName === undefined && dts.kind === "function") {
+      decls = dts.decls;
+    } else if (memberName !== undefined && dts.kind === "namespace") {
+      const found: ts.FunctionDeclaration[] = [];
+      const scanNs = (body: ts.ModuleBody | undefined): void => {
+        if (!body) return;
+        if (ts.isModuleBlock(body)) {
+          for (const st of body.statements) {
+            if (ts.isFunctionDeclaration(st) && st.name?.text === memberName) found.push(st);
+          }
+        } else if (ts.isModuleDeclaration(body)) {
+          scanNs(body.body);
+        }
+      };
+      for (const nsDecl of dts.decls) scanNs(nsDecl.body);
+      if (found.length > 0) decls = found;
+    }
+    if (!decls || decls.length === 0) return undefined;
+
+    for (const decl of decls) {
+      if (decl.typeParameters && decl.typeParameters.length > 0) continue;
+      if (decl.parameters.some((p) => p.dotDotDotToken)) continue;
+      const minArgs = decl.parameters.filter((p) => !p.questionToken && !p.initializer).length;
+      if (expr.arguments.length < minArgs || expr.arguments.length > decl.parameters.length) continue;
+      let retType: LeanType | undefined;
+      try {
+        retType = annotationType(decl.type, `return type of '${name}'`, expr, new Set(), declEnv);
+      } catch {
+        continue;
+      }
+      if (!retType) continue;
+      if (retType === "Unit" && !sctx.inVoidEffect) continue;
+      const typeHasDisallowedDtsRet = (t: LeanType): boolean => {
+        if (typeof t === "string") return false;
+        if (isNullishLitType(t)) return true;
+        switch (t.kind) {
+          case "fun":
+          case "async":
+          case "except":
+          case "never":
+          case "nullish":
+          case "tryExcept":
+          case "outcome":
+            return true;
+          case "opaque":
+          case "charcode":
+            return false;
+          case "list":
+          case "option":
+            return typeHasDisallowedDtsRet(t.elem);
+          case "prod":
+            return sameLeanType(t.fst, WORLD_TYPE) || typeHasDisallowedDtsRet(t.fst) || typeHasDisallowedDtsRet(t.snd);
+          case "record":
+            return t.fields.some((f) => typeHasDisallowedDtsRet(f.type));
+          case "taggedUnion":
+            return t.branches.some((b) => b.payload.fields.some((f) => typeHasDisallowedDtsRet(f.type)));
+          case "typeofUnion":
+            return t.branches.some((b) => typeHasDisallowedDtsRet(b.type));
+        }
+      };
+      if (typeHasDisallowedDtsRet(retType)) {
+        continue;
+      }
+      const paramTypes: LeanType[] = [];
+      let paramsOk = true;
+      for (let i = 0; i < expr.arguments.length; i++) {
+        const p = decl.parameters[i]!;
+        let pt: LeanType | undefined;
+        try {
+          pt = annotationType(p.type, `parameter ${i + 1} of '${name}'`, expr, new Set(), declEnv);
+        } catch {
+          paramsOk = false;
+          break;
+        }
+        if (!pt || typeContainsFun(pt)) {
+          paramsOk = false;
+          break;
+        }
+        if (
+          p.questionToken &&
+          !isOptionType(pt) &&
+          pt !== "TsErr" &&
+          !(isOpaqueType(pt) && (pt.name === "any" || pt.name === "unknown"))
+        ) {
+          pt = optionType(pt);
+        }
+        paramTypes.push(pt);
+      }
+      if (!paramsOk) continue;
+
+      // Translate and coerce arguments against this overload's expected parameter types.
+      const savedAbstracts = currentAbstracts ? new Map(currentAbstracts) : undefined;
+      const savedWorldUsed = currentWorldUsedRef?.used;
+      const savedDtsCalls = currentDtsNonPrimCalls ? [...currentDtsNonPrimCalls] : undefined;
+      const savedDtsRetNonPrims = currentDtsReturnedNonPrims ? [...currentDtsReturnedNonPrims] : undefined;
+      const savedAllDtsCalls = currentAllDtsCallNodes ? [...currentAllDtsCallNodes] : undefined;
+      const savedPureReads = currentPureNonPrimReads ? [...currentPureNonPrimReads] : undefined;
+      const mutContainers = new Set<string>([...sctx.mutArrays, ...(sctx.mutMaps ?? [])]);
+      const exprRefsAnyMutContainer = (n: ts.Node): boolean => {
+        if (mutContainers.size === 0) return false;
+        let hit = false;
+        const visit = (cur: ts.Node): void => {
+          if (hit) return;
+          if (ts.isIdentifier(cur)) {
+            const p = cur.parent;
+            if (p && ts.isPropertyAccessExpression(p) && p.name === cur) return;
+            if (p && ts.isPropertyAssignment(p) && p.name === cur) return;
+            if (mutContainers.has(cur.text)) {
+              hit = true;
+              return;
+            }
+          }
+          ts.forEachChild(cur, visit);
+        };
+        visit(n);
+        return hit;
+      };
+      let argTs: TypedExpr[] | undefined;
+      try {
+        argTs = expr.arguments.map((a, i) => transExpr(a, env, paramTypes[i], sctx));
+        // Validate every argument can coerce cleanly to paramTypes[i] and does not pass local mutable containers.
+        for (let i = 0; i < argTs.length; i++) {
+          const a = argTs[i]!;
+          const rawArgNode = expr.arguments[i]!;
+          const unwrappedType = isWorldExceptType(a.type)
+            ? (a.type.snd as ExceptLeanType).elem
+            : isWorldValType(a.type)
+            ? a.type.snd
+            : isExceptType(a.type)
+            ? a.type.elem
+            : a.type;
+          if (typeContainsFun(unwrappedType)) {
+            argTs = undefined;
+            break;
+          }
+          if (exprRefsAnyMutContainer(rawArgNode)) {
+            argTs = undefined;
+            break;
+          }
+          coerceExpr({ code: "x", type: unwrappedType }, paramTypes[i]!, rawArgNode, `argument ${i + 1} of '${name}'`);
+        }
+      } catch {
+        argTs = undefined;
+      }
+      if (!argTs) {
+        if (savedAbstracts && currentAbstracts) {
+          currentAbstracts.clear();
+          for (const [k, v] of savedAbstracts) currentAbstracts.set(k, v);
+        }
+        if (currentWorldUsedRef && savedWorldUsed !== undefined) currentWorldUsedRef.used = savedWorldUsed;
+        if (savedDtsCalls && currentDtsNonPrimCalls) {
+          currentDtsNonPrimCalls.length = 0;
+          currentDtsNonPrimCalls.push(...savedDtsCalls);
+        }
+        if (savedDtsRetNonPrims && currentDtsReturnedNonPrims) {
+          currentDtsReturnedNonPrims.length = 0;
+          currentDtsReturnedNonPrims.push(...savedDtsRetNonPrims);
+        }
+        if (savedAllDtsCalls && currentAllDtsCallNodes) {
+          currentAllDtsCallNodes.length = 0;
+          currentAllDtsCallNodes.push(...savedAllDtsCalls);
+        }
+        if (savedPureReads && currentPureNonPrimReads) {
+          currentPureNonPrimReads.length = 0;
+          currentPureNonPrimReads.push(...savedPureReads);
+        }
+        continue;
+      }
+
+      const fullExport = memberName ? `${name}.${memberName}` : name;
+      const sigHash = createHash("sha256")
+        .update(`dts:${dts.pkgName}@${dts.pkgVersion}\0${dts.contentHash}\0${fullExport}\0${paramTypes.map(typeKey).join(",")}\0${typeKey(retType)}`)
+        .digest("hex")
+        .slice(0, 14);
+      const absName = leanIdent(`tsDts_${fullExport.replace(/[^A-Za-z0-9_]/g, "_")}_${sigHash}`);
+
+      return bindExceptList(argTs, env, (codes, types) => {
+        const coercedCodes = codes.map((c, i) =>
+          coerceExpr({ code: c, type: types[i]! }, paramTypes[i]!, expr.arguments[i]!, `argument ${i + 1} of '${fullExport}'`).code,
+        );
+        currentAllDtsCallNodes?.push(expr);
+        for (let i = 0; i < paramTypes.length; i++) {
+          const pt = paramTypes[i]!;
+          if (!isStrictlyImmutableType(pt) && !isFreshImmutableLiteral(expr.arguments[i]!, types[i]!)) {
+            currentDtsNonPrimCalls?.push({ callNode: expr, argType: pt });
+          }
+        }
+        if (!isStrictlyImmutableType(retType!)) {
+          currentDtsReturnedNonPrims?.push({ callNode: expr, retType: retType! });
+        }
+        if (sctx.inVoidEffect && retType === "Unit") {
+          const fnType = funTypeOfSig([WORLD_TYPE, ...paramTypes], WORLD_TYPE);
+          currentAbstracts?.set(absName, { tsName: absName, leanName: absName, type: fnType });
+          return {
+            code: `(fun (${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)}) => (${absName} ${[WORLD_VAR, ...coercedCodes].join(" ")}))`,
+            type: funType(WORLD_TYPE, WORLD_TYPE),
+          };
+        }
+        markWorldUsed();
+        const fnType = funTypeOfSig([WORLD_TYPE, ...paramTypes], worldValType(retType!));
+        currentAbstracts?.set(absName, { tsName: absName, leanName: absName, type: fnType });
+        const declRetNullOnly =
+          decl.type !== undefined &&
+          ts.isUnionTypeNode(decl.type) &&
+          decl.type.types.some((m) => m.kind === ts.SyntaxKind.NullKeyword || (ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword)) &&
+          !decl.type.types.some((m) => m.kind === ts.SyntaxKind.UndefinedKeyword);
+        const declRetUndefOnly = isUndefOnlyTypeNode(decl.type);
+        return {
+          code: `(${absName} ${[WORLD_VAR, ...coercedCodes].join(" ")})`,
+          type: worldValType(retType!),
+          ...(declRetNullOnly ? { nullOnly: true } : {}),
+          ...(declRetUndefOnly ? { undefOnly: true } : {}),
+        };
+      });
+    }
+    return undefined;
+  };
+
   const transLibraryCall = (
     name: string,
     spec: string,
@@ -4528,17 +5399,68 @@ export function translateSource(
     expected?: LeanType,
     expectedCod?: LeanType,
   ): TypedExpr => {
-    let argTs = expr.arguments.map((a) => transExpr(a, env, undefined, sctx));
+    const savedAbstracts = currentAbstracts ? new Map(currentAbstracts) : undefined;
+    const savedWorldUsed = currentWorldUsedRef?.used;
+    const savedDtsCalls = currentDtsNonPrimCalls ? [...currentDtsNonPrimCalls] : undefined;
+    const savedDtsRetNonPrims = currentDtsReturnedNonPrims ? [...currentDtsReturnedNonPrims] : undefined;
+    const savedAllDtsCalls = currentAllDtsCallNodes ? [...currentAllDtsCallNodes] : undefined;
+    const savedPureReads = currentPureNonPrimReads ? [...currentPureNonPrimReads] : undefined;
+    const restoreLibState = (): void => {
+      if (savedAbstracts && currentAbstracts) {
+        currentAbstracts.clear();
+        for (const [k, v] of savedAbstracts) currentAbstracts.set(k, v);
+      }
+      if (currentWorldUsedRef && savedWorldUsed !== undefined) currentWorldUsedRef.used = savedWorldUsed;
+      if (savedDtsCalls && currentDtsNonPrimCalls) {
+        currentDtsNonPrimCalls.length = 0;
+        currentDtsNonPrimCalls.push(...savedDtsCalls);
+      }
+      if (savedDtsRetNonPrims && currentDtsReturnedNonPrims) {
+        currentDtsReturnedNonPrims.length = 0;
+        currentDtsReturnedNonPrims.push(...savedDtsRetNonPrims);
+      }
+      if (savedAllDtsCalls && currentAllDtsCallNodes) {
+        currentAllDtsCallNodes.length = 0;
+        currentAllDtsCallNodes.push(...savedAllDtsCalls);
+      }
+      if (savedPureReads && currentPureNonPrimReads) {
+        currentPureNonPrimReads.length = 0;
+        currentPureNonPrimReads.push(...savedPureReads);
+      }
+    };
+    let argTs: TypedExpr[] | undefined;
+    try {
+      argTs = expr.arguments.map((a) => transExpr(a, env, undefined, sctx));
+    } catch (argErr) {
+      restoreLibState();
+      const dtsFallback = tryTransDtsWorldCall(name, spec, expr, env, sctx);
+      if (dtsFallback) return dtsFallback;
+      throw argErr;
+    }
     const dir = dirname(resolve(fileName));
-    const infer = (types: LeanType[]): ReturnType<typeof inferLibraryFunction> => {
+    const infer = (types: LeanType[]): ReturnType<typeof inferLibraryFunction> | undefined => {
       try {
         return inferLibraryFunction(spec, name, types, dir);
+      } catch (e) {
+        if (e instanceof InferError) return undefined;
+        throw e;
+      }
+    };
+    const pureArgTypes = argTs.map((t) => t.type);
+    const hasWorldArg = pureArgTypes.some((t) => isWorldValType(t) || isExceptType(t));
+    let def = hasWorldArg ? undefined : infer(pureArgTypes);
+    if (!def) {
+      restoreLibState();
+      const dtsFallback = tryTransDtsWorldCall(name, spec, expr, env, sctx);
+      if (dtsFallback) return dtsFallback;
+      // Re-run inferLibraryFunction to surface its exact InferError diagnostic.
+      try {
+        def = inferLibraryFunction(spec, name, pureArgTypes, dir);
       } catch (e) {
         if (e instanceof InferError) return fail(expr, e.message);
         throw e;
       }
-    };
-    let def = infer(argTs.map((t) => t.type));
+    }
     let inputType = def.kind === "curried" ? def.inputType! : undefined;
     // Propagate charCodeType (Option Int) domain expectations into inferred predicates
     // and predicate combinators, re-verifying combinators against NaN pass-through.
@@ -4552,7 +5474,7 @@ export function translateSource(
         const specArgs = expr.arguments.map((a) => transExpr(a, env, expected, sctx));
         if (specArgs.every((t) => isCharCodePredType(t.type))) {
           const specDef = infer(specArgs.map((t) => t.type));
-          if (specDef.kind === "curried" && specDef.term.k === def.term.k) {
+          if (specDef && specDef.kind === "curried" && specDef.term.k === def.term.k) {
             argTs = specArgs;
             def = specDef;
             inputType = charCodeType;
@@ -4745,6 +5667,7 @@ export function translateSource(
       };
     if (ts.isObjectBindingPattern(pat)) {
       if (!isRecordType(srcType)) return fail(at, `object destructuring requires a record type (got ${leanTypeCode(srcType)})`);
+      recordPureNonPrimRead(at, srcType);
       const wraps: ((innerCode: string) => string)[] = [];
       for (const el of pat.elements) {
         if (el.dotDotDotToken) return fail(el, "rest element in object destructuring is not supported");
@@ -4764,6 +5687,7 @@ export function translateSource(
       return composeWraps(wraps);
     }
     if (ts.isArrayBindingPattern(pat)) {
+      recordPureNonPrimRead(at, srcType);
       if (isProdType(srcType)) {
         const comps = flattenProd(srcType)!;
         if (pat.elements.length > comps.length) return fail(at, `tuple destructuring has ${pat.elements.length} bindings, but tuple has ${comps.length} elements`);
@@ -4986,6 +5910,15 @@ export function translateSource(
       innerEnv.set(v, elem);
       const inner = toJsBool(v, elem, innerEnv, node, context, negate);
       return `(Option.elim ${code} ${negate ? "true" : "false"} (fun (${v} : ${leanTypeCode(elem)}) => ${inner}))`;
+    }
+    if (isNullishType(type)) {
+      const elem = type.elem;
+      const v = freshVar("nulVal", env);
+      const innerEnv = new Map(env);
+      innerEnv.set(v, elem);
+      const inner = toJsBool(v, elem, innerEnv, node, context, negate);
+      const nullRes = negate ? "true" : "false";
+      return `(match ${code} with | .nullVal => ${nullRes} | .undefVal => ${nullRes} | .val ${v} => ${inner})`;
     }
     return fail(node, `${context}: JS truthiness of ${leanTypeCode(type)} is not supported`);
   };
@@ -5224,8 +6157,8 @@ export function translateSource(
     let c = cond;
     while (ts.isParenthesizedExpression(c)) c = c.expression;
     let negated = false;
-    if (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken) {
-      negated = true;
+    while (ts.isPrefixUnaryExpression(c) && c.operator === ts.SyntaxKind.ExclamationToken) {
+      negated = !negated;
       c = c.operand;
       while (ts.isParenthesizedExpression(c)) c = c.expression;
     }
@@ -5260,6 +6193,29 @@ export function translateSource(
       code: `(let ${falsyVar} : ${leanTypeCode(resultType)} := ${falsyCode}; match ${vLean} with | none => ${falsyVar} | some ${valVar} => (if ${innerCond} then (let ${vLean} : ${leanTypeCode(check.innerType)} := ${valVar}; ${truthyCode}) else ${falsyVar}))`,
       type: resultType,
     };
+  };
+
+  const resolveTaggedLiteralKey = (
+    node: ts.Expression,
+    tagType: "Bool" | "String",
+    env: Map<string, LeanType>,
+  ): string | undefined => {
+    let lit = node;
+    while (ts.isParenthesizedExpression(lit)) lit = lit.expression;
+    if (tagType === "Bool") {
+      if (lit.kind === ts.SyntaxKind.TrueKeyword) return "true";
+      if (lit.kind === ts.SyntaxKind.FalseKeyword) return "false";
+      return undefined;
+    }
+    if (ts.isStringLiteral(lit) || ts.isNoSubstitutionTemplateLiteral(lit)) return lit.text;
+    if (ts.isPropertyAccessExpression(lit) && ts.isIdentifier(lit.expression) && !env.has(lit.expression.text)) {
+      const eInfo = resolveEnumInTypeEnv(currentMod.typeEnv, lit.expression.text);
+      if (eInfo && eInfo.kind === "string") {
+        const val = eInfo.members.get(lit.name.text);
+        if (typeof val === "string") return val;
+      }
+    }
+    return undefined;
   };
 
   /** Detect discriminated-union tag checks like `res.ok`, `!res.ok`, `res.ok === true`,
@@ -5305,15 +6261,7 @@ export function translateSource(
       const info = leftInfo ?? rightInfo;
       const litNode = leftInfo ? c.right : c.left;
       if (!info) return undefined;
-      let lit = litNode;
-      while (ts.isParenthesizedExpression(lit)) lit = lit.expression;
-      let tagKey: string | undefined;
-      if (info.unionType.tagType === "Bool") {
-        if (lit.kind === ts.SyntaxKind.TrueKeyword) tagKey = "true";
-        else if (lit.kind === ts.SyntaxKind.FalseKeyword) tagKey = "false";
-      } else if (info.unionType.tagType === "String" && ts.isStringLiteral(lit)) {
-        tagKey = lit.text;
-      }
+      const tagKey = resolveTaggedLiteralKey(litNode, info.unionType.tagType, env);
       if (tagKey === undefined) return undefined;
       const matchIdx = info.unionType.branches.findIndex((b) => b.tagKey === tagKey);
       if (matchIdx === -1) return undefined;
@@ -5327,12 +6275,13 @@ export function translateSource(
     return undefined;
   };
 
-  /** Detect `typeof x === "string"` / `typeof x !== "string"` (and `!` negation) on an
-   *  immutable `typeofUnion`-typed variable for sound branch narrowing. */
+  /** Detect `typeof x === "string"` / `typeof x !== "string"` / `Array.isArray(x)` (and `!` negation)
+   *  on an immutable `typeofUnion`-typed variable for sound branch narrowing. */
   const parseTypeofUnionCheck = (
     cond: ts.Expression,
     env: Map<string, LeanType>,
     mutVars: ReadonlySet<string>,
+    uncheckedCastVars?: ReadonlySet<string>,
   ): { varName: string; unionType: TypeofUnionLeanType; matchIdx: number; negated: boolean } | undefined => {
     let c = cond;
     while (ts.isParenthesizedExpression(c)) c = c.expression;
@@ -5341,6 +6290,45 @@ export function translateSource(
       negated = true;
       c = c.operand;
       while (ts.isParenthesizedExpression(c)) c = c.expression;
+    }
+    // Sound `Array.isArray(x)` narrowing when exactly one branch is an array and every other branch is provably non-array.
+    if (
+      ts.isCallExpression(c) &&
+      c.arguments.length === 1 &&
+      ts.isPropertyAccessExpression(c.expression) &&
+      ts.isIdentifier(c.expression.expression) &&
+      c.expression.expression.text === "Array" &&
+      !env.has("Array") &&
+      c.expression.name.text === "isArray"
+    ) {
+      let inner: ts.Expression = c.arguments[0]!;
+      while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+      if (ts.isIdentifier(inner) && !mutVars.has(inner.text) && !uncheckedCastVars?.has(inner.text)) {
+        const t = env.get(inner.text);
+        if (t && isTypeofUnionType(t)) {
+          const listBranches = t.branches
+            .map((b, i) => ({ b, i }))
+            .filter(({ b }) => isListType(b.type) || isProdType(b.type) || b.type === "TsRegExpMatch");
+          const nonArrayBranches = t.branches.filter(
+            (b) =>
+              b.type === "String" ||
+              b.type === "Int" ||
+              b.type === "Bool" ||
+              b.type === "Unit" ||
+              b.type === "TsError" ||
+              isRecordType(b.type) ||
+              isTaggedUnionType(b.type),
+          );
+          if (listBranches.length === 1 && nonArrayBranches.length === t.branches.length - 1) {
+            return {
+              varName: inner.text,
+              unionType: t,
+              matchIdx: listBranches[0]!.i,
+              negated,
+            };
+          }
+        }
+      }
     }
     if (!ts.isBinaryExpression(c)) return undefined;
     const op = c.operatorToken.kind;
@@ -5445,14 +6433,17 @@ export function translateSource(
     }
     if (expr.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(expr) && expr.text === "undefined" && !env.has("undefined"))) {
       const isNull = expr.kind === ts.SyntaxKind.NullKeyword;
-      const expInner = expected && isExceptType(expected) ? expected.elem : expected;
+      const expW = expected && isWorldValType(expected) ? expected.snd : expected;
+      const expInner = expW && isExceptType(expW) ? expW.elem : expW;
       if (expInner === "TsErr") {
         return { code: isNull ? "TsErr.nullVal" : "TsErr.undef", type: "TsErr" };
       }
       if (expInner && isNullishType(expInner)) {
         return { code: isNull ? "TsNullish.nullVal" : "TsNullish.undefVal", type: expInner };
       }
-      if (expInner && isOptionType(expInner)) return { code: "none", type: expInner };
+      if (expInner && isOptionType(expInner)) {
+        return { code: "none", type: expInner, ...(isNull ? { nullOnly: true } : { undefOnly: true }) };
+      }
       if (!expInner && sctx.inferringReturn) {
         return { code: isNull ? "TsNullish.nullVal" : "TsNullish.undefVal", type: isNull ? NULL_LIT_TYPE : UNDEF_LIT_TYPE };
       }
@@ -5485,6 +6476,8 @@ export function translateSource(
           staticRecord: isMut ? undefined : sctx.localStaticRecords?.get(expr.text),
           staticRegex: isMut ? undefined : sctx.localRegexes?.get(expr.text),
           undefOnly: !isMut && Boolean(sctx.undefOnlyVars?.has(expr.text)),
+          nullOnly: !isMut && Boolean(sctx.nullOnlyVars?.has(expr.text)),
+          fromUncheckedCast: !isMut && Boolean(sctx.uncheckedCastVars?.has(expr.text)),
         };
       }
       if (!sctx.mutVars.has(expr.text) && sctx.localRegexes?.has(expr.text)) {
@@ -5560,7 +6553,28 @@ export function translateSource(
           return { code: `(${castFn} ${c})`, type: target };
         });
       }
-      return transExpr(expr.expression, env, target ?? expected, sctx);
+      const innerRaw = transExpr(expr.expression, env, target ?? expected, sctx);
+      const innerUnwrapped = isWorldValType(innerRaw.type)
+        ? innerRaw.type.snd
+        : isExceptType(innerRaw.type)
+        ? innerRaw.type.elem
+        : innerRaw.type;
+      const isUnknownish =
+        (isOpaqueType(innerUnwrapped) && (innerUnwrapped.name === "unknown" || innerUnwrapped.name === "any")) ||
+        (isOptionType(innerUnwrapped) && isOpaqueType(innerUnwrapped.elem) && (innerUnwrapped.elem.name === "unknown" || innerUnwrapped.elem.name === "any"));
+      if (target && isUnknownish && !sameLeanType(innerUnwrapped, target)) {
+        return bindExcept(innerRaw, env, (c, t) => {
+          if (target === "Int") {
+            // Soundness: TS `unknown as number` is erased at runtime (value may be NaN/float/non-number);
+            // lower to opaque JsNumber so only abstract comparisons are allowed, never Int arithmetic.
+            const pname = leanIdent(`tsCast_${typeKey(t)}_to_JsNumber`);
+            currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(t, JS_NUM_TYPE) });
+            return { code: `(${pname} ${c})`, type: JS_NUM_TYPE, fromUncheckedCast: true };
+          }
+          return fail(expr, `unchecked cast from ${leanTypeCode(t)} to ${leanTypeCode(target)} is not supported (JS erases 'as' casts at runtime)`);
+        });
+      }
+      return innerRaw;
     }
     if (ts.isNonNullExpression(expr)) {
       return transExpr(expr.expression, env, expected, sctx);
@@ -5568,6 +6582,11 @@ export function translateSource(
     if (ts.isTypeOfExpression(expr)) {
       const inner = transExpr(expr.expression, env, undefined, sctx);
       return bindExcept(inner, env, (c, t) => {
+        if (inner.fromUncheckedCast) {
+          const pname = leanIdent(`tsTypeOf_cast_${typeKey(t)}`);
+          currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(t, "String") });
+          return { code: `(${pname} ${c})`, type: "String" };
+        }
         const typeOfCode = (code: string, ty: LeanType, node?: ts.Expression, undefOnly = false): string => {
           if (ty === "Int") return `"number"`;
           if (ty === "String") return `"string"`;
@@ -5585,6 +6604,11 @@ export function translateSource(
           if (isOpaqueType(ty)) {
             const fnName = requireTypeOfParam(ty.name);
             return `(${fnName} ${code})`;
+          }
+          if (isFunType(ty) && ty.dom === "String" && isOptionType(ty.cod)) {
+            const pname = leanIdent(`tsTypeOf_map_${typeKey(ty)}`);
+            currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(ty, "String") });
+            return `(${pname} ${code})`;
           }
           if (isOptionType(ty)) {
             if (!undefOnly && !isUndefOnlyExpr(node, env, sctx)) {
@@ -5662,7 +6686,7 @@ export function translateSource(
         return { code: `(match ${vLean} with ${armsCode})`, type: unifiedType };
       }
       // Narrow `typeof x === "string" ? a : b` on typeof-discriminated union
-      const tyuCheck = parseTypeofUnionCheck(expr.condition, env, sctx.mutVars);
+      const tyuCheck = parseTypeofUnionCheck(expr.condition, env, sctx.mutVars, sctx.uncheckedCastVars);
       if (tyuCheck) {
         const { varName, unionType, matchIdx, negated } = tyuCheck;
         return emitTypeofUnionMatch(varName, unionType, env, expr, "ternary", (bi, armEnv) => {
@@ -5689,6 +6713,14 @@ export function translateSource(
           type: thenT.type,
         };
       }
+      const inferTernaryElseExpected = (thenType: LeanType, elseNode: ts.Expression): LeanType | undefined => {
+        if (expected) return expected;
+        const innerW = isWorldValType(thenType) ? thenType.snd : thenType;
+        const inner = isExceptType(innerW) ? innerW.elem : innerW;
+        if (isOptionType(inner) || isNullishType(inner) || isAsyncType(inner)) return inner;
+        if (isListType(inner) && !isNullOrUndefinedExpr(elseNode)) return inner;
+        return undefined;
+      };
       // Narrow `isPromise(x) ? promiseBranch : syncBranch` when x : TsAsync T
       const isProm = parseIsPromiseCheck(expr.condition, env);
       if (isProm) {
@@ -5717,7 +6749,7 @@ export function translateSource(
         const elseRaw = transExpr(
           expr.whenFalse,
           isNullCheck ? narrowEnv : env,
-          expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) ? thenRaw.type : undefined),
+          inferTernaryElseExpected(thenRaw.type, expr.whenFalse),
           sctx,
         );
         const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
@@ -5745,7 +6777,7 @@ export function translateSource(
           const elseRaw = transExpr(
             expr.whenFalse,
             env,
-            expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) || isListType(thenRaw.type) ? thenRaw.type : undefined),
+            inferTernaryElseExpected(thenRaw.type, expr.whenFalse),
             sctx,
           );
           const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
@@ -5764,7 +6796,7 @@ export function translateSource(
         const elseRaw = transExpr(
           expr.whenFalse,
           truthyCheck.negated ? narrowEnv : env,
-          expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) || isListType(thenRaw.type) ? thenRaw.type : undefined),
+          inferTernaryElseExpected(thenRaw.type, expr.whenFalse),
           sctx,
         );
         const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
@@ -5800,11 +6832,7 @@ export function translateSource(
             transExpr(
               falsyArm,
               env,
-              expected ??
-                (inferredTruthyType &&
-                (isOptionType(inferredTruthyType) || isAsyncType(inferredTruthyType) || isListType(inferredTruthyType))
-                  ? inferredTruthyType
-                  : undefined),
+              inferredTruthyType ? inferTernaryElseExpected(inferredTruthyType, falsyArm) : expected,
               sctx,
             ),
           expr,
@@ -5816,12 +6844,7 @@ export function translateSource(
       return bindExcept(condRaw, env, (cCode, cType) => {
         const condCode = toJsBool(cCode, cType, env, expr.condition, "ternary condition", false);
         const thenRaw = transExpr(expr.whenTrue, env, expected, sctx);
-        const elseRaw = transExpr(
-          expr.whenFalse,
-          env,
-          expected ?? (isOptionType(thenRaw.type) || isAsyncType(thenRaw.type) || isListType(thenRaw.type) ? thenRaw.type : undefined),
-          sctx,
-        );
+        const elseRaw = transExpr(expr.whenFalse, env, inferTernaryElseExpected(thenRaw.type, expr.whenFalse), sctx);
         const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
         return { code: `(if ${condCode} then ${thenT.code} else ${elseT.code})`, type: thenT.type };
       });
@@ -5952,6 +6975,137 @@ export function translateSource(
           }
         }
 
+        if (ts.isIdentifier(objNode) && objNode.text === "Array" && !env.has("Array") && prop === "isArray") {
+          if (expr.arguments.length !== 1) fail(expr, "Array.isArray() takes exactly 1 argument");
+          const argRaw = transExpr(expr.arguments[0]!, env, undefined, sctx);
+          return bindExcept(argRaw, env, (aCode, aType) => {
+            recordPureNonPrimRead(expr, aType);
+            if (argRaw.fromUncheckedCast) {
+              const pname = leanIdent(`tsIsArray_cast_${typeKey(aType)}`);
+              currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(aType, "Bool") });
+              return { code: `(${pname} ${aCode})`, type: "Bool" };
+            }
+            const emitIsArray = (code: string, ty: LeanType): string => {
+              if (isListType(ty) || isProdType(ty) || ty === "TsRegExpMatch") return "true";
+              if (
+                ty === "String" ||
+                ty === "Int" ||
+                ty === "Bool" ||
+                ty === "Unit" ||
+                ty === "TsError" ||
+                isRecordType(ty) ||
+                isTaggedUnionType(ty)
+              ) {
+                return "false";
+              }
+              if (isOptionType(ty)) {
+                const v = freshVar("arrVal", env);
+                const inner = emitIsArray(v, ty.elem);
+                if (inner === "false") return "false";
+                if (inner === "true") return `(${code}.isSome)`;
+                return `(Option.elim ${code} false (fun (${v} : ${leanTypeCode(ty.elem)}) => ${inner}))`;
+              }
+              if (isTypeofUnionType(ty)) {
+                const len = ty.branches.length;
+                const arms = ty.branches
+                  .map((b, i) => {
+                    const bv = freshVar("arrBr", env);
+                    return `| ${taggedUnionPat(i, len, bv)} => ${emitIsArray(bv, b.type)}`;
+                  })
+                  .join(" ");
+                return `(match ${code} with ${arms})`;
+              }
+              if (isOpaqueType(ty)) {
+                const pname = leanIdent(`tsIsArray_${ty.name}`);
+                currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(ty, "Bool") });
+                return `(${pname} ${code})`;
+              }
+              if (ty === "TsErr") {
+                const pname = leanIdent("tsIsArray_TsErr");
+                currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType("TsErr", "Bool") });
+                return `(${pname} ${code})`;
+              }
+              return fail(expr, `Array.isArray() is not supported on type ${leanTypeCode(ty)}`);
+            };
+            return { code: emitIsArray(aCode, aType), type: "Bool" };
+          });
+        }
+
+        // Object.hasOwn(obj, key) / Object.prototype.hasOwnProperty.call(obj, key) / {}.hasOwnProperty.call(obj, key)
+        const isObjectHasOwnCall =
+          (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "hasOwn") ||
+          (prop === "call" &&
+            ts.isPropertyAccessExpression(objNode) &&
+            objNode.name.text === "hasOwnProperty" &&
+            ((ts.isPropertyAccessExpression(objNode.expression) &&
+              objNode.expression.name.text === "prototype" &&
+              ts.isIdentifier(objNode.expression.expression) &&
+              objNode.expression.expression.text === "Object" &&
+              !env.has("Object")) ||
+              (ts.isObjectLiteralExpression(objNode.expression) && objNode.expression.properties.length === 0)));
+        if (isObjectHasOwnCall) {
+          if (expr.arguments.length !== 2) fail(expr, "Object.hasOwn / hasOwnProperty.call takes exactly 2 arguments (obj, key)");
+          const targetRaw = transExpr(expr.arguments[0]!, env, undefined, sctx);
+          const keyRaw = transExpr(expr.arguments[1]!, env, undefined, sctx);
+          return bindExceptList([targetRaw, keyRaw], env, ([tCode, kCode], [tType, kType]) => {
+            let keyStrCode: string;
+            if (kType === "String") {
+              keyStrCode = kCode!;
+            } else if (kType === "Int") {
+              keyStrCode = `(toString ${kCode!})`;
+            } else if (isOptionType(kType!) && kType.elem === "String") {
+              if (!keyRaw.undefOnly && !isUndefOnlyExpr(expr.arguments[1]!, env, sctx)) {
+                return fail(expr.arguments[1]!, "hasOwn key of type 'string | null' is not supported (JS ToPropertyKey maps null to \"null\" and undefined to \"undefined\")");
+              }
+              keyStrCode = `(Option.getD ${kCode!} "undefined")`;
+            } else {
+              return fail(expr.arguments[1]!, `Object.hasOwn key must be string, number, or string | undefined (got ${leanTypeCode(kType!)})`);
+            }
+            recordPureNonPrimRead(expr, tType!);
+            if (targetRaw.staticRecord) {
+              const ownKeys = [...targetRaw.staticRecord.ownKeys].sort();
+              if (ownKeys.length === 0) return { code: "false", type: "Bool" };
+              const kv = freshVar("ownKey", env);
+              const checks = ownKeys.map((k) => `(decide (${kv} = ${JSON.stringify(k)}))`).join(" || ");
+              return { code: `(let ${kv} : String := ${keyStrCode}; (${checks}))`, type: "Bool" };
+            }
+            if (targetRaw.staticMap?.entries) {
+              const entries = targetRaw.staticMap.entries;
+              if (entries.length === 0) return { code: "false", type: "Bool" };
+              const kv = freshVar("ownKey", env);
+              const checks = entries.map((e) => `(decide (${kv} = ${e.keyCode}))`).join(" || ");
+              return { code: `(let ${kv} : String := ${keyStrCode}; (${checks}))`, type: "Bool" };
+            }
+            // Soundness: on non-static non-nullish containers (`Record<string, V>`, closed records, lists),
+            // do NOT equate `Object.hasOwn(obj, k)` with `(obj k).isSome` (an own property may hold `undefined`).
+            // Model via a universally-quantified abstract predicate `tsHasOwn_<T> : T -> String -> Bool`
+            // (still rejects nullish/unknown receivers because `Object.hasOwn(null, k)` throws TypeError).
+            if (
+              isRecordType(tType!) ||
+              isListType(tType!) ||
+              (isFunType(tType!) && (tType.dom === "String" || tType.dom === "Int"))
+            ) {
+              const pname = leanIdent(`tsHasOwn_${typeKey(tType!)}`);
+              currentAbstracts?.set(pname, {
+                tsName: pname,
+                leanName: pname,
+                type: funType(tType!, funType("String", "Bool")),
+              });
+              return { code: `(${pname} ${tCode!} ${keyStrCode})`, type: "Bool" };
+            }
+            return fail(expr, `Object.hasOwn / hasOwnProperty.call is not supported on receiver type ${leanTypeCode(tType!)}`);
+          });
+        }
+
+        // Namespace import member call: `import * as ns from "pkg"; ns.fn(...)`
+        if (ts.isIdentifier(objNode) && !env.has(objNode.text) && currentMod.namespaceImports.has(objNode.text)) {
+          const nsSpec = currentMod.namespaceImports.get(objNode.text)!;
+          const dtsRes =
+            tryTransDtsWorldCall(prop, nsSpec, expr, env, sctx) ??
+            tryTransDtsWorldCall("default", nsSpec, expr, env, sctx, prop);
+          if (dtsRes) return dtsRes;
+        }
+
         if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "entries") {
           if (expr.arguments.length !== 1) fail(expr, "Object.entries() takes exactly 1 argument");
           const argRaw = transExpr(expr.arguments[0]!, env, undefined, sctx);
@@ -5962,6 +7116,7 @@ export function translateSource(
                 `Object.entries() is only supported on closed concrete record types (got ${leanTypeCode(aType)})`,
               );
             }
+            recordPureNonPrimRead(expr, aType);
             const { fnName, entryValType } = requireObjectEntriesParam(aType);
             return {
               code: `(${fnName} ${aCode})`,
@@ -6017,6 +7172,18 @@ export function translateSource(
         }
 
         // Method calls on values
+        const transMethodRecv = (exp?: LeanType): TypedExpr => {
+          const r = transExpr(objNode, env, exp, sctx);
+          const innerT = isWorldExceptType(r.type)
+            ? (r.type.snd as ExceptLeanType).elem
+            : isWorldValType(r.type)
+            ? r.type.snd
+            : isExceptType(r.type)
+            ? r.type.elem
+            : r.type;
+          recordPureNonPrimRead(expr, innerT);
+          return r;
+        };
         if (prop === "toString") {
           if (expr.arguments.length !== 0) fail(expr, "toString() takes no arguments");
           const obj = transExpr(objNode, env, undefined, sctx);
@@ -6173,7 +7340,7 @@ export function translateSource(
         };
         if (prop === "map") {
           if (expr.arguments.length !== 1) fail(expr, `map takes exactly 1 argument (the callback), got ${expr.arguments.length}`);
-          const recvRaw = transExpr(objNode, env, undefined, sctx);
+          const recvRaw = transMethodRecv(undefined);
           const optChain = isOptionalShortCircuitChain(expr.expression);
           return bindExcept(recvRaw, env, (recvCode, recvType) => {
             const buildMapCall = (listCode: string, elemType: LeanType, cbExp: LeanType | undefined): TypedExpr => {
@@ -6239,7 +7406,7 @@ export function translateSource(
         }
         if (prop === "flatMap") {
           if (expr.arguments.length !== 1) fail(expr, `flatMap takes exactly 1 argument`);
-          const recvRaw = transExpr(objNode, env, undefined, sctx);
+          const recvRaw = transMethodRecv(undefined);
           return bindExcept(recvRaw, env, (recvCode, recvType) => {
             if (!isListType(recvType)) return fail(objNode, `.flatMap needs a list receiver (got ${leanTypeCode(recvType)})`);
             const cb = transUnaryCb(expr.arguments[0]!, recvType.elem, env, sctx, "flatMap", expected);
@@ -6249,7 +7416,7 @@ export function translateSource(
         }
         if (prop === "filter" || prop === "find" || prop === "some" || prop === "every") {
           if (expr.arguments.length !== 1) fail(expr, `${prop}() takes exactly 1 argument (the predicate)`);
-          const recvRaw = transExpr(objNode, env, undefined, sctx);
+          const recvRaw = transMethodRecv(undefined);
           return bindExcept(recvRaw, env, (recvCode, recvType) => {
             if (!isListType(recvType)) return fail(objNode, `.${prop} needs a list receiver (got ${leanTypeCode(recvType)})`);
             const elem = recvType.elem;
@@ -6413,7 +7580,7 @@ export function translateSource(
         }
         if (prop === "findIndex") {
           if (expr.arguments.length !== 1) fail(expr, `.findIndex() takes exactly 1 argument (the predicate)`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           return bindExcept(recv, env, (recvCode, recvType) => {
             if (!isListType(recvType)) return fail(objNode, `.findIndex needs a list receiver (got ${leanTypeCode(recvType)})`);
             const cbNode = expr.arguments[0]!;
@@ -6429,7 +7596,7 @@ export function translateSource(
         }
         if (prop === "indexOf") {
           if (expr.arguments.length < 1 || expr.arguments.length > 2) fail(expr, `.indexOf() takes 1 or 2 arguments`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           if (recv.type === "String") {
             const needle = transExpr(expr.arguments[0]!, env, "String", sctx);
             if (needle.type !== "String") return fail(expr.arguments[0]!, `.indexOf() argument must be String (got ${leanTypeCode(needle.type)})`);
@@ -6451,7 +7618,7 @@ export function translateSource(
         }
         if (prop === "reduce") {
           if (expr.arguments.length !== 2) fail(expr, `.reduce() requires 2 arguments (reducer, initialValue)`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           if (!isListType(recv.type)) return fail(objNode, `.reduce() needs a list receiver (got ${leanTypeCode(recv.type)})`);
           const init = transExpr(expr.arguments[1]!, env, expected, sctx);
           const accType = init.type;
@@ -6486,16 +7653,17 @@ export function translateSource(
         }
         if (prop === "concat") {
           if (expr.arguments.length !== 1) fail(expr, `.concat() takes exactly 1 argument`);
-          const recv = transExpr(objNode, env, expected, sctx);
+          const recv = transMethodRecv(expected);
           if (!isListType(recv.type)) return fail(objNode, `.concat() needs a list receiver (got ${leanTypeCode(recv.type)})`);
           const rhs = transExpr(expr.arguments[0]!, env, recv.type, sctx);
+          recordPureNonPrimRead(expr, rhs.type);
           if (sameLeanType(rhs.type, recv.type)) return { code: `(${recv.code} ++ ${rhs.code})`, type: recv.type };
           if (sameLeanType(rhs.type, recv.type.elem)) return { code: `(${recv.code} ++ [${rhs.code}])`, type: recv.type };
           return fail(expr.arguments[0]!, `.concat() argument must be ${leanTypeCode(recv.type)} or ${leanTypeCode(recv.type.elem)} (got ${leanTypeCode(rhs.type)})`);
         }
         if (prop === "includes" || prop === "has") {
           if (expr.arguments.length !== 1) fail(expr, `.${prop}() takes exactly 1 argument`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           if (prop === "includes" && recv.type === "String") {
             const needle = transExpr(expr.arguments[0]!, env, "String", sctx);
             if (needle.type !== "String") return fail(expr.arguments[0]!, `.includes() argument must be String (got ${leanTypeCode(needle.type)})`);
@@ -6518,7 +7686,7 @@ export function translateSource(
         }
         if (prop === "slice") {
           if (expr.arguments.length > 2) fail(expr, `slice takes 0, 1, or 2 arguments ([start[, stop]]), got ${expr.arguments.length}`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           if (expr.arguments.length === 0) {
             if (recv.type === "String" || isListType(recv.type)) return recv;
             return fail(objNode, `slice needs a string or list receiver (got ${leanTypeCode(recv.type)})`);
@@ -6539,7 +7707,7 @@ export function translateSource(
         }
         if (prop === "join") {
           if (expr.arguments.length > 1) fail(expr, `.join() takes 0 or 1 argument (separator)`);
-          const recvRaw = transExpr(objNode, env, undefined, sctx);
+          const recvRaw = transMethodRecv(undefined);
           return bindExcept(recvRaw, env, (recvCode, recvType) => {
             if (!isListType(recvType) || recvType.elem !== "String") {
               return fail(objNode, `.join() needs a string[] receiver (got ${leanTypeCode(recvType)})`);
@@ -6554,7 +7722,7 @@ export function translateSource(
             return { code: `(tsIntercalate "," ${recvCode})`, type: "String" };
           });
         }
-        if (prop === "trim" || prop === "toLowerCase" || prop === "toUpperCase") {
+        if (prop === "trim" || prop === "trimStart" || prop === "trimEnd" || prop === "toLowerCase" || prop === "toUpperCase") {
           if (expr.arguments.length !== 0) fail(expr, `.${prop}() takes 0 arguments`);
           const optChain = isOptionalShortCircuitChain(expr.expression);
           const recv = transExpr(objNode, env, optChain ? undefined : "String", sctx);
@@ -6562,9 +7730,13 @@ export function translateSource(
             const applyOp = (sCode: string): string =>
               prop === "trim"
                 ? `((String.trimAscii ${sCode}).toString)`
-                : prop === "toLowerCase"
-                  ? `(String.toLower ${sCode})`
-                  : `(String.toUpper ${sCode})`;
+                : prop === "trimStart"
+                  ? `((String.trimAsciiStart ${sCode}).toString)`
+                  : prop === "trimEnd"
+                    ? `((String.trimAsciiEnd ${sCode}).toString)`
+                    : prop === "toLowerCase"
+                      ? `(String.toLower ${sCode})`
+                      : `(String.toUpper ${sCode})`;
             if (optChain && isOptionType(t) && t.elem === "String") {
               const sv = freshVar("optStr", env);
               return { code: `(Option.map (fun (${sv} : String) => ${applyOp(sv)}) ${c})`, type: optionType("String") };
@@ -6575,7 +7747,7 @@ export function translateSource(
         }
         if (prop === "forEach" && sctx?.inVoidEffect) {
           if (expr.arguments.length !== 1) fail(expr, `.forEach() takes 1 argument`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           if (!isListType(recv.type)) return fail(objNode, `.forEach() needs a list receiver (got ${leanTypeCode(recv.type)})`);
           const cb = transUnaryCb(expr.arguments[0]!, recv.type.elem, env, sctx, "forEach", funType(WORLD_TYPE, WORLD_TYPE));
           if (isWorldTransformer(cb.cod)) {
@@ -6621,7 +7793,7 @@ export function translateSource(
         }
         if (prop === "at") {
           if (expr.arguments.length !== 1) fail(expr, `.at() takes exactly 1 argument`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           if (!isListType(recv.type)) return fail(objNode, `.at() needs a list receiver (got ${leanTypeCode(recv.type)})`);
           const idx = transExpr(expr.arguments[0]!, env, "Int", sctx);
           if (idx.type !== "Int") return fail(expr.arguments[0]!, `.at() index must be Int (got ${leanTypeCode(idx.type)})`);
@@ -6678,7 +7850,7 @@ export function translateSource(
         }
         if (prop === "findLast") {
           if (expr.arguments.length !== 1) fail(expr, `.findLast() takes exactly 1 argument (the predicate)`);
-          const recv = transExpr(objNode, env, undefined, sctx);
+          const recv = transMethodRecv(undefined);
           if (!isListType(recv.type)) return fail(objNode, `.findLast() needs a list receiver (got ${leanTypeCode(recv.type)})`);
           const cb = transUnaryCb(expr.arguments[0]!, recv.type.elem, env, sctx, "findLast", "Bool");
           if (cb.cod !== "Bool") return fail(expr.arguments[0]!, `.findLast() predicate must return boolean (got ${leanTypeCode(cb.cod)})`);
@@ -7025,20 +8197,43 @@ export function translateSource(
                 ).code,
               );
               for (let i = argCodes.length; i < userParams.length; i++) argCodes.push("none");
+              if (sig.dtsMutatedTypes) {
+                for (const mt of sig.dtsMutatedTypes) {
+                  currentDtsNonPrimCalls?.push({ callNode: expr, argType: mt });
+                }
+              }
+              if (sig.dtsReturnedNonPrimTypes) {
+                for (const rt of sig.dtsReturnedNonPrimTypes) {
+                  currentDtsReturnedNonPrims?.push({ callNode: expr, retType: rt });
+                }
+              }
+              if (sig.hasAnyDtsCall || sig.abstractWorldFn || sig.usesWorldState) {
+                currentAllDtsCallNodes?.push(expr);
+              }
+              if (sig.pureReadTypes) {
+                for (const rt of sig.pureReadTypes) {
+                  recordPureNonPrimRead(expr, rt);
+                }
+              }
+              const retFlags = {
+                ...(sig.returnUndefOnly ? { undefOnly: true } : {}),
+                ...(sig.returnNullOnly ? { nullOnly: true } : {}),
+              };
               if (sig.abstractWorldFn) {
                 markWorldUsed();
                 const allArgs = [WORLD_VAR, ...argCodes];
-                return { code: `(${sig.abstractWorldFn} ${allArgs.join(" ")})`, type: retType };
+                return { code: `(${sig.abstractWorldFn} ${allArgs.join(" ")})`, type: retType, ...retFlags };
               }
               if (sig.usesWorldState) {
                 markWorldUsed();
                 const allArgs = [...(sig.abstractParams ?? []).map((p) => p.leanName), ...argCodes, WORLD_VAR];
-                return { code: `(${prefix}${leanIdent(canon)} ${allArgs.join(" ")})`, type: retType };
+                return { code: `(${prefix}${leanIdent(canon)} ${allArgs.join(" ")})`, type: retType, ...retFlags };
               }
               const allArgs = [...(sig.abstractParams ?? []).map((p) => p.leanName), ...argCodes];
               return {
                 code: allArgs.length ? `(${prefix}${leanIdent(canon)} ${allArgs.join(" ")})` : `${prefix}${leanIdent(canon)}`,
                 type: retType,
+                ...retFlags,
               };
             });
           }
@@ -7192,6 +8387,7 @@ export function translateSource(
             if (st.spread) {
               flush();
               if (!isListType(t)) return fail(st.el, `array spread requires a list (got ${leanTypeCode(t)})`);
+              recordPureNonPrimRead(st.el, t);
               if (!inferredElem) inferredElem = t.elem;
               else if (!sameLeanType(inferredElem, t.elem)) {
                 return fail(st.el, `array spread element type ${leanTypeCode(t.elem)} does not match ${leanTypeCode(inferredElem)}`);
@@ -7240,6 +8436,7 @@ export function translateSource(
       }
       const objRaw = transExpr(expr.expression, env, undefined, sctx);
       return bindExcept(objRaw, env, (objCode, objType) => {
+        recordPureNonPrimRead(expr, objType);
         if (expr.questionDotToken && isOptionType(objType)) {
           const inner = objType.elem;
           const v = freshVar("optVal", env);
@@ -7545,9 +8742,21 @@ export function translateSource(
       if (propPathKey && sctx.narrowedProps?.has(propPathKey)) {
         return sctx.narrowedProps.get(propPathKey)!;
       }
-      // Read-only `.d.ts` `declare enum` string/number literal member access (e.g. `AST_NODE_TYPES.ImportSpecifier`).
+      // Enum member access: local/imported `enum` / `const enum` or `.d.ts` `declare enum`.
       if (ts.isIdentifier(expr.expression) && !expr.questionDotToken && !env.has(expr.expression.text)) {
         const enumName = expr.expression.text;
+        const enumRes = resolveIdentInMod(currentMod, enumName, expr.expression);
+        if (enumRes?.kind === "enum") {
+          const mName = expr.name.text;
+          if (enumRes.info.kind === "string") {
+            const sv = enumRes.info.members.get(mName);
+            if (sv === undefined) return fail(expr, `enum '${enumName}' has no member '${mName}'`);
+            return { code: JSON.stringify(sv), type: "String" };
+          }
+          const nv = enumRes.info.members.get(mName);
+          if (nv === undefined) return fail(expr, `enum '${enumName}' has no member '${mName}'`);
+          return { code: nv < 0 ? `(- ${-nv})` : `${nv}`, type: "Int" };
+        }
         let enumHit: { decl: ts.EnumDeclaration; env: ModuleTypeEnv } | undefined;
         const localE = currentMod.typeEnv.enums.get(enumName);
         if (localE && isDeclareEnumDecl(localE, currentMod.typeEnv)) {
@@ -7569,13 +8778,14 @@ export function translateSource(
           if (mv) {
             return mv.kind === "string"
               ? { code: JSON.stringify(mv.value), type: "String" }
-              : { code: `${mv.value}`, type: "Int" };
+              : { code: mv.value < 0 ? `(- ${-mv.value})` : `${mv.value}`, type: "Int" };
           }
         }
       }
       // Narrowed discriminated-union member access (e.g. `res.value` or `res.ok` inside `if (res.ok)`).
       if (ts.isIdentifier(expr.expression) && sctx.narrowedUnion?.has(expr.expression.text)) {
         const info = sctx.narrowedUnion.get(expr.expression.text)!;
+        recordPureNonPrimRead(expr, info.unionType);
         const branch = info.unionType.branches[info.branchIdx]!;
         if (expr.name.text === info.unionType.tagField) {
           return { code: branch.tagCode, type: info.unionType.tagType };
@@ -7591,6 +8801,7 @@ export function translateSource(
       }
       const recvRaw = transExpr(expr.expression, env, undefined, sctx);
       return bindExcept(recvRaw, env, (recvCode, recvType) => {
+        recordPureNonPrimRead(expr, recvType);
         if (isTaggedUnionType(recvType)) {
           if (expr.name.text === recvType.tagField) {
             const len = recvType.branches.length;
@@ -7640,6 +8851,13 @@ export function translateSource(
           const idx = recvType.fields.findIndex((f) => f.name === expr.name.text);
           if (idx === -1) return fail(expr, `record has no property '${expr.name.text}' (available: ${recvType.fields.map((f) => f.name).join(", ")})`);
           return { code: tupleProj(recvCode, idx, recvType.fields.length), type: recvType.fields[idx]!.type };
+        }
+        if (isFunType(recvType) && recvType.dom === "String" && !expr.questionDotToken) {
+          const keyName = expr.name.text;
+          if (OBJECT_PROTO_KEYS.has(keyName) && !recvRaw.staticMap?.nullProto) {
+            return fail(expr, `accessing Object.prototype property '.${keyName}' on Record<string, ...> is not supported`);
+          }
+          return { code: `(${recvCode} ${JSON.stringify(keyName)})`, type: recvType.cod };
         }
         if (isOpaqueType(recvType) && !expr.questionDotToken) {
           // Sound abstract property access on a declared interface/class that fell back to opaque
@@ -7708,14 +8926,7 @@ export function translateSource(
             ? prop.name.text
             : fail(prop.name, "record property names must be identifiers or string literals");
           if (fname === taggedExp.tagField) {
-            let init = prop.initializer;
-            while (ts.isParenthesizedExpression(init)) init = init.expression;
-            if (taggedExp.tagType === "Bool") {
-              if (init.kind === ts.SyntaxKind.TrueKeyword) tagKey = "true";
-              else if (init.kind === ts.SyntaxKind.FalseKeyword) tagKey = "false";
-            } else if (taggedExp.tagType === "String" && ts.isStringLiteral(init)) {
-              tagKey = init.text;
-            }
+            tagKey = resolveTaggedLiteralKey(prop.initializer, taggedExp.tagType, env);
             if (tagKey === undefined) {
               return fail(prop, `discriminant field '${taggedExp.tagField}' must be a literal ${taggedExp.tagType}`);
             }
@@ -7939,7 +9150,16 @@ export function translateSource(
     const steps: RecPropStep[] = [];
     for (const prop of expr.properties) {
       if (ts.isSpreadAssignment(prop)) {
-        steps.push({ kind: "spread", prop, expr: transExpr(prop.expression, env, undefined, sctx) });
+        const spExpr = transExpr(prop.expression, env, undefined, sctx);
+        const spInner = isWorldExceptType(spExpr.type)
+          ? (spExpr.type.snd as ExceptLeanType).elem
+          : isWorldValType(spExpr.type)
+          ? spExpr.type.snd
+          : isExceptType(spExpr.type)
+          ? spExpr.type.elem
+          : spExpr.type;
+        recordPureNonPrimRead(prop, spInner);
+        steps.push({ kind: "spread", prop, expr: spExpr });
       } else if (ts.isShorthandPropertyAssignment(prop)) {
         const fname = prop.name.text;
         const expF = expectedFieldMap.get(fname);
@@ -8149,7 +9369,72 @@ export function translateSource(
           );
         }
         if (!isOptionType(lType)) return fail(expr.left, `'??' left operand must be nullable (Option T), got ${leanTypeCode(lType)}`);
-        const r = transExpr(expr.right, env, expected ?? lType.elem, sctx);
+        const rExp =
+          expected && isTypeofUnionType(expected)
+            ? undefined
+            : (expected ?? lType.elem);
+        const r = transExpr(expr.right, env, rExp, sctx);
+        const combineNullishFallback = (rCode: string, rType: LeanType): TypedExpr => {
+          if (sameLeanType(rType, lType.elem)) {
+            return { code: `(Option.getD ${lCode} ${rCode})`, type: lType.elem };
+          }
+          if (sameLeanType(rType, lType)) {
+            return { code: `(Option.orElse ${lCode} (fun _ => ${rCode}))`, type: lType };
+          }
+          const tagA = typeofTagOf(lType.elem);
+          const tagB = typeofTagOf(rType);
+          if (tagA && tagB && tagA !== tagB) {
+            const unionT = typeofUnionType([
+              { tag: tagA, type: lType.elem },
+              { tag: tagB, type: rType },
+            ]);
+            const idxA = unionT.branches.findIndex((b) => b.tag === tagA);
+            const idxB = unionT.branches.findIndex((b) => b.tag === tagB);
+            const v = freshVar("qqV", env);
+            return {
+              code: `(Option.elim ${lCode} ${taggedUnionInj(idxB, unionT.branches.length, rCode)} (fun (${v} : ${leanTypeCode(lType.elem)}) => ${taggedUnionInj(idxA, unionT.branches.length, v)}))`,
+              type: unionT,
+            };
+          }
+          return fail(expr.right, `'??' right operand must be ${leanTypeCode(lType.elem)} or ${leanTypeCode(lType)}, got ${leanTypeCode(rType)}`);
+        };
+        if (isWorldExceptType(r.type)) {
+          const exElem = (r.type.snd as ExceptLeanType).elem;
+          const v = freshVar("qqV", env);
+          if (sameLeanType(exElem, lType.elem)) {
+            return { code: `(Option.elim ${lCode} ${r.code} (fun (${v} : ${leanTypeCode(lType.elem)}) => (${WORLD_VAR}, Except.ok ${v})))`, type: r.type };
+          }
+          if (sameLeanType(exElem, lType)) {
+            return { code: `(Option.elim ${lCode} ${r.code} (fun (${v} : ${leanTypeCode(lType.elem)}) => (${WORLD_VAR}, Except.ok (some ${v}))))`, type: r.type };
+          }
+        }
+        if (isWorldValType(r.type)) {
+          const v = freshVar("qqV", env);
+          if (sameLeanType(r.type.snd, lType.elem)) {
+            return { code: `(Option.elim ${lCode} ${r.code} (fun (${v} : ${leanTypeCode(lType.elem)}) => (${WORLD_VAR}, ${v})))`, type: r.type };
+          }
+          if (sameLeanType(r.type.snd, lType)) {
+            return { code: `(Option.elim ${lCode} ${r.code} (fun (${v} : ${leanTypeCode(lType.elem)}) => (${WORLD_VAR}, some ${v})))`, type: r.type };
+          }
+          const tagA = typeofTagOf(lType.elem);
+          const tagB = typeofTagOf(r.type.snd);
+          if (tagA && tagB && tagA !== tagB) {
+            const unionT = typeofUnionType([
+              { tag: tagA, type: lType.elem },
+              { tag: tagB, type: r.type.snd },
+            ]);
+            const idxA = unionT.branches.findIndex((b) => b.tag === tagA);
+            const idxB = unionT.branches.findIndex((b) => b.tag === tagB);
+            const p = freshVar("wRes", env);
+            const rv = freshVar("wVal", env);
+            const rInj = `(let ${p} : ${leanTypeCode(r.type)} := ${r.code}; let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := ${p}.1; let ${rv} : ${leanTypeCode(r.type.snd)} := ${p}.2; (${WORLD_VAR}, ${taggedUnionInj(idxB, unionT.branches.length, rv)}))`;
+            return {
+              code: `(Option.elim ${lCode} ${rInj} (fun (${v} : ${leanTypeCode(lType.elem)}) => (${WORLD_VAR}, ${taggedUnionInj(idxA, unionT.branches.length, v)})))`,
+              type: worldValType(unionT),
+            };
+          }
+          return fail(expr.right, `'??' right operand must be ${leanTypeCode(lType.elem)} or ${leanTypeCode(lType)}, got ${leanTypeCode(r.type.snd)}`);
+        }
         if (isExceptType(r.type)) {
           if (sameLeanType(r.type.elem, lType.elem)) {
             const v = freshVar("qqV", env);
@@ -8161,13 +9446,7 @@ export function translateSource(
           }
           return fail(expr.right, `'??' right operand must be ${leanTypeCode(lType.elem)} or ${leanTypeCode(lType)}, got ${leanTypeCode(r.type.elem)}`);
         }
-        if (sameLeanType(r.type, lType.elem)) {
-          return { code: `(Option.getD ${lCode} ${r.code})`, type: lType.elem };
-        }
-        if (sameLeanType(r.type, lType)) {
-          return { code: `(Option.orElse ${lCode} (fun _ => ${r.code}))`, type: lType };
-        }
-        return fail(expr.right, `'??' right operand must be ${leanTypeCode(lType.elem)} or ${leanTypeCode(lType)}, got ${leanTypeCode(r.type)}`);
+        return combineNullishFallback(r.code, r.type);
       });
     }
     // Equality / inequality with null or undefined on Option T or TsErr
@@ -8189,6 +9468,39 @@ export function translateSource(
             }
             const tag = isUndefinedExpr(nullishNode) ? "TsErr.undef" : "TsErr.nullVal";
             return { code: isEq ? `(decide (${vCode} = ${tag}))` : `(decide (${vCode} ≠ ${tag}))`, type: "Bool" };
+          }
+          const requireNullPred = (opName: string, kind: "Null" | "Undef"): string => {
+            const pname = leanIdent(`tsIs${kind}_${opName}`);
+            currentAbstracts?.set(pname, { tsName: pname, leanName: pname, type: funType(opaqueType(opName), "Bool") });
+            return pname;
+          };
+          if (isOpaqueType(vType) && (vType.name === "unknown" || vType.name === "any")) {
+            let predCode: string;
+            if (isLoose) {
+              const fnNull = requireNullPred(vType.name, "Null");
+              const fnUndef = requireNullPred(vType.name, "Undef");
+              predCode = `((${fnNull} ${vCode}) || (${fnUndef} ${vCode}))`;
+            } else {
+              const fn = requireNullPred(vType.name, isUndefinedExpr(nullishNode) ? "Undef" : "Null");
+              predCode = `(${fn} ${vCode})`;
+            }
+            return { code: isEq ? predCode : `(!${predCode})`, type: "Bool" };
+          }
+          if (isOptionType(vType) && isOpaqueType(vType.elem) && (vType.elem.name === "unknown" || vType.elem.name === "any")) {
+            // Option (TsOpaque_unknown | any): `none` is missing-property `undefined`, while `some u`
+            // may still hold runtime `null` or `undefined`.
+            const uv = freshVar("unkVal", env);
+            const isUndef = isUndefinedExpr(nullishNode);
+            let predCode: string;
+            if (isLoose) {
+              const fnNull = requireNullPred(vType.elem.name, "Null");
+              const fnUndef = requireNullPred(vType.elem.name, "Undef");
+              predCode = `(Option.elim ${vCode} true (fun (${uv} : ${leanTypeCode(vType.elem)}) => ((${fnNull} ${uv}) || (${fnUndef} ${uv}))))`;
+            } else {
+              const fn = requireNullPred(vType.elem.name, isUndef ? "Undef" : "Null");
+              predCode = `(Option.elim ${vCode} ${isUndef ? "true" : "false"} (fun (${uv} : ${leanTypeCode(vType.elem)}) => (${fn} ${uv})))`;
+            }
+            return { code: isEq ? predCode : `(!${predCode})`, type: "Bool" };
           }
           if (!isOptionType(vType)) return fail(expr, `comparing non-nullable ${leanTypeCode(vType)} to null/undefined`);
           return { code: isEq ? `(decide (${vCode} = none))` : `(decide (${vCode} ≠ none))`, type: "Bool" };
@@ -8245,55 +9557,6 @@ export function translateSource(
       }
       return cur;
     };
-    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
-      const parts = flattenLogicalChain(expr, ts.SyntaxKind.AmpersandAmpersandToken);
-      const tyu = parseTypeofUnionCheck(parts[0]!, env, sctx.mutVars);
-      if (tyu && parts.length >= 2) {
-        const { varName, unionType, matchIdx, negated } = tyu;
-        return emitTypeofUnionMatch(varName, unionType, env, expr, "'&&'", (bi, armEnv) => {
-          const isTrue = negated ? bi !== matchIdx : bi === matchIdx;
-          if (!isTrue) return { code: "false", type: "Bool" };
-          return buildLogicalChain(parts.slice(1), ts.SyntaxKind.AmpersandAmpersandToken, armEnv);
-        });
-      }
-      const nc = parseNullCheck(expr.left, env);
-      if (nc && !nc.isNullCheck) {
-        const vLean = leanIdent(nc.varName);
-        const narrowEnv = new Map(env);
-        narrowEnv.set(nc.varName, nc.innerType);
-        const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
-        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
-          return { code: `(Option.elim ${vLean} (Except.ok false) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
-        }
-        if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
-        return { code: `(Option.elim ${vLean} false (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
-      }
-    }
-    if (op === ts.SyntaxKind.BarBarToken) {
-      const parts = flattenLogicalChain(expr, ts.SyntaxKind.BarBarToken);
-      const tyu = parseTypeofUnionCheck(parts[0]!, env, sctx.mutVars);
-      if (tyu && parts.length >= 2) {
-        const { varName, unionType, matchIdx, negated } = tyu;
-        return emitTypeofUnionMatch(varName, unionType, env, expr, "'||'", (bi, armEnv) => {
-          const isTrue = negated ? bi !== matchIdx : bi === matchIdx;
-          if (isTrue) return { code: "true", type: "Bool" };
-          return buildLogicalChain(parts.slice(1), ts.SyntaxKind.BarBarToken, armEnv);
-        });
-      }
-      const nc = parseNullOrAlwaysTruthyCheck(expr.left, env, sctx.mutVars);
-      if (nc && nc.isNullCheck) {
-        const vLean = leanIdent(nc.varName);
-        const narrowEnv = new Map(env);
-        narrowEnv.set(nc.varName, nc.innerType);
-        const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
-        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
-          return { code: `(Option.elim ${vLean} (Except.ok true) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
-        }
-        if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
-        return { code: `(Option.elim ${vLean} true (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
-      }
-    }
-
     /** True ONLY when JS language semantics apply `ToBoolean(expr)` to the result
      *  (never in value-returning positions like `return s && b` or `const x = s && b`). */
     const isBooleanConsumedExpr = (node: ts.Node): boolean => {
@@ -8332,6 +9595,72 @@ export function translateSource(
       return false;
     };
 
+    if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const parts = flattenLogicalChain(expr, ts.SyntaxKind.AmpersandAmpersandToken);
+      const tyu = parseTypeofUnionCheck(parts[0]!, env, sctx.mutVars, sctx.uncheckedCastVars);
+      if (tyu && parts.length >= 2) {
+        const { varName, unionType, matchIdx, negated } = tyu;
+        return emitTypeofUnionMatch(varName, unionType, env, expr, "'&&'", (bi, armEnv) => {
+          const isTrue = negated ? bi !== matchIdx : bi === matchIdx;
+          if (!isTrue) return { code: "false", type: "Bool" };
+          return buildLogicalChain(parts.slice(1), ts.SyntaxKind.AmpersandAmpersandToken, armEnv);
+        });
+      }
+      const nc =
+        parseNullCheck(expr.left, env) ??
+        (isBooleanConsumedExpr(expr) ? parseNullOrAlwaysTruthyCheck(expr.left, env, sctx.mutVars) : undefined);
+      if (nc && !nc.isNullCheck) {
+        const vLean = leanIdent(nc.varName);
+        const narrowEnv = new Map(env);
+        narrowEnv.set(nc.varName, nc.innerType);
+        const rhs = transExpr(expr.right, narrowEnv, undefined, sctx);
+        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${vLean} (Except.ok false) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
+        }
+        if (isWorldValType(rhs.type)) {
+          const rInner = rhs.type.snd;
+          if (rInner === "Bool") {
+            return { code: `(Option.elim ${vLean} (${WORLD_VAR}, false) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: worldValType("Bool") };
+          }
+          if (isOptionType(rInner) && rInner.elem === "Bool") {
+            return { code: `(Option.elim ${vLean} (${WORLD_VAR}, some false) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: worldValType(rInner) };
+          }
+        }
+        if (isOptionType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${vLean} (some false) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: rhs.type };
+        }
+        if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+        return { code: `(Option.elim ${vLean} false (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
+      }
+    }
+    if (op === ts.SyntaxKind.BarBarToken) {
+      const parts = flattenLogicalChain(expr, ts.SyntaxKind.BarBarToken);
+      const tyu = parseTypeofUnionCheck(parts[0]!, env, sctx.mutVars, sctx.uncheckedCastVars);
+      if (tyu && parts.length >= 2) {
+        const { varName, unionType, matchIdx, negated } = tyu;
+        return emitTypeofUnionMatch(varName, unionType, env, expr, "'||'", (bi, armEnv) => {
+          const isTrue = negated ? bi !== matchIdx : bi === matchIdx;
+          if (isTrue) return { code: "true", type: "Bool" };
+          return buildLogicalChain(parts.slice(1), ts.SyntaxKind.BarBarToken, armEnv);
+        });
+      }
+      const nc = parseNullOrAlwaysTruthyCheck(expr.left, env, sctx.mutVars);
+      if (nc && nc.isNullCheck) {
+        const vLean = leanIdent(nc.varName);
+        const narrowEnv = new Map(env);
+        narrowEnv.set(nc.varName, nc.innerType);
+        const rhs = transExpr(expr.right, narrowEnv, "Bool", sctx);
+        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${vLean} (Except.ok true) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
+        }
+        if (isWorldValType(rhs.type) && rhs.type.snd === "Bool") {
+          return { code: `(Option.elim ${vLean} (${WORLD_VAR}, true) (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: worldValType("Bool") };
+        }
+        if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+        return { code: `(Option.elim ${vLean} true (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
+      }
+    }
+
     // Short-circuit `&&` and `||` preserve exact JS exception evaluation order (RHS only runs if not short-circuited).
     if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
       const lRaw = transExpr(expr.left, env, undefined, sctx);
@@ -8368,6 +9697,17 @@ export function translateSource(
           return { code: `(${lBool} && ${rBoolExpr.code})`, type: "Bool" };
         }
         if (lType !== "Bool") fail(expr, `'&&' needs Bool operands (got ${leanTypeCode(lType)})`);
+        if (isWorldValType(rRaw.type)) {
+          if (rRaw.type.snd === "Bool") {
+            return { code: `(if ${lCode} then ${rRaw.code} else (${WORLD_VAR}, false))`, type: worldValType("Bool") };
+          }
+          if (isOptionType(rRaw.type.snd) && rRaw.type.snd.elem === "Bool") {
+            return { code: `(if ${lCode} then ${rRaw.code} else (${WORLD_VAR}, some false))`, type: worldValType(rRaw.type.snd) };
+          }
+        }
+        if (isOptionType(rRaw.type) && rRaw.type.elem === "Bool") {
+          return { code: `(if ${lCode} then ${rRaw.code} else (some false))`, type: rRaw.type };
+        }
         if (isExceptType(rRaw.type)) {
           if (rRaw.type.elem !== "Bool") fail(expr, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rRaw.type.elem)})`);
           return { code: `(if ${lCode} then ${rRaw.code} else (Except.ok false))`, type: exceptType("Bool") };
@@ -8399,7 +9739,10 @@ export function translateSource(
         }
         if (isOptionType(lType)) {
           const elem = lType.elem;
-          const rInnerType = isExceptType(rRaw.type) ? rRaw.type.elem : rRaw.type;
+          const rIsWorld = isWorldValType(rRaw.type);
+          const rAfterWorld = isWorldValType(rRaw.type) ? rRaw.type.snd : rRaw.type;
+          const rIsExcept = isExceptType(rAfterWorld);
+          const rInnerType = rIsExcept ? rAfterWorld.elem : rAfterWorld;
           const rhsOpt = sameLeanType(rInnerType, lType);
           const rhsElem = sameLeanType(rInnerType, elem);
           if (!rhsOpt && !rhsElem) {
@@ -8408,7 +9751,8 @@ export function translateSource(
           const v = freshVar("orVal", env);
           const wrapRet = (exprCode: string): string => {
             const base = rhsOpt ? `(some ${exprCode})` : exprCode;
-            return isExceptType(rRaw.type) ? `(Except.ok ${base})` : base;
+            const ex = rIsExcept ? `(Except.ok ${base})` : base;
+            return rIsWorld ? `(${WORLD_VAR}, ${ex})` : ex;
           };
           if (isAlwaysTruthyType(elem)) {
             return { code: `(match ${lCode} with | some ${v} => ${wrapRet(v)} | none => ${rRaw.code})`, type: rRaw.type };
@@ -8515,6 +9859,16 @@ export function translateSource(
       switch (op) {
         case ts.SyntaxKind.PlusToken:
           if (l.type === "String" && r.type === "String") return { code: `(${l.code} ++ ${r.code})`, type: "String" };
+          if (l.type === "String" && isOptionType(r.type) && r.type.elem === "String") {
+            const rUndef = Boolean(rRaw.undefOnly || isUndefOnlyExpr(expr.right, env, sctx));
+            if (rRaw.nullOnly && !rUndef) return { code: `(${l.code} ++ (Option.getD ${r.code} "null"))`, type: "String" };
+            if (rUndef && !rRaw.nullOnly) return { code: `(${l.code} ++ (Option.getD ${r.code} "undefined"))`, type: "String" };
+          }
+          if (r.type === "String" && isOptionType(l.type) && l.type.elem === "String") {
+            const lUndef = Boolean(lRaw.undefOnly || isUndefOnlyExpr(expr.left, env, sctx));
+            if (lRaw.nullOnly && !lUndef) return { code: `((Option.getD ${l.code} "null") ++ ${r.code})`, type: "String" };
+            if (lUndef && !lRaw.nullOnly) return { code: `((Option.getD ${l.code} "undefined") ++ ${r.code})`, type: "String" };
+          }
           needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
         case ts.SyntaxKind.MinusToken: needInt("'-'"); return { code: `(${l.code} - ${r.code})`, type: "Int" };
         case ts.SyntaxKind.AsteriskToken: needInt("'*'"); return { code: `(${l.code} * ${r.code})`, type: "Int" };
@@ -8852,6 +10206,19 @@ export function translateSource(
         }
         fail(s, "unsupported expression statement inside loop (only assignments, ++/--, and local arr.push() are supported)");
       }
+      if (ts.isSwitchStatement(s)) {
+        for (const cl of s.caseBlock.clauses) {
+          const unwrap = (sts: readonly ts.Statement[]): readonly ts.Statement[] =>
+            sts.length === 1 && ts.isBlock(sts[0]!) ? unwrap(sts[0]!.statements) : sts;
+          const body = unwrap(cl.statements);
+          const trimmed = body.length > 0 && ts.isBreakStatement(body[body.length - 1]!) ? body.slice(0, -1) : body;
+          for (const st of trimmed) {
+            if (ts.isBreakStatement(st)) fail(st, "non-trailing 'break' inside 'switch' within a loop is not supported");
+            checkStmt(st);
+          }
+        }
+        return;
+      }
       fail(s, "unsupported statement inside loop");
     };
 
@@ -8893,6 +10260,28 @@ export function translateSource(
           if (res?.kind === "fn" && sigs.get(res.canon)?.usesWorldState) {
             usesWorld = true;
             return;
+          }
+          if (res?.kind === "library") {
+            const cacheKey = `${currentMod.dir}\0${res.spec}\0${res.exportedName}`;
+            let isDtsWorld = dtsWorldLibCache.get(cacheKey);
+            if (isDtsWorld === undefined) {
+              const dtsHit = resolvePackageDtsExport(typeLoader, currentMod.dir, res.spec, res.exportedName);
+              isDtsWorld = dtsHit?.kind === "function";
+              if (isDtsWorld) {
+                // Only mark world-using if inferlib does not handle this library function purely.
+                try {
+                  inferLibraryFunction(res.spec, res.exportedName, n.arguments.map(() => "String"), dirname(resolve(fileName)));
+                  isDtsWorld = false;
+                } catch {
+                  isDtsWorld = true;
+                }
+              }
+              dtsWorldLibCache.set(cacheKey, isDtsWorld);
+            }
+            if (isDtsWorld) {
+              usesWorld = true;
+              return;
+            }
           }
         }
         ts.forEachChild(n, scanWorld);
@@ -9010,7 +10399,8 @@ export function translateSource(
     return undefined;
   };
 
-  /** Detect `x === null` / `x !== null` / `x === undefined` / `x !== undefined` for Option narrowing. */
+  /** Detect `x === null` / `x !== null` / `x === undefined` / `x !== undefined` /
+   *  `x === null || x === undefined` / `x !== null && x !== undefined` for Option narrowing. */
   const parseNullCheck = (
     cond: ts.Expression,
     env: Map<string, LeanType>,
@@ -9019,6 +10409,16 @@ export function translateSource(
     while (ts.isParenthesizedExpression(c)) c = c.expression;
     if (!ts.isBinaryExpression(c)) return undefined;
     const op = c.operatorToken.kind;
+    if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) {
+      const l = parseNullCheck(c.left, env);
+      const r = parseNullCheck(c.right, env);
+      if (l && r && l.varName === r.varName && l.isNullCheck === r.isNullCheck) {
+        if ((op === ts.SyntaxKind.BarBarToken && l.isNullCheck) || (op === ts.SyntaxKind.AmpersandAmpersandToken && !l.isNullCheck)) {
+          return l;
+        }
+      }
+      return undefined;
+    }
     const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
     const isNeq = op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
     if (!isEq && !isNeq) return undefined;
@@ -9028,6 +10428,7 @@ export function translateSource(
     if (!id) return undefined;
     const t = env.get(id.text);
     if (!t || !isOptionType(t)) return undefined;
+    if (isOpaqueType(t.elem) && (t.elem.name === "unknown" || t.elem.name === "any")) return undefined;
     return { varName: id.text, isNullCheck: isEq, innerType: t.elem };
   };
 
@@ -9193,6 +10594,24 @@ export function translateSource(
     loopStateVars: string[] | undefined,
     cont: (vCode: string, vType: LeanType) => TypedExpr,
   ): TypedExpr => {
+    if (isWorldExceptType(e.type)) {
+      if (loopStateVars) {
+        return fail(at, "throwing calls inside loops are not yet modelled in the Lean subset");
+      }
+      if (!sctx.inExcept || sctx.tryTarget) {
+        return fail(at, "world-threaded throwing calls are not supported inside try/catch blocks");
+      }
+      const exInner = e.type.snd as ExceptLeanType;
+      const p = freshVar("wRes", env);
+      const errV = freshVar("exErr", env);
+      const okV = freshVar("exVal", env);
+      const okBranch = liftToWorldExcept(cont(okV, exInner.elem));
+      return {
+        code: `(let ${p} : ${leanTypeCode(e.type)} := ${e.code}; let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := ${p}.1; match ${p}.2 with | .error ${errV} => (${WORLD_VAR}, Except.error ${errV}) | .ok ${okV} => ${okBranch.code})`,
+        type: okBranch.type,
+        ...(okBranch.undefOnly ? { undefOnly: true } : {}),
+      };
+    }
     if (isWorldValType(e.type)) {
       const p = freshVar("wRes", env);
       const v = freshVar("wVal", env);
@@ -9213,6 +10632,15 @@ export function translateSource(
     const v = freshVar("exVal", env);
     const okBranch = cont(v, e.type.elem);
     if (!sctx.tryTarget || (sctx.tryTarget.mode === "direct" && sctx.tryTarget.stateVars.length === 0)) {
+      if (isWorldValType(okBranch.type)) {
+        const errV = freshVar("exErr", env);
+        const wrappedOk = liftToWorldExcept(okBranch);
+        return {
+          code: `(match ${e.code} with | .error ${errV} => (${WORLD_VAR}, Except.error ${errV}) | .ok ${v} => ${wrappedOk.code})`,
+          type: wrappedOk.type,
+          ...(okBranch.undefOnly ? { undefOnly: true } : {}),
+        };
+      }
       if (okBranch.code === `(Except.ok ${v})` && isExceptType(okBranch.type) && sameLeanType(okBranch.type.elem, e.type.elem)) {
         return e;
       }
@@ -9287,6 +10715,12 @@ export function translateSource(
       }
       if (sctx.inVoidEffect) {
         return { code: WORLD_VAR, type: WORLD_TYPE };
+      }
+      if (sctx.returnUndefOnly && sctx.expectedReturn) {
+        const expInner = isExceptType(sctx.expectedReturn) ? sctx.expectedReturn.elem : sctx.expectedReturn;
+        if (isOptionType(expInner)) {
+          return wrapStmtReturn({ code: "none", type: expInner, undefOnly: true }, sctx);
+        }
       }
       fail(sf, "reached end of a function body without a return");
     }
@@ -9483,11 +10917,21 @@ export function translateSource(
       if (loopStateVars) {
         if (!sctx.earlyReturn) return fail(first, "early 'return' inside loops is not supported");
         const retExpr = first.expression;
-        if (!retExpr) return fail(first, "bare 'return;' is not supported (functions must return a value)");
         const { retType, directOption } = sctx.earlyReturn;
+        if (!retExpr) {
+          if (sctx.returnUndefOnly && isOptionType(retType)) {
+            const retSlotCode = directOption ? "none" : "(some none)";
+            return emitLoopStateTuple(envIn, sctx, loopStateVars, { returnCode: retSlotCode });
+          }
+          if (isNullishType(retType)) {
+            return emitLoopStateTuple(envIn, sctx, loopStateVars, { returnCode: "(some TsNullish.undefVal)" });
+          }
+          return fail(first, "bare 'return;' is not supported (functions must return a value)");
+        }
         const valRaw = transExpr(retExpr, envIn, retType, sctx);
         return bindStmtExcept(valRaw, envIn, sctx, first, loopStateVars, (vCode, vType) => {
-          const val = coerceExpr({ code: vCode, type: vType, undefOnly: valRaw.undefOnly }, retType, first, "early return statement");
+          recordPureNonPrimRead(first, vType);
+          const val = coerceExpr({ code: vCode, type: vType, undefOnly: valRaw.undefOnly, nullOnly: valRaw.nullOnly }, retType, first, "early return statement");
           const retSlotCode = directOption ? val.code : `(some ${val.code})`;
           return emitLoopStateTuple(envIn, sctx, loopStateVars, { returnCode: retSlotCode });
         });
@@ -9502,6 +10946,12 @@ export function translateSource(
           : sctx.expectedReturn;
         if (sctx.inExcept && expInner === "Unit") {
           return wrapStmtReturn({ code: "()", type: "Unit" }, sctx);
+        }
+        if (sctx.returnUndefOnly && expInner && isOptionType(expInner)) {
+          return wrapStmtReturn({ code: "none", type: expInner, undefOnly: true }, sctx);
+        }
+        if (!sctx.expectedReturn && !sctx.tryTarget && !sctx.inAsync) {
+          return wrapStmtReturn({ code: "TsNullish.undefVal", type: UNDEF_LIT_TYPE }, sctx);
         }
         return fail(first, "bare 'return;' is not supported (functions must return a value)");
       }
@@ -9524,6 +10974,14 @@ export function translateSource(
           ? { ...sctx, inferringReturn: true }
           : sctx;
       const val = transExpr(retExpr, envIn, expRaw, retCtx);
+      const valInner = isWorldExceptType(val.type)
+        ? (val.type.snd as ExceptLeanType).elem
+        : isWorldValType(val.type)
+        ? val.type.snd
+        : isExceptType(val.type)
+        ? val.type.elem
+        : val.type;
+      recordPureNonPrimRead(first, valInner);
       if (sctx.inVoidEffect && isWorldTransformer(val.type)) {
         return { code: `(${val.code} ${WORLD_VAR})`, type: WORLD_TYPE };
       }
@@ -9799,10 +11257,16 @@ export function translateSource(
           if (initIsProtoFreeOpt) nextProtoFreeOpt.add(declName.text);
           else nextProtoFreeOpt.delete(declName.text);
           const nextUndefOnly = new Set(curCtx.undefOnlyVars ?? []);
-          if (!isLet && isOptionType(init.type) && (isUndefOnlyTypeNode(decl.type) || isUndefOnlyExpr(declInit, env, curCtx))) {
+          if (!isLet && isOptionType(init.type) && (initRaw.undefOnly || isUndefOnlyTypeNode(decl.type) || isUndefOnlyExpr(declInit, env, curCtx))) {
             nextUndefOnly.add(declName.text);
           } else {
             nextUndefOnly.delete(declName.text);
+          }
+          const nextNullOnly = new Set(curCtx.nullOnlyVars ?? []);
+          if (!isLet && isOptionType(init.type) && (initRaw.nullOnly || isNullOnlyTypeNode(decl.type))) {
+            nextNullOnly.add(declName.text);
+          } else {
+            nextNullOnly.delete(declName.text);
           }
           const nextMutMaps = new Set(curCtx.mutMaps ?? []);
           if (isFreshMap) nextMutMaps.add(declName.text);
@@ -9830,6 +11294,9 @@ export function translateSource(
           } else {
             nextClosedStrings.delete(declName.text);
           }
+          const nextUncheckedCast = new Set(curCtx.uncheckedCastVars ?? []);
+          if (!isLet && initRaw.fromUncheckedCast) nextUncheckedCast.add(declName.text);
+          else nextUncheckedCast.delete(declName.text);
           const nextMutVars = new Set(curCtx.mutVars);
           if (isLet) nextMutVars.add(declName.text);
           else nextMutVars.delete(declName.text);
@@ -9844,11 +11311,18 @@ export function translateSource(
             protoFreeStrings: nextProtoFree,
             protoFreeOptionVars: nextProtoFreeOpt,
             undefOnlyVars: nextUndefOnly,
+            nullOnlyVars: nextNullOnly,
             localRegexes: nextLocalRegexes,
             closedStringSets: nextClosedStrings,
+            uncheckedCastVars: nextUncheckedCast,
           };
           const inner = go(i + 1, env2, nextCtx);
-          return { code: `(let ${leanIdent(declName.text)} : ${leanTypeCode(init.type)} := ${init.code}; ${inner.code})`, type: inner.type, ...(inner.undefOnly ? { undefOnly: true } : {}) };
+          return {
+            code: `(let ${leanIdent(declName.text)} : ${leanTypeCode(init.type)} := ${init.code}; ${inner.code})`,
+            type: inner.type,
+            ...(inner.undefOnly ? { undefOnly: true } : {}),
+            ...(inner.nullOnly ? { nullOnly: true } : {}),
+          };
         });
       };
       return go(0, envIn, sctx);
@@ -10029,6 +11503,7 @@ export function translateSource(
       const elemDecl = first.initializer.declarations[0]!;
       const iterExpr = transExpr(first.expression, envIn, undefined, sctx);
       if (!isListType(iterExpr.type)) return fail(first.expression, `for-of requires an array/list iterable (got ${leanTypeCode(iterExpr.type)})`);
+      recordPureNonPrimRead(first.expression, iterExpr.type);
       const isPat = !ts.isIdentifier(elemDecl.name);
       if (isPat && (first.initializer.flags & ts.NodeFlags.Let) !== 0) {
         return fail(elemDecl, "destructured loop variables must be declared with 'const'");
@@ -10365,8 +11840,8 @@ export function translateSource(
         return { code: `(match ${vLean} with ${armsCode})`, type: unifiedType };
       }
 
-      // `if (typeof x === "string")` narrowing on typeof-discriminated union
-      const tyuCheck = parseTypeofUnionCheck(first.expression, envIn, sctx.mutVars);
+      // `if (typeof x === "string")` / `if (Array.isArray(x))` narrowing on typeof-discriminated union
+      const tyuCheck = parseTypeofUnionCheck(first.expression, envIn, sctx.mutVars, sctx.uncheckedCastVars);
       if (tyuCheck) {
         const { varName, unionType, matchIdx, negated } = tyuCheck;
         return emitTypeofUnionMatch(varName, unionType, envIn, first, "'if'", (bi, armEnv) => {
@@ -10582,16 +12057,97 @@ export function translateSource(
           const narrowEnv = new Map(envIn);
           narrowEnv.set(varName, innerType);
           const rhsCond = transExpr(first.expression.right, narrowEnv, "Bool", sctx);
-          if (rhsCond.type !== "Bool") fail(first.expression.right, "&& right operand must be Bool");
           const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], narrowEnv, sctx, loopStateVars);
           const elseRaw = first.elseStatement
             ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn), sctx, loopStateVars)
             : transStmts(rest, new Map(envIn), sctx, loopStateVars);
+          if (isWorldValType(rhsCond.type) && rhsCond.type.snd === "Bool") {
+            const thenW = loopStateVars ? thenRaw : liftToWorldVal(thenRaw);
+            const elseW = loopStateVars ? elseRaw : liftToWorldVal(elseRaw);
+            const [thenT, elseT] = unifyBranches(thenW, elseW, first, "'if'");
+            const p = freshVar("wRes", narrowEnv);
+            const bv = freshVar("wVal", narrowEnv);
+            const someBody = `(let ${p} : ${leanTypeCode(rhsCond.type)} := ${rhsCond.code}; let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := ${p}.1; let ${bv} : Bool := ${p}.2; if ${bv} then ${thenT.code} else ${elseT.code})`;
+            return {
+              code: `(Option.elim ${vLean} ${elseT.code} (fun (${vLean} : ${leanTypeCode(innerType)}) => ${someBody}))`,
+              type: thenT.type,
+            };
+          }
+          if (rhsCond.type !== "Bool") fail(first.expression.right, "&& right operand must be Bool");
           const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
           return {
             code: `(Option.elim ${vLean} ${elseT.code} (fun (${vLean} : ${leanTypeCode(innerType)}) => (if ${rhsCond.code} then ${thenT.code} else ${elseT.code})))`,
             type: thenT.type,
           };
+        }
+      }
+      // Narrow `if (x === null || rhs)` / `if (!x || rhs)` (for always-truthy Option)
+      if (
+        ts.isBinaryExpression(first.expression) &&
+        first.expression.operatorToken.kind === ts.SyntaxKind.BarBarToken
+      ) {
+        const leftCheck = parseNullOrAlwaysTruthyCheck(first.expression.left, envIn, sctx.mutVars);
+        if (leftCheck && leftCheck.isNullCheck) {
+          const { varName, innerType } = leftCheck;
+          const vLean = leanIdent(varName);
+          const narrowEnv = new Map(envIn);
+          narrowEnv.set(varName, innerType);
+          const rhsCond = transExpr(first.expression.right, narrowEnv, "Bool", sctx);
+          const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], new Map(envIn), sctx, loopStateVars);
+          const elseRaw = first.elseStatement
+            ? transStmts([...branchStmts(first.elseStatement), ...rest], narrowEnv, sctx, loopStateVars)
+            : transStmts(rest, narrowEnv, sctx, loopStateVars);
+          if (isWorldValType(rhsCond.type)) {
+            const rInner = rhsCond.type.snd;
+            const p = freshVar("wRes", narrowEnv);
+            const bv = freshVar("wVal", narrowEnv);
+            const condCode = rInner === "Bool" ? bv : toJsBool(bv, rInner, narrowEnv, first.expression.right, "'||' condition", false);
+            const thenW = loopStateVars ? thenRaw : liftToWorldVal(thenRaw);
+            const elseW = loopStateVars ? elseRaw : liftToWorldVal(elseRaw);
+            const [thenT, elseT] = unifyBranches(thenW, elseW, first, "'if'");
+            const someBody = `(let ${p} : ${leanTypeCode(rhsCond.type)} := ${rhsCond.code}; let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := ${p}.1; let ${bv} : ${leanTypeCode(rInner)} := ${p}.2; if ${condCode} then ${thenT.code} else ${elseT.code})`;
+            return {
+              code: `(Option.elim ${vLean} ${thenT.code} (fun (${vLean} : ${leanTypeCode(innerType)}) => ${someBody}))`,
+              type: thenT.type,
+            };
+          }
+          const rhsBool = rhsCond.type === "Bool" ? rhsCond.code : toJsBool(rhsCond.code, rhsCond.type, narrowEnv, first.expression.right, "'||' condition", false);
+          const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
+          return {
+            code: `(Option.elim ${vLean} ${thenT.code} (fun (${vLean} : ${leanTypeCode(innerType)}) => (if ${rhsBool} then ${thenT.code} else ${elseT.code})))`,
+            type: thenT.type,
+          };
+        }
+      }
+
+      // Narrow `closedStringSets` across `if (v === "lit")` / `if (v !== "lit")`
+      let thenClosedCtx = sctx;
+      let elseClosedCtx = sctx;
+      if (ts.isBinaryExpression(first.expression)) {
+        const op = first.expression.operatorToken.kind;
+        const isEqLit = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken;
+        const isNeqLit = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+        if (isEqLit || isNeqLit) {
+          let idNode: ts.Identifier | undefined;
+          let litText: string | undefined;
+          if (ts.isIdentifier(first.expression.left) && ts.isStringLiteral(first.expression.right)) {
+            idNode = first.expression.left;
+            litText = first.expression.right.text;
+          } else if (ts.isIdentifier(first.expression.right) && ts.isStringLiteral(first.expression.left)) {
+            idNode = first.expression.right;
+            litText = first.expression.left.text;
+          }
+          if (idNode && litText !== undefined && !sctx.mutVars.has(idNode.text) && sctx.closedStringSets?.has(idNode.text)) {
+            const curSet = sctx.closedStringSets.get(idNode.text)!;
+            const eqMap = new Map(sctx.closedStringSets);
+            eqMap.set(idNode.text, new Set([litText]));
+            const neqSet = new Set([...curSet].filter((k) => k !== litText));
+            const neqMap = new Map(sctx.closedStringSets);
+            if (neqSet.size > 0) neqMap.set(idNode.text, neqSet);
+            else neqMap.delete(idNode.text);
+            thenClosedCtx = { ...sctx, closedStringSets: isEqLit ? eqMap : neqMap };
+            elseClosedCtx = { ...sctx, closedStringSets: isEqLit ? neqMap : eqMap };
+          }
         }
       }
 
@@ -10648,47 +12204,148 @@ export function translateSource(
       const condRaw = transExpr(first.expression, envIn, "Bool", sctx);
       return bindStmtExcept(condRaw, envIn, sctx, first.expression, loopStateVars, (cCode, cType) => {
         const condCode = toJsBool(cCode, cType, envIn, first.expression, "'if' condition", false);
-        const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], new Map(envIn), sctx, loopStateVars);
+        const thenRaw = transStmts([...branchStmts(first.thenStatement), ...rest], new Map(envIn), thenClosedCtx, loopStateVars);
         const elseRaw = first.elseStatement
-          ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn), sctx, loopStateVars)
-          : transStmts(rest, new Map(envIn), sctx, loopStateVars);
+          ? transStmts([...branchStmts(first.elseStatement), ...rest], new Map(envIn), elseClosedCtx, loopStateVars)
+          : transStmts(rest, new Map(envIn), elseClosedCtx, loopStateVars);
         const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
         return {
           code: `(if ${condCode} then ${thenT.code} else ${elseT.code})`,
           type: thenT.type,
           ...(thenT.undefOnly && elseT.undefOnly ? { undefOnly: true } : {}),
+          ...(thenT.nullOnly && elseT.nullOnly ? { nullOnly: true } : {}),
         };
       });
     }
 
     if (ts.isSwitchStatement(first)) {
+      const unwrapSingleBlock = (stmts: readonly ts.Statement[]): readonly ts.Statement[] =>
+        stmts.length === 1 && ts.isBlock(stmts[0]!) ? unwrapSingleBlock(stmts[0]!.statements) : stmts;
+      const stripTrailingBreak = (rawStmts: readonly ts.Statement[]): { body: ts.Statement[]; hasBreak: boolean } => {
+        const stmts = unwrapSingleBlock(rawStmts);
+        if (stmts.length > 0 && ts.isBreakStatement(stmts[stmts.length - 1]!)) {
+          return { body: stmts.slice(0, -1), hasBreak: true };
+        }
+        return { body: [...stmts], hasBreak: false };
+      };
+      const endsInReturnOrThrow = (rawStmts: readonly ts.Statement[]): boolean => {
+        const stmts = unwrapSingleBlock(rawStmts);
+        if (stmts.length === 0) return false;
+        const last = stmts[stmts.length - 1]!;
+        return ts.isReturnStatement(last) || ts.isThrowStatement(last);
+      };
+
+      // Discriminated-union tag switch: `switch (entry.kind) { case "a": ... }` (supports string enum members too).
+      let scrutUnwrapped = first.expression;
+      while (ts.isParenthesizedExpression(scrutUnwrapped)) scrutUnwrapped = scrutUnwrapped.expression;
+      if (
+        ts.isPropertyAccessExpression(scrutUnwrapped) &&
+        ts.isIdentifier(scrutUnwrapped.expression) &&
+        !sctx.mutVars.has(scrutUnwrapped.expression.text) &&
+        !sctx.narrowedUnion?.has(scrutUnwrapped.expression.text)
+      ) {
+        const uVar = scrutUnwrapped.expression.text;
+        const uType = envIn.get(uVar);
+        if (uType && isTaggedUnionType(uType) && scrutUnwrapped.name.text === uType.tagField) {
+          const clauses = first.caseBlock.clauses;
+          const groups: { exprs: ts.Expression[]; stmts: ts.Statement[]; terminatesWithBreak: boolean }[] = [];
+          let pendingExprs: ts.Expression[] = [];
+          let defaultStmts: ts.Statement[] | undefined;
+          let defaultBreaks = false;
+          for (const clause of clauses) {
+            if (ts.isDefaultClause(clause)) {
+              if (pendingExprs.length > 0) return fail(clause, "case falling through into default is not supported");
+              const { body, hasBreak } = stripTrailingBreak(clause.statements);
+              defaultStmts = body;
+              defaultBreaks = hasBreak;
+              continue;
+            }
+            if (clause.statements.length === 0) {
+              pendingExprs.push(clause.expression);
+              continue;
+            }
+            const { body, hasBreak } = stripTrailingBreak(clause.statements);
+            if (!hasBreak && !endsInReturnOrThrow(body)) {
+              return fail(clause, "switch case must end with 'return', 'throw', or 'break' (non-empty fallthrough is not supported)");
+            }
+            groups.push({ exprs: [...pendingExprs, clause.expression], stmts: body, terminatesWithBreak: hasBreak });
+            pendingExprs = [];
+          }
+          if (pendingExprs.length > 0) return fail(first, "trailing empty case clause in switch is not supported");
+          const branchToGroup = new Map<number, { stmts: ts.Statement[]; terminatesWithBreak: boolean }>();
+          let allCaseKeysStatic = true;
+          for (const g of groups) {
+            for (const ce of g.exprs) {
+              const key = resolveTaggedLiteralKey(ce, uType.tagType, envIn);
+              if (key === undefined) {
+                allCaseKeysStatic = false;
+                break;
+              }
+              const bi = uType.branches.findIndex((b) => b.tagKey === key);
+              if (bi >= 0 && !branchToGroup.has(bi)) {
+                branchToGroup.set(bi, { stmts: g.stmts, terminatesWithBreak: g.terminatesWithBreak });
+              }
+            }
+            if (!allCaseKeysStatic) break;
+          }
+          if (allCaseKeysStatic) {
+            const vLean = leanIdent(uVar);
+            const len = uType.branches.length;
+            const switchCaseCtx: StmtCtx = { ...sctx, loopBreak: undefined };
+            const armResults: { pat: string; expr: TypedExpr }[] = [];
+            for (let bi = 0; bi < len; bi++) {
+              const pVar = freshVar(`${uVar}_p`, envIn);
+              const nextNarrow = new Map(sctx.narrowedUnion ?? []);
+              nextNarrow.set(uVar, { unionType: uType, branchIdx: bi, payloadVar: pVar });
+              const brCtx: StmtCtx = { ...switchCaseCtx, narrowedUnion: nextNarrow };
+              const matched = branchToGroup.get(bi);
+              let armStmts: ts.Statement[];
+              if (matched) {
+                armStmts = matched.terminatesWithBreak ? [...matched.stmts, ...rest] : matched.stmts;
+              } else if (defaultStmts !== undefined) {
+                armStmts = defaultBreaks || !endsInReturnOrThrow(defaultStmts) ? [...defaultStmts, ...rest] : defaultStmts;
+              } else if (rest.length > 0 || loopStateVars) {
+                armStmts = [...rest];
+              } else {
+                return fail(first, `switch on '${uVar}.${uType.tagField}' is missing case for '${uType.branches[bi]!.tagKey}'`);
+              }
+              const armExpr = transStmts(armStmts, new Map(envIn), brCtx, loopStateVars);
+              armResults.push({ pat: taggedUnionPat(bi, len, pVar), expr: armExpr });
+            }
+            const unifiedArms = armResults.map((a) => a.expr);
+            for (let i = 1; i < unifiedArms.length; i++) {
+              const [u0, ui] = unifyBranches(unifiedArms[0]!, unifiedArms[i]!, first, "'switch'");
+              unifiedArms[0] = u0;
+              unifiedArms[i] = ui;
+            }
+            const unifiedType = unifiedArms[0]!.type;
+            for (let i = 0; i < unifiedArms.length; i++) {
+              if (!sameLeanType(unifiedArms[i]!.type, unifiedType)) {
+                unifiedArms[i] = coerceExpr(unifiedArms[i]!, unifiedType, first, "'switch'");
+              }
+            }
+            const armsCode = armResults.map((a, i) => `| ${a.pat} => ${unifiedArms[i]!.code}`).join(" ");
+            return { code: `(match ${vLean} with ${armsCode})`, type: unifiedType };
+          }
+        }
+      }
+
       const scrutRaw = transExpr(first.expression, envIn, undefined, sctx);
       return bindStmtExcept(scrutRaw, envIn, sctx, first.expression, loopStateVars, (scrutCode, scrutType) => {
-        if (scrutType !== "Int" && scrutType !== "String" && scrutType !== "Bool") {
-          return fail(first.expression, `switch expression must be number, string, or boolean (got ${leanTypeCode(scrutType)})`);
+        const scrutOptElem =
+          isOptionType(scrutType) && (scrutType.elem === "Int" || scrutType.elem === "String" || scrutType.elem === "Bool")
+            ? scrutType.elem
+            : undefined;
+        if (scrutType !== "Int" && scrutType !== "String" && scrutType !== "Bool" && !scrutOptElem) {
+          return fail(first.expression, `switch expression must be number, string, boolean, or nullable primitive (got ${leanTypeCode(scrutType)})`);
         }
+        const caseExpType: LeanType = scrutOptElem ?? scrutType;
         const swVar = freshVar("sw", envIn);
         const clauses = first.caseBlock.clauses;
         const groups: { exprs: ts.Expression[]; stmts: ts.Statement[]; terminatesWithBreak: boolean }[] = [];
         let pendingExprs: ts.Expression[] = [];
         let defaultStmts: ts.Statement[] | undefined;
         let defaultBreaks = false;
-
-        const unwrapSingleBlock = (stmts: readonly ts.Statement[]): readonly ts.Statement[] =>
-          stmts.length === 1 && ts.isBlock(stmts[0]!) ? unwrapSingleBlock(stmts[0]!.statements) : stmts;
-        const stripTrailingBreak = (rawStmts: readonly ts.Statement[]): { body: ts.Statement[]; hasBreak: boolean } => {
-          const stmts = unwrapSingleBlock(rawStmts);
-          if (stmts.length > 0 && ts.isBreakStatement(stmts[stmts.length - 1]!)) {
-            return { body: stmts.slice(0, -1), hasBreak: true };
-          }
-          return { body: [...stmts], hasBreak: false };
-        };
-        const endsInReturnOrThrow = (rawStmts: readonly ts.Statement[]): boolean => {
-          const stmts = unwrapSingleBlock(rawStmts);
-          if (stmts.length === 0) return false;
-          const last = stmts[stmts.length - 1]!;
-          return ts.isReturnStatement(last) || ts.isThrowStatement(last);
-        };
 
         for (const clause of clauses) {
           if (ts.isDefaultClause(clause)) {
@@ -10729,11 +12386,11 @@ export function translateSource(
         for (let i = groups.length - 1; i >= 0; i--) {
           const g = groups[i]!;
           const conds = g.exprs.map((e) => {
-            const ev = transExpr(e, envIn, scrutType, sctx);
-            if (!sameLeanType(ev.type, scrutType)) {
-              fail(e, `switch case type ${leanTypeCode(ev.type)} does not match switch expression type ${leanTypeCode(scrutType)}`);
+            const ev = transExpr(e, envIn, caseExpType, sctx);
+            if (!sameLeanType(ev.type, caseExpType)) {
+              fail(e, `switch case type ${leanTypeCode(ev.type)} does not match switch expression type ${leanTypeCode(caseExpType)}`);
             }
-            return `(decide (${swVar} = ${ev.code}))`;
+            return scrutOptElem ? `(decide (${swVar} = some ${ev.code}))` : `(decide (${swVar} = ${ev.code}))`;
           });
           const condCode = conds.reduce((a, b) => `(${a} || ${b})`);
           const branchBody = g.terminatesWithBreak ? [...g.stmts, ...rest] : g.stmts;
@@ -11445,10 +13102,22 @@ export function translateSource(
     const tpBindings = tpBindingsOverride ?? (name === entryName ? entryTypeParams : new Map<string, LeanType>());
     const prevAbstracts = currentAbstracts;
     const prevWorldUsedRef = currentWorldUsedRef;
+    const prevDtsCalls = currentDtsNonPrimCalls;
+    const prevDtsRetNonPrims = currentDtsReturnedNonPrims;
+    const prevAllDtsCalls = currentAllDtsCallNodes;
+    const prevPureReads = currentPureNonPrimReads;
     const localAbstracts = new Map<string, ParamMeta>();
     const localWorldUsedRef = { used: false };
+    const localDtsNonPrimCalls: { callNode: ts.Node; argType: LeanType }[] = [];
+    const localDtsReturnedNonPrims: { callNode: ts.Node; retType: LeanType }[] = [];
+    const localAllDtsCallNodes: ts.Node[] = [];
+    const localPureNonPrimReads: { readNode: ts.Node; recvType: LeanType }[] = [];
     currentAbstracts = localAbstracts;
     currentWorldUsedRef = localWorldUsedRef;
+    currentDtsNonPrimCalls = localDtsNonPrimCalls;
+    currentDtsReturnedNonPrims = localDtsReturnedNonPrims;
+    currentAllDtsCallNodes = localAllDtsCallNodes;
+    currentPureNonPrimReads = localPureNonPrimReads;
     try {
       if (!sigOverride && deferredImportErrors.has(name)) {
         throw deferredImportErrors.get(name)!;
@@ -11484,7 +13153,7 @@ export function translateSource(
               destructWrappers.push(preparePattern(pNode.name, p.leanName, p.type, env, pNode));
             }
           }
-          const canUseWorldState = !sig.isVoidEffect && !sig.inExcept && !fn.isAsync && !ccMask;
+          const canUseWorldState = !sig.isVoidEffect && !fn.isAsync && !ccMask && !tryFns.has(name);
           if (sig.isVoidEffect || canUseWorldState) {
             env.set(WORLD_VAR, WORLD_TYPE);
           }
@@ -11503,6 +13172,8 @@ export function translateSource(
             protoFreeStrings: new Set([...protoFreeGlobals, ...sig.protoFreeStringParams]),
             closedStringSets: new Map(sig.closedStringParams),
             undefOnlyVars: new Set(sig.undefOnlyParams),
+            nullOnlyVars: new Set(sig.nullOnlyParams),
+            returnUndefOnly: sig.returnUndefOnly,
           };
           let body = ts.isBlock(fn.body)
             ? transStmts(fn.body.statements, env, fnCtx)
@@ -11513,6 +13184,14 @@ export function translateSource(
                 ? sig.annotatedReturn.elem
                 : sig.annotatedReturn;
               const e = transExpr(fn.body, env, expInner, fnCtx);
+              const eInner = isWorldExceptType(e.type)
+                ? (e.type.snd as ExceptLeanType).elem
+                : isWorldValType(e.type)
+                ? e.type.snd
+                : isExceptType(e.type)
+                ? e.type.elem
+                : e.type;
+              recordPureNonPrimRead(fn.body, eInner);
               if (sig.isVoidEffect && isWorldTransformer(e.type)) {
                 return { code: `(${e.code} ${WORLD_VAR})`, type: WORLD_TYPE };
               }
@@ -11525,15 +13204,46 @@ export function translateSource(
             })();
           const usedWorld = localWorldUsedRef.used || isWorldValType(body.type);
           if (usedWorld) {
-            body = liftToWorldVal(body);
+            body = sig.inExcept ? liftToWorldExcept(body) : liftToWorldVal(body);
+          }
+          // Soundness guard: verify no pure read of a potentially-aliased non-primitive executes after
+          // (a) an external `.d.ts` call that received an overlapping non-primitive argument, or
+          // (b) any subsequent external call after a `.d.ts` call returned an overlapping non-primitive
+          //     (which may alias mutable external library state).
+          if (localDtsNonPrimCalls.length > 0 && localPureNonPrimReads.length > 0) {
+            for (const call of localDtsNonPrimCalls) {
+              for (const rd of localPureNonPrimReads) {
+                if (typesMayAlias(call.argType, rd.recvType) && readCanExecuteAfterCall(fn.body, call.callNode, rd.readNode)) {
+                  fail(
+                    rd.readNode,
+                    `pure read of non-primitive ${leanTypeCode(rd.recvType)} may execute after external .d.ts call taking potentially-aliased ${leanTypeCode(call.argType)} (unsafe against in-place mutation)`,
+                  );
+                }
+              }
+            }
+          }
+          if (localDtsReturnedNonPrims.length > 0 && localAllDtsCallNodes.length > 0 && localPureNonPrimReads.length > 0) {
+            for (const ret of localDtsReturnedNonPrims) {
+              for (const laterCall of localAllDtsCallNodes) {
+                if (!readCanExecuteAfterCall(fn.body, ret.callNode, laterCall)) continue;
+                for (const rd of localPureNonPrimReads) {
+                  if (typesMayAlias(ret.retType, rd.recvType) && readCanExecuteAfterCall(fn.body, laterCall, rd.readNode)) {
+                    fail(
+                      rd.readNode,
+                      `pure read of non-primitive ${leanTypeCode(rd.recvType)} may execute after subsequent external call following .d.ts return of potentially-aliased ${leanTypeCode(ret.retType)} (unsafe against shared library state mutation)`,
+                    );
+                  }
+                }
+              }
+            }
           }
           const bodyUnwrappedType = isWorldValType(body.type) ? body.type.snd : body.type;
           if (isNullishLitType(bodyUnwrappedType) || (isExceptType(bodyUnwrappedType) && isNullishLitType(bodyUnwrappedType.elem))) {
             fail(at ?? fn.node, "'null'/'undefined' requires an expected nullable type (e.g. ': number | null')");
           }
           if (sig.annotatedReturn && !sameLeanType(sig.annotatedReturn, bodyUnwrappedType)) {
-            if (isExceptType(body.type) && isNeverType(body.type.elem) && isExceptType(sig.annotatedReturn)) {
-              body.type = sig.annotatedReturn;
+            if (isExceptType(bodyUnwrappedType) && isNeverType(bodyUnwrappedType.elem) && isExceptType(sig.annotatedReturn)) {
+              body.type = usedWorld ? worldValType(sig.annotatedReturn) : sig.annotatedReturn;
             } else {
               fail(at ?? fn.node, `'${name}' is annotated to return ${leanTypeCode(sig.annotatedReturn)} but its body returns ${leanTypeCode(bodyUnwrappedType)}`);
             }
@@ -11562,6 +13272,10 @@ export function translateSource(
             sig.returnType = returnType;
             sig.abstractParams = abstractParams;
             if (usedWorld) sig.usesWorldState = true;
+            if (localDtsNonPrimCalls.length > 0) sig.dtsMutatedTypes = localDtsNonPrimCalls.map((c) => c.argType);
+            if (localDtsReturnedNonPrims.length > 0) sig.dtsReturnedNonPrimTypes = localDtsReturnedNonPrims.map((r) => r.retType);
+            if (localAllDtsCallNodes.length > 0) sig.hasAnyDtsCall = true;
+            if (localPureNonPrimReads.length > 0) sig.pureReadTypes = localPureNonPrimReads.map((r) => r.recvType);
           }
           const leanName = leanNameOverride ?? `${prefix}${leanIdent(name)}`;
           const allBinders = [...abstractParams, ...params];
@@ -11687,6 +13401,10 @@ export function translateSource(
     } finally {
       currentAbstracts = prevAbstracts;
       currentWorldUsedRef = prevWorldUsedRef;
+      currentDtsNonPrimCalls = prevDtsCalls;
+      currentDtsReturnedNonPrims = prevDtsRetNonPrims;
+      currentAllDtsCallNodes = prevAllDtsCalls;
+      currentPureNonPrimReads = prevPureReads;
     }
   };
 
