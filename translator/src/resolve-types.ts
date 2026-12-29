@@ -982,14 +982,16 @@ export function resolvePackageDtsExport(
     }
 
     const localAlias = env.localExports.get(name);
-    if (localAlias && localAlias !== name) {
+    if (localAlias) {
       const imp = env.importedFrom.get(localAlias);
       if (imp) {
         const next = loader.loadModule(env.dir, imp.spec);
         if (next) return resolveInEnv(next, imp.exportedName);
       }
-      const hit = resolveInEnv(env, localAlias);
-      if (hit) return hit;
+      if (localAlias !== name) {
+        const hit = resolveInEnv(env, localAlias);
+        if (hit) return hit;
+      }
     }
 
     for (const starSpec of env.starReexports) {

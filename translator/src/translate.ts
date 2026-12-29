@@ -398,6 +398,8 @@ interface StmtCtx {
   earlyReturn?: { retVar: string; retType: LeanType; directOption: boolean };
   /** Inside a loop lowered with `break` support. */
   loopBreak?: { brkVar: string };
+  /** Inside a `switch` clause with nested `break;` statements; `break;` exits to `rest` under `parentCtx`. */
+  switchBreakRest?: { rest: readonly ts.Statement[]; parentCtx: StmtCtx; allowFalloff: boolean; at: ts.Node };
   /** Extra counter update applied on every continuing iteration (fallthrough / `continue`) for prior-init `for (; cond; step)`. */
   loopContinueStep?: { varName: string; delta: 1 | -1 };
   /** Static finite-map metadata for non-mutable local `const` bindings. */
@@ -2203,27 +2205,45 @@ export function translateSource(
     if (visited.has(key)) return undefined;
     visited.add(key);
     if (ext.typeAliases.has(exportedName)) {
-      return { env: ext, declName: exportedName, kind: "alias", node: ext.typeAliases.get(exportedName)! };
+      const canonical = ext.localExports.get(exportedName) ?? exportedName;
+      return { env: ext, declName: canonical, kind: "alias", node: ext.typeAliases.get(exportedName)! };
     }
     if (ext.genericTypeAliases.has(exportedName)) {
-      return { env: ext, declName: exportedName, kind: "genericAlias", node: ext.genericTypeAliases.get(exportedName)! };
+      const ga = ext.genericTypeAliases.get(exportedName)!;
+      return { env: ext, declName: ga.name.text, kind: "genericAlias", node: ga };
     }
     if (ext.interfaces.has(exportedName)) {
-      return { env: ext, declName: exportedName, kind: "interface", node: ext.interfaces.get(exportedName)! };
+      const iface = ext.interfaces.get(exportedName)!;
+      return { env: ext, declName: iface.name.text, kind: "interface", node: iface };
     }
     if (ext.genericInterfaces.has(exportedName)) {
-      return { env: ext, declName: exportedName, kind: "genericInterface", node: ext.genericInterfaces.get(exportedName)! };
+      const gi = ext.genericInterfaces.get(exportedName)!;
+      return { env: ext, declName: gi.name.text, kind: "genericInterface", node: gi };
     }
     if (ext.classes.has(exportedName)) {
-      return { env: ext, declName: exportedName, kind: "class", node: ext.classes.get(exportedName)! };
+      const cls = ext.classes.get(exportedName)!;
+      return { env: ext, declName: cls.name?.text ?? exportedName, kind: "class", node: cls };
     }
     if (ext.enums.has(exportedName)) {
-      return { env: ext, declName: exportedName, kind: "enum", node: ext.enums.get(exportedName)! };
+      const en = ext.enums.get(exportedName)!;
+      return { env: ext, declName: en.name.text, kind: "enum", node: en };
     }
     const nsReexp = ext.namespaceReexports.get(exportedName);
     if (nsReexp) {
       const nsEnv = typeLoader.loadModule(ext.dir, nsReexp);
       if (nsEnv) return { env: ext, declName: exportedName, kind: "namespace", nsEnv };
+    }
+    const localAlias = ext.localExports.get(exportedName);
+    if (localAlias) {
+      const impAlias = ext.importedFrom.get(localAlias);
+      if (impAlias) {
+        const next = typeLoader.loadModule(ext.dir, impAlias.spec);
+        if (next) return resolveCrossFileTypeDecl(next, impAlias.exportedName, visited);
+      }
+      if (localAlias !== exportedName) {
+        const hit = resolveCrossFileTypeDecl(ext, localAlias, visited);
+        if (hit) return hit;
+      }
     }
     const reexp = ext.reexports.get(exportedName) ?? ext.importedFrom.get(exportedName);
     if (reexp) {
@@ -8842,6 +8862,68 @@ export function translateSource(
             }
             return { code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => ${proj}) ${recvCode})`, type: optionType(fieldType) };
           }
+          if (isOpaqueType(inner) && inner.name !== "any" && inner.name !== "unknown") {
+            const tpConstraint = typeParamConstraints.get(inner.name);
+            const astInfo = opaqueTypeAst.get(inner.name);
+            const directProp = tpConstraint
+              ? resolveIndexedPropertyTypeNode(tpConstraint.node, expr.name.text, tpConstraint.env, new Set())
+              : astInfo
+                ? resolveIndexedPropertyTypeNode(astInfo.node, expr.name.text, astInfo.env, new Set())
+                : resolveIndexedPropertyTypeNode(
+                    ts.factory.createTypeReferenceNode(inner.name),
+                    expr.name.text,
+                    currentMod.typeEnv,
+                    new Set(),
+                  );
+            if (directProp) {
+              try {
+                const propTypeRaw = annotationType(
+                  directProp.node,
+                  `property '.${expr.name.text}' on ${inner.name}`,
+                  expr,
+                  new Set(),
+                  directProp.env,
+                );
+                if (
+                  propTypeRaw &&
+                  propTypeRaw !== "TsErr" &&
+                  !(isOpaqueType(propTypeRaw) && (propTypeRaw.name === "any" || propTypeRaw.name === "unknown")) &&
+                  !isNullishType(propTypeRaw) &&
+                  !isNullishLitType(propTypeRaw) &&
+                  !isFunType(propTypeRaw) &&
+                  !isAsyncType(propTypeRaw) &&
+                  !isExceptType(propTypeRaw) &&
+                  !isTryExceptType(propTypeRaw) &&
+                  !isOutcomeType(propTypeRaw) &&
+                  !isNeverType(propTypeRaw) &&
+                  !isWorldValType(propTypeRaw) &&
+                  !isWorldExceptType(propTypeRaw) &&
+                  !typeContainsFun(propTypeRaw)
+                ) {
+                  const propType =
+                    directProp.optional && !isOptionType(propTypeRaw) ? optionType(propTypeRaw) : propTypeRaw;
+                  const fnName = requireOpaquePropParam(inner.name, expr.name.text, propType);
+                  if (isOptionType(propType)) {
+                    const propUndefOnly = !isOptionType(propTypeRaw)
+                      ? true
+                      : isUndefOnlyTypeNode(directProp.node);
+                    return {
+                      code: `(Option.bind ${recvCode} (fun (${v} : ${leanTypeCode(inner)}) => (${fnName} ${v})))`,
+                      type: propType,
+                      ...(propUndefOnly ? { undefOnly: true } : {}),
+                    };
+                  }
+                  return {
+                    code: `(Option.map (fun (${v} : ${leanTypeCode(inner)}) => (${fnName} ${v})) ${recvCode})`,
+                    type: optionType(propType),
+                    undefOnly: true,
+                  };
+                }
+              } catch {
+                // Fall through to unsupported optional chaining error.
+              }
+            }
+          }
           return fail(expr, `optional chaining '.?.${expr.name.text}' is not supported on type ${leanTypeCode(recvType)}`);
         }
         if (expr.name.text === "length" && (recvType === "String" || isListType(recvType))) {
@@ -10030,16 +10112,40 @@ export function translateSource(
     return false;
   };
 
+  class DirectOptionRetry extends Error {}
+
   const hasNullishReturn = (stmts: readonly ts.Statement[]): boolean => {
     for (const s of stmts) {
       if (ts.isReturnStatement(s)) {
         const e = s.expression;
-        if (!e || e.kind === ts.SyntaxKind.NullKeyword || (ts.isIdentifier(e) && e.text === "undefined")) return true;
+        if (
+          !e ||
+          e.kind === ts.SyntaxKind.NullKeyword ||
+          (ts.isIdentifier(e) && e.text === "undefined") ||
+          ts.isConditionalExpression(e) ||
+          (ts.isBinaryExpression(e) &&
+            (e.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+              e.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+              e.operatorToken.kind === ts.SyntaxKind.BarBarToken))
+        ) {
+          return true;
+        }
       }
       if (ts.isBlock(s) && hasNullishReturn(s.statements)) return true;
       if (ts.isIfStatement(s)) {
         if (hasNullishReturn(branchStmts(s.thenStatement))) return true;
         if (s.elseStatement && hasNullishReturn(branchStmts(s.elseStatement))) return true;
+      }
+      if (ts.isSwitchStatement(s)) {
+        for (const cl of s.caseBlock.clauses) {
+          if (hasNullishReturn(cl.statements)) return true;
+        }
+      }
+      if (
+        (ts.isForStatement(s) || ts.isForOfStatement(s) || ts.isWhileStatement(s)) &&
+        hasReturnStmt(branchStmts(s.statement))
+      ) {
+        return true;
       }
     }
     return false;
@@ -10134,7 +10240,7 @@ export function translateSource(
           const d = s.initializer.declarations[0];
           if (d) collectBindingNames(d.name, subBound);
         }
-        for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, subBound)) {
+        for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, subBound, allowReturn)) {
           mutated.add(m);
         }
         return;
@@ -10148,13 +10254,13 @@ export function translateSource(
         } else if (s.incrementor) {
           recordStepExprMut(s.incrementor);
         }
-        for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, subBound)) {
+        for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, subBound, allowReturn)) {
           mutated.add(m);
         }
         return;
       }
       if (ts.isWhileStatement(s)) {
-        for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, new Set(innerBound))) {
+        for (const m of collectLoopMutations(branchStmts(s.statement), env, sctx, new Set(innerBound), allowReturn)) {
           mutated.add(m);
         }
         return;
@@ -10210,10 +10316,7 @@ export function translateSource(
         for (const cl of s.caseBlock.clauses) {
           const unwrap = (sts: readonly ts.Statement[]): readonly ts.Statement[] =>
             sts.length === 1 && ts.isBlock(sts[0]!) ? unwrap(sts[0]!.statements) : sts;
-          const body = unwrap(cl.statements);
-          const trimmed = body.length > 0 && ts.isBreakStatement(body[body.length - 1]!) ? body.slice(0, -1) : body;
-          for (const st of trimmed) {
-            if (ts.isBreakStatement(st)) fail(st, "non-trailing 'break' inside 'switch' within a loop is not supported");
+          for (const st of unwrap(cl.statements)) {
             checkStmt(st);
           }
         }
@@ -10693,6 +10796,12 @@ export function translateSource(
     loopStateVars?: string[],
   ): TypedExpr => {
     if (stmts.length === 0) {
+      if (sctx.switchBreakRest) {
+        if (sctx.switchBreakRest.allowFalloff) {
+          return transStmts(sctx.switchBreakRest.rest, envIn, sctx.switchBreakRest.parentCtx, loopStateVars);
+        }
+        return fail(sctx.switchBreakRest.at, "switch case must end with 'return', 'throw', or 'break' (non-empty fallthrough is not supported)");
+      }
       if (loopStateVars) {
         return emitLoopStateTuple(envIn, sctx, loopStateVars, "continue");
       }
@@ -10739,6 +10848,11 @@ export function translateSource(
 
     if (ts.isBreakStatement(first)) {
       if (first.label) return fail(first, "labeled 'break' is not supported in the reproof subset");
+      if (sctx.switchBreakRest) {
+        if (sctx.tryTarget) return fail(first, "'break' inside 'try' within a switch is not supported");
+        const { rest: swRest, parentCtx } = sctx.switchBreakRest;
+        return transStmts(swRest, envIn, parentCtx, loopStateVars);
+      }
       if (!loopStateVars || !sctx.loopBreak) return fail(first, "'break' is only allowed inside a loop or switch");
       return emitLoopStateTuple(envIn, sctx, loopStateVars, "break");
     }
@@ -10919,8 +11033,9 @@ export function translateSource(
         const retExpr = first.expression;
         const { retType, directOption } = sctx.earlyReturn;
         if (!retExpr) {
+          if (directOption) throw new DirectOptionRetry();
           if (sctx.returnUndefOnly && isOptionType(retType)) {
-            const retSlotCode = directOption ? "none" : "(some none)";
+            const retSlotCode = "(some none)";
             return emitLoopStateTuple(envIn, sctx, loopStateVars, { returnCode: retSlotCode });
           }
           if (isNullishType(retType)) {
@@ -10931,6 +11046,9 @@ export function translateSource(
         const valRaw = transExpr(retExpr, envIn, retType, sctx);
         return bindStmtExcept(valRaw, envIn, sctx, first, loopStateVars, (vCode, vType) => {
           recordPureNonPrimRead(first, vType);
+          if (directOption && (isOptionType(vType) || isNullishType(vType) || isNullishLitType(vType))) {
+            throw new DirectOptionRetry();
+          }
           const val = coerceExpr({ code: vCode, type: vType, undefOnly: valRaw.undefOnly, nullOnly: valRaw.nullOnly }, retType, first, "early return statement");
           const retSlotCode = directOption ? val.code : `(some ${val.code})`;
           return emitLoopStateTuple(envIn, sctx, loopStateVars, { returnCode: retSlotCode });
@@ -11513,7 +11631,12 @@ export function translateSource(
       const boundNames = new Set<string>();
       collectBindingNames(elemDecl.name, boundNames);
       const bodyStmts = branchStmts(first.statement);
-      const hasEarlyRet = !loopStateVars && !sctx.inAsync && hasReturnStmt(bodyStmts);
+      const hasEarlyRet =
+        (!loopStateVars || Boolean(sctx.earlyReturn)) &&
+        !sctx.inAsync &&
+        !sctx.tryTarget &&
+        !sctx.inVoidEffect &&
+        hasReturnStmt(bodyStmts);
       const hasBrk = hasLoopBreak(bodyStmts);
       const mutated = collectLoopMutations(bodyStmts, envIn, sctx, boundNames, hasEarlyRet);
       if (!hasEarlyRet && mutated.length === 0) {
@@ -11574,7 +11697,12 @@ export function translateSource(
       }
       const { decls, idxName, startNode, bound, dir, bodyStmts } = analyzed;
       const declNames = new Set<string>(decls.map((d) => (d.name as ts.Identifier).text));
-      const hasEarlyRet = !loopStateVars && !sctx.inAsync && hasReturnStmt(bodyStmts);
+      const hasEarlyRet =
+        (!loopStateVars || Boolean(sctx.earlyReturn)) &&
+        !sctx.inAsync &&
+        !sctx.tryTarget &&
+        !sctx.inVoidEffect &&
+        hasReturnStmt(bodyStmts);
       const hasBrk = hasLoopBreak(bodyStmts);
       const mutated = collectLoopMutations(bodyStmts, envIn, sctx, declNames, hasEarlyRet);
       if (!hasEarlyRet && mutated.length === 0) {
@@ -12234,6 +12362,34 @@ export function translateSource(
         const last = stmts[stmts.length - 1]!;
         return ts.isReturnStatement(last) || ts.isThrowStatement(last);
       };
+      const hasSwitchLocalBreak = (stmts: readonly ts.Statement[]): boolean => {
+        for (const s of stmts) {
+          if (ts.isBreakStatement(s)) return true;
+          if (ts.isBlock(s) && hasSwitchLocalBreak(s.statements)) return true;
+          if (ts.isIfStatement(s)) {
+            if (hasSwitchLocalBreak(branchStmts(s.thenStatement))) return true;
+            if (s.elseStatement && hasSwitchLocalBreak(branchStmts(s.elseStatement))) return true;
+          }
+        }
+        return false;
+      };
+      const transSwitchClause = (
+        body: readonly ts.Statement[],
+        terminatesWithBreak: boolean,
+        allowFalloff: boolean,
+        clauseCtx: StmtCtx,
+        clauseNode: ts.Node,
+      ): TypedExpr => {
+        if (hasSwitchLocalBreak(body)) {
+          const swCtx: StmtCtx = {
+            ...clauseCtx,
+            switchBreakRest: { rest, parentCtx: sctx, allowFalloff: terminatesWithBreak || allowFalloff, at: clauseNode },
+          };
+          return transStmts(body, new Map(envIn), swCtx, loopStateVars);
+        }
+        const armStmts = terminatesWithBreak || allowFalloff ? [...body, ...rest] : [...body];
+        return transStmts(armStmts, new Map(envIn), clauseCtx, loopStateVars);
+      };
 
       // Discriminated-union tag switch: `switch (entry.kind) { case "a": ... }` (supports string enum members too).
       let scrutUnwrapped = first.expression;
@@ -12256,6 +12412,10 @@ export function translateSource(
             if (ts.isDefaultClause(clause)) {
               if (pendingExprs.length > 0) return fail(clause, "case falling through into default is not supported");
               const { body, hasBreak } = stripTrailingBreak(clause.statements);
+              const isLastClause = clause === clauses[clauses.length - 1];
+              if (!hasBreak && !endsInReturnOrThrow(body) && !isLastClause) {
+                return fail(clause, "non-final 'default' clause falling through into next case is not supported");
+              }
               defaultStmts = body;
               defaultBreaks = hasBreak;
               continue;
@@ -12299,17 +12459,16 @@ export function translateSource(
               nextNarrow.set(uVar, { unionType: uType, branchIdx: bi, payloadVar: pVar });
               const brCtx: StmtCtx = { ...switchCaseCtx, narrowedUnion: nextNarrow };
               const matched = branchToGroup.get(bi);
-              let armStmts: ts.Statement[];
+              let armExpr: TypedExpr;
               if (matched) {
-                armStmts = matched.terminatesWithBreak ? [...matched.stmts, ...rest] : matched.stmts;
+                armExpr = transSwitchClause(matched.stmts, matched.terminatesWithBreak, false, brCtx, first);
               } else if (defaultStmts !== undefined) {
-                armStmts = defaultBreaks || !endsInReturnOrThrow(defaultStmts) ? [...defaultStmts, ...rest] : defaultStmts;
+                armExpr = transSwitchClause(defaultStmts, defaultBreaks, !endsInReturnOrThrow(defaultStmts), brCtx, first);
               } else if (rest.length > 0 || loopStateVars) {
-                armStmts = [...rest];
+                armExpr = transStmts(rest, new Map(envIn), brCtx, loopStateVars);
               } else {
                 return fail(first, `switch on '${uVar}.${uType.tagField}' is missing case for '${uType.branches[bi]!.tagKey}'`);
               }
-              const armExpr = transStmts(armStmts, new Map(envIn), brCtx, loopStateVars);
               armResults.push({ pat: taggedUnionPat(bi, len, pVar), expr: armExpr });
             }
             const unifiedArms = armResults.map((a) => a.expr);
@@ -12353,6 +12512,10 @@ export function translateSource(
               return fail(clause, "case falling through into default is not supported");
             }
             const { body, hasBreak } = stripTrailingBreak(clause.statements);
+            const isLastClause = clause === clauses[clauses.length - 1];
+            if (!hasBreak && !endsInReturnOrThrow(body) && !isLastClause) {
+              return fail(clause, "non-final 'default' clause falling through into next case is not supported");
+            }
             defaultStmts = body;
             defaultBreaks = hasBreak;
             continue;
@@ -12375,8 +12538,7 @@ export function translateSource(
         const switchCaseCtx: StmtCtx = { ...sctx, loopBreak: undefined };
         let acc: TypedExpr;
         if (defaultStmts !== undefined) {
-          const dStmts = defaultBreaks || !endsInReturnOrThrow(defaultStmts) ? [...defaultStmts, ...rest] : defaultStmts;
-          acc = transStmts(dStmts, new Map(envIn), switchCaseCtx, loopStateVars);
+          acc = transSwitchClause(defaultStmts, defaultBreaks, !endsInReturnOrThrow(defaultStmts), switchCaseCtx, first);
         } else if (rest.length > 0 || loopStateVars) {
           acc = transStmts(rest, new Map(envIn), sctx, loopStateVars);
         } else {
@@ -12393,8 +12555,7 @@ export function translateSource(
             return scrutOptElem ? `(decide (${swVar} = some ${ev.code}))` : `(decide (${swVar} = ${ev.code}))`;
           });
           const condCode = conds.reduce((a, b) => `(${a} || ${b})`);
-          const branchBody = g.terminatesWithBreak ? [...g.stmts, ...rest] : g.stmts;
-          const brRaw = transStmts(branchBody, new Map(envIn), switchCaseCtx, loopStateVars);
+          const brRaw = transSwitchClause(g.stmts, g.terminatesWithBreak, false, switchCaseCtx, first);
           const [brT, accT] = unifyBranches(brRaw, acc, first, "'switch'");
           acc = { code: `(if ${condCode} then ${brT.code} else ${accT.code})`, type: brT.type };
         }
@@ -12430,6 +12591,7 @@ export function translateSource(
       mutArrays: nextMutArrays,
       protoFreeStrings: nextProtoFree,
       loopBreak: undefined,
+      switchBreakRest: undefined,
       loopContinueStep: undefined,
     };
   };
@@ -12549,189 +12711,241 @@ export function translateSource(
     }
 
     // ---- General path: break and/or early return ----
-    const stateVars: string[] = [];
-    const stateTypes: LeanType[] = [];
-    const initSlots: string[] = [];
+    const emitGeneralLoop = (disableDirectOption: boolean): TypedExpr => {
+      const stateVars: string[] = [];
+      const stateTypes: LeanType[] = [];
+      const initSlots: string[] = [];
+      const genBodyEnv = new Map(bodyEnv);
 
-    let retVar: string | undefined;
-    let retType: LeanType | undefined;
-    let directOption = false;
-    let retSlotType: LeanType | undefined;
-    if (hasEarlyRet) {
-      if (sctx.expectedReturn) {
-        retType = sctx.expectedReturn;
-      } else {
-        const savedAbstracts = currentAbstracts ? new Map(currentAbstracts) : undefined;
-        const savedWorldUsed = currentWorldUsedRef?.used;
-        let inferred: LeanType | undefined;
-        const mergeInferred = (cand: LeanType | undefined, candUndefOnly?: boolean): void => {
-          if (!cand || isNeverType(cand)) return;
-          const unwrapped = isWorldValType(cand) ? cand.snd : cand;
-          if (isNeverType(unwrapped)) return;
-          if (!inferred) {
-            inferred = unwrapped;
-            return;
-          }
-          if (isNullishLitType(inferred) && !isNullishLitType(unwrapped)) {
-            if (isNullishType(unwrapped)) inferred = unwrapped;
-            else if (isOptionType(unwrapped)) {
-              if (candUndefOnly) inferred = nullishType(unwrapped.elem);
-            } else {
-              inferred = nullishType(unwrapped);
-            }
-          } else if (isNullishLitType(unwrapped) && !isNullishLitType(inferred)) {
-            if (isNullishType(inferred)) return;
-            if (!isOptionType(inferred)) inferred = nullishType(inferred);
-          } else if (isNullishType(unwrapped) && !isNullishType(inferred)) {
-            if (sameLeanType(unwrapped.elem, inferred) || (isOptionType(inferred) && sameLeanType(inferred.elem, unwrapped.elem))) {
+      let retVar: string | undefined;
+      let retType: LeanType | undefined;
+      let directOption = false;
+      let retSlotType: LeanType | undefined;
+      if (hasEarlyRet) {
+        if (outerLoopState && sctx.earlyReturn) {
+          retType = sctx.earlyReturn.retType;
+        } else if (sctx.expectedReturn) {
+          retType = sctx.expectedReturn;
+        } else {
+          const savedAbstracts = currentAbstracts ? new Map(currentAbstracts) : undefined;
+          const savedWorldUsed = currentWorldUsedRef?.used;
+          let inferred: LeanType | undefined;
+          const mergeInferred = (cand: LeanType | undefined, candUndefOnly?: boolean): void => {
+            if (!cand || isNeverType(cand)) return;
+            const unwrapped = isWorldValType(cand) ? cand.snd : cand;
+            if (isNeverType(unwrapped)) return;
+            if (!inferred) {
               inferred = unwrapped;
+              return;
             }
-          } else if (isOptionType(unwrapped) && sameLeanType(unwrapped.elem, inferred)) {
-            inferred = unwrapped;
-          } else if (isExceptType(unwrapped) && !isExceptType(inferred)) {
-            inferred = (isOptionType(inferred) || isNullishType(inferred)) && sameLeanType(inferred.elem, unwrapped.elem)
-              ? exceptType(inferred)
-              : unwrapped;
-          }
-        };
-        try {
-          if (rest.length > 0) {
-            try {
-              const probeRest = transStmts(rest, new Map(envIn), sctx, undefined);
-              mergeInferred(probeRest.type, probeRest.undefOnly);
-            } catch { /* fall through to body return probing */ }
-          }
-          const probeBodyRets = (stmts: readonly ts.Statement[], pEnv: Map<string, LeanType>): void => {
-            const curEnv = new Map(pEnv);
-            for (const st of stmts) {
-              if (ts.isReturnStatement(st) && st.expression) {
-                try {
-                  const r = transExpr(st.expression, curEnv, undefined, { ...baseBodySctx, inferringReturn: true });
-                  mergeInferred(r.type, r.undefOnly);
-                } catch { /* ignore unresolvable probe branch */ }
-              } else if (ts.isVariableStatement(st)) {
-                for (const d of st.declarationList.declarations) {
-                  if (ts.isIdentifier(d.name) && d.initializer) {
-                    try {
-                      const ann = annotationType(d.type, `variable '${d.name.text}'`, d);
-                      const r = transExpr(d.initializer, curEnv, ann, baseBodySctx);
-                      curEnv.set(d.name.text, ann ?? (isWorldValType(r.type) ? r.type.snd : r.type));
-                    } catch { /* ignore */ }
-                  }
-                }
-              } else if (ts.isBlock(st)) {
-                probeBodyRets(st.statements, curEnv);
-              } else if (ts.isIfStatement(st)) {
-                probeBodyRets(branchStmts(st.thenStatement), curEnv);
-                if (st.elseStatement) probeBodyRets(branchStmts(st.elseStatement), curEnv);
+            if (isNullishLitType(inferred) && !isNullishLitType(unwrapped)) {
+              if (isNullishType(unwrapped)) inferred = unwrapped;
+              else if (isOptionType(unwrapped)) {
+                if (candUndefOnly) inferred = nullishType(unwrapped.elem);
+              } else {
+                inferred = nullishType(unwrapped);
               }
+            } else if (isNullishLitType(unwrapped) && !isNullishLitType(inferred)) {
+              if (isNullishType(inferred)) return;
+              if (!isOptionType(inferred)) inferred = nullishType(inferred);
+            } else if (isNullishType(unwrapped) && !isNullishType(inferred)) {
+              if (sameLeanType(unwrapped.elem, inferred) || (isOptionType(inferred) && sameLeanType(inferred.elem, unwrapped.elem))) {
+                inferred = unwrapped;
+              }
+            } else if (isOptionType(unwrapped) && sameLeanType(unwrapped.elem, inferred)) {
+              inferred = unwrapped;
+            } else if (isExceptType(unwrapped) && !isExceptType(inferred)) {
+              inferred = (isOptionType(inferred) || isNullishType(inferred)) && sameLeanType(inferred.elem, unwrapped.elem)
+                ? exceptType(inferred)
+                : unwrapped;
             }
           };
-          probeBodyRets(bodyStmts, bodyEnv);
-        } finally {
-          if (savedAbstracts && currentAbstracts) {
-            currentAbstracts.clear();
-            for (const [k, v] of savedAbstracts) currentAbstracts.set(k, v);
+          try {
+            if (rest.length > 0) {
+              try {
+                const probeRest = transStmts(rest, new Map(envIn), sctx, undefined);
+                mergeInferred(probeRest.type, probeRest.undefOnly);
+              } catch { /* fall through to body return probing */ }
+            }
+            const probeBodyRets = (stmts: readonly ts.Statement[], pEnv: Map<string, LeanType>): void => {
+              const curEnv = new Map(pEnv);
+              for (const st of stmts) {
+                if (ts.isReturnStatement(st) && st.expression) {
+                  try {
+                    const r = transExpr(st.expression, curEnv, undefined, { ...baseBodySctx, inferringReturn: true });
+                    mergeInferred(r.type, r.undefOnly);
+                  } catch { /* ignore unresolvable probe branch */ }
+                } else if (ts.isVariableStatement(st)) {
+                  for (const d of st.declarationList.declarations) {
+                    if (ts.isIdentifier(d.name) && d.initializer) {
+                      try {
+                        const ann = annotationType(d.type, `variable '${d.name.text}'`, d);
+                        const r = transExpr(d.initializer, curEnv, ann, baseBodySctx);
+                        curEnv.set(d.name.text, ann ?? (isWorldValType(r.type) ? r.type.snd : r.type));
+                      } catch { /* ignore */ }
+                    }
+                  }
+                } else if (ts.isBlock(st)) {
+                  probeBodyRets(st.statements, curEnv);
+                } else if (ts.isIfStatement(st)) {
+                  probeBodyRets(branchStmts(st.thenStatement), curEnv);
+                  if (st.elseStatement) probeBodyRets(branchStmts(st.elseStatement), curEnv);
+                }
+              }
+            };
+            probeBodyRets(bodyStmts, genBodyEnv);
+          } finally {
+            if (savedAbstracts && currentAbstracts) {
+              currentAbstracts.clear();
+              for (const [k, v] of savedAbstracts) currentAbstracts.set(k, v);
+            }
+            if (currentWorldUsedRef && savedWorldUsed !== undefined) {
+              currentWorldUsedRef.used = savedWorldUsed;
+            }
           }
-          if (currentWorldUsedRef && savedWorldUsed !== undefined) {
-            currentWorldUsedRef.used = savedWorldUsed;
+          if (sctx.inExcept && inferred && !isExceptType(inferred)) inferred = exceptType(inferred);
+          if (!inferred || isNeverType(inferred) || isNullishLitType(inferred)) {
+            return fail(bodyStmts[0]!, "could not infer return type for early 'return' inside loop; add an explicit return type annotation");
           }
+          retType = inferred;
         }
-        if (sctx.inExcept && inferred && !isExceptType(inferred)) inferred = exceptType(inferred);
-        if (!inferred || isNeverType(inferred) || isNullishLitType(inferred)) {
-          return fail(bodyStmts[0]!, "could not infer return type for early 'return' inside loop; add an explicit return type annotation");
+        const restIsNullReturn =
+          !outerLoopState &&
+          rest.length === 1 &&
+          ts.isReturnStatement(rest[0]!) &&
+          rest[0]!.expression !== undefined &&
+          (rest[0]!.expression.kind === ts.SyntaxKind.NullKeyword ||
+            (ts.isIdentifier(rest[0]!.expression) && rest[0]!.expression.text === "undefined"));
+        directOption =
+          !disableDirectOption &&
+          !outerLoopState &&
+          sctx.expectedReturn !== undefined &&
+          isOptionType(retType) &&
+          restIsNullReturn &&
+          !hasNullishReturn(bodyStmts);
+        retSlotType = directOption ? retType : optionType(retType);
+        retVar = freshVar("retOpt", genBodyEnv);
+        genBodyEnv.set(retVar, retSlotType);
+        stateVars.push(retVar);
+        stateTypes.push(retSlotType);
+        initSlots.push("none");
+      }
+
+      let brkVar: string | undefined;
+      const brkIdx = stateVars.length;
+      if (effectiveBreak) {
+        brkVar = freshVar("brk", genBodyEnv);
+        genBodyEnv.set(brkVar, "Bool");
+        stateVars.push(brkVar);
+        stateTypes.push("Bool");
+        initSlots.push("false");
+      }
+
+      const mutStartIdx = stateVars.length;
+      for (const v of mutated) {
+        stateVars.push(v);
+        stateTypes.push(envIn.get(v)!);
+        initSlots.push(leanIdent(v));
+      }
+
+      let stateType = stateTypes[stateTypes.length - 1]!;
+      for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
+      const initState = tupleExpr(initSlots);
+
+      const accVar = freshVar("acc", genBodyEnv);
+      const bodySctx: StmtCtx = {
+        ...baseBodySctx,
+        earlyReturn: hasEarlyRet ? { retVar: retVar!, retType: retType!, directOption } : undefined,
+        loopBreak: effectiveBreak ? { brkVar: brkVar! } : undefined,
+        loopContinueStep: continueStep,
+      };
+      const bodyRes = transStmts(bodyStmts, genBodyEnv, bodySctx, stateVars);
+      let stepBody = wrapGuard(bodyRes.code, stateVars, bodySctx);
+      if (patWrap) stepBody = patWrap(stepBody);
+      for (let i = stateVars.length - 1; i >= mutStartIdx; i--) {
+        const v = stateVars[i]!;
+        const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
+        stepBody = `(let ${leanIdent(v)} : ${leanTypeCode(stateTypes[i]!)} := ${proj}; ${stepBody})`;
+      }
+      if (hasEarlyRet && !effectiveBreak) {
+        // Preserve exact existing early-return step shape when there is no break slot.
+        const retProj0 = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
+        if (stepBody.includes(leanIdent(retVar!))) {
+          stepBody = `(let ${leanIdent(retVar!)} : ${leanTypeCode(retSlotType!)} := ${retProj0}; ${stepBody})`;
         }
-        retType = inferred;
       }
-      const restIsNullReturn =
-        rest.length === 1 &&
-        ts.isReturnStatement(rest[0]!) &&
-        rest[0]!.expression !== undefined &&
-        (rest[0]!.expression.kind === ts.SyntaxKind.NullKeyword ||
-          (ts.isIdentifier(rest[0]!.expression) && rest[0]!.expression.text === "undefined"));
-      directOption = sctx.expectedReturn !== undefined && isOptionType(retType) && restIsNullReturn && !hasNullishReturn(bodyStmts);
-      retSlotType = directOption ? retType : optionType(retType);
-      retVar = freshVar("retOpt", bodyEnv);
-      bodyEnv.set(retVar, retSlotType);
-      stateVars.push(retVar);
-      stateTypes.push(retSlotType);
-      initSlots.push("none");
-    }
 
-    let brkVar: string | undefined;
-    const brkIdx = stateVars.length;
-    if (effectiveBreak) {
-      brkVar = freshVar("brk", bodyEnv);
-      bodyEnv.set(brkVar, "Bool");
-      stateVars.push(brkVar);
-      stateTypes.push("Bool");
-      initSlots.push("false");
-    }
-
-    const mutStartIdx = stateVars.length;
-    for (const v of mutated) {
-      stateVars.push(v);
-      stateTypes.push(envIn.get(v)!);
-      initSlots.push(leanIdent(v));
-    }
-
-    let stateType = stateTypes[stateTypes.length - 1]!;
-    for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
-    const initState = tupleExpr(initSlots);
-
-    const accVar = freshVar("acc", bodyEnv);
-    const bodySctx: StmtCtx = {
-      ...baseBodySctx,
-      earlyReturn: hasEarlyRet ? { retVar: retVar!, retType: retType!, directOption } : undefined,
-      loopBreak: effectiveBreak ? { brkVar: brkVar! } : undefined,
-      loopContinueStep: continueStep,
-    };
-    const bodyRes = transStmts(bodyStmts, bodyEnv, bodySctx, stateVars);
-    let stepBody = wrapGuard(bodyRes.code, stateVars, bodySctx);
-    if (patWrap) stepBody = patWrap(stepBody);
-    for (let i = stateVars.length - 1; i >= mutStartIdx; i--) {
-      const v = stateVars[i]!;
-      const proj = stateVars.length === 1 ? accVar : tupleProj(accVar, i, stateVars.length);
-      stepBody = `(let ${leanIdent(v)} : ${leanTypeCode(stateTypes[i]!)} := ${proj}; ${stepBody})`;
-    }
-    if (hasEarlyRet && !effectiveBreak) {
-      // Preserve exact existing early-return step shape when there is no break slot.
-      const retProj0 = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
-      if (stepBody.includes(leanIdent(retVar!))) {
-        stepBody = `(let ${leanIdent(retVar!)} : ${leanTypeCode(retSlotType!)} := ${retProj0}; ${stepBody})`;
+      let guardedStep = stepBody;
+      if (effectiveBreak) {
+        const brkProj = stateVars.length === 1 ? accVar : tupleProj(accVar, brkIdx, stateVars.length);
+        guardedStep = `(if ${brkProj} then ${accVar} else ${guardedStep})`;
       }
-    }
-
-    let guardedStep = stepBody;
-    if (effectiveBreak) {
-      const brkProj = stateVars.length === 1 ? accVar : tupleProj(accVar, brkIdx, stateVars.length);
-      guardedStep = `(if ${brkProj} then ${accVar} else ${guardedStep})`;
-    }
-    if (hasEarlyRet) {
-      const retProj = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
-      guardedStep = `(match ${retProj} with | some _ => ${accVar} | none => ${guardedStep})`;
-    }
-
-    const foldCode = applyWrap(
-      `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${guardedStep}) ${initState} ${listCode})`,
-    );
-
-    if (hasEarlyRet) {
-      if (directOption && !effectiveBreak && mutated.length === 0) {
-        return { code: foldCode, type: retType! };
+      if (hasEarlyRet) {
+        const retProj = stateVars.length === 1 ? accVar : tupleProj(accVar, 0, stateVars.length);
+        guardedStep = `(match ${retProj} with | some _ => ${accVar} | none => ${guardedStep})`;
       }
+
+      const foldCode = applyWrap(
+        `(List.foldl (fun (${accVar} : ${leanTypeCode(stateType)}) (${elemLean} : ${leanTypeCode(elemType)}) => ${guardedStep}) ${initState} ${listCode})`,
+      );
+
+      if (hasEarlyRet) {
+        if (outerLoopState) {
+          const outerEarly = sctx.earlyReturn!;
+          const resVar = freshVar("loopRes", envIn);
+          const afterEnv = new Map(envIn);
+          afterEnv.set(retVar!, retSlotType!);
+          const rVar = freshVar("retVal", afterEnv);
+          const fallbackRaw = transStmts(rest, afterEnv, sctx, outerLoopState);
+          const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
+          const outerRetCode = outerEarly.directOption ? rVar : `(some ${rVar})`;
+          const propagateCode = emitLoopStateTuple(envIn, sctx, outerLoopState, { returnCode: outerRetCode }).code;
+          let afterCode = `(match ${retValProj} with | some ${rVar} => ${propagateCode} | none => ${fallbackRaw.code})`;
+          for (let i = mutated.length - 1; i >= 0; i--) {
+            const v = mutated[i]!;
+            const proj = tupleProj(resVar, mutStartIdx + i, stateVars.length);
+            afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
+          }
+          return {
+            code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`,
+            type: fallbackRaw.type,
+          };
+        }
+        if (directOption && !effectiveBreak && mutated.length === 0) {
+          return { code: foldCode, type: retType! };
+        }
+        const resVar = freshVar("loopRes", envIn);
+        const afterEnv = new Map(envIn);
+        afterEnv.set(retVar!, retSlotType!);
+        const rVar = freshVar("retVal", afterEnv);
+        const afterSctx: StmtCtx = sctx.expectedReturn ? sctx : { ...sctx, expectedReturn: retType! };
+        const fallbackRaw = transStmts(rest, afterEnv, afterSctx, undefined);
+        const retUsesWorld = loopThreadsWorld || isWorldValType(fallbackRaw.type);
+        const fallback = retUsesWorld ? liftToWorldVal(fallbackRaw) : fallbackRaw;
+        const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
+        const someRetCode = retUsesWorld
+          ? (directOption ? `(${WORLD_VAR}, some ${rVar})` : `(${WORLD_VAR}, ${rVar})`)
+          : (directOption ? `some ${rVar}` : rVar);
+        let afterCode =
+          !retUsesWorld && !directOption && isOptionType(retType!) && fallback.code === "none"
+            ? `(Option.elim ${retValProj} none (fun ${rVar} => ${rVar}))`
+            : `(match ${retValProj} with | some ${rVar} => ${someRetCode} | none => ${fallback.code})`;
+        for (let i = mutated.length - 1; i >= 0; i--) {
+          const v = mutated[i]!;
+          const proj = tupleProj(resVar, mutStartIdx + i, stateVars.length);
+          afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
+        }
+        return {
+          code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`,
+          type: retUsesWorld ? worldValType(retType!) : retType!,
+        };
+      }
+
+      // Break-only (no early return): unpack mutated variables and continue with `rest` (supports nested loops via `outerLoopState`).
       const resVar = freshVar("loopRes", envIn);
-      const afterEnv = new Map(envIn);
-      afterEnv.set(retVar!, retSlotType!);
-      const afterSctx: StmtCtx = sctx.expectedReturn ? sctx : { ...sctx, expectedReturn: retType! };
-      const fallbackRaw = transStmts(rest, afterEnv, afterSctx, undefined);
-      const retUsesWorld = loopThreadsWorld || isWorldValType(fallbackRaw.type);
-      const fallback = retUsesWorld ? liftToWorldVal(fallbackRaw) : fallbackRaw;
-      const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
-      const someRetCode = retUsesWorld
-        ? (directOption ? `(${WORLD_VAR}, some r)` : `(${WORLD_VAR}, r)`)
-        : (directOption ? "some r" : "r");
-      let afterCode = `(match ${retValProj} with | some r => ${someRetCode} | none => ${fallback.code})`;
+      const afterLoopRaw = transStmts(rest, envIn, sctx, outerLoopState);
+      const afterLoop = loopThreadsWorld && !outerLoopState ? liftToWorldVal(afterLoopRaw) : afterLoopRaw;
+      let afterCode = afterLoop.code;
       for (let i = mutated.length - 1; i >= 0; i--) {
         const v = mutated[i]!;
         const proj = tupleProj(resVar, mutStartIdx + i, stateVars.length);
@@ -12739,24 +12953,45 @@ export function translateSource(
       }
       return {
         code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`,
-        type: retUsesWorld ? worldValType(retType!) : retType!,
+        type: afterLoop.type,
       };
-    }
-
-    // Break-only (no early return): unpack mutated variables and continue with `rest` (supports nested loops via `outerLoopState`).
-    const resVar = freshVar("loopRes", envIn);
-    const afterLoopRaw = transStmts(rest, envIn, sctx, outerLoopState);
-    const afterLoop = loopThreadsWorld && !outerLoopState ? liftToWorldVal(afterLoopRaw) : afterLoopRaw;
-    let afterCode = afterLoop.code;
-    for (let i = mutated.length - 1; i >= 0; i--) {
-      const v = mutated[i]!;
-      const proj = tupleProj(resVar, mutStartIdx + i, stateVars.length);
-      afterCode = `(let ${leanIdent(v)} : ${leanTypeCode(envIn.get(v)!)} := ${proj}; ${afterCode})`;
-    }
-    return {
-      code: `(let ${resVar} : ${leanTypeCode(stateType)} := ${foldCode}; ${afterCode})`,
-      type: afterLoop.type,
     };
+
+    const savedAbstracts = currentAbstracts ? new Map(currentAbstracts) : undefined;
+    const savedWorldUsed = currentWorldUsedRef?.used;
+    const savedDtsCalls = currentDtsNonPrimCalls ? [...currentDtsNonPrimCalls] : undefined;
+    const savedDtsRetNonPrims = currentDtsReturnedNonPrims ? [...currentDtsReturnedNonPrims] : undefined;
+    const savedAllDtsCalls = currentAllDtsCallNodes ? [...currentAllDtsCallNodes] : undefined;
+    const savedPureReads = currentPureNonPrimReads ? [...currentPureNonPrimReads] : undefined;
+    try {
+      return emitGeneralLoop(false);
+    } catch (err) {
+      if (err instanceof DirectOptionRetry) {
+        if (savedAbstracts && currentAbstracts) {
+          currentAbstracts.clear();
+          for (const [k, v] of savedAbstracts) currentAbstracts.set(k, v);
+        }
+        if (currentWorldUsedRef && savedWorldUsed !== undefined) currentWorldUsedRef.used = savedWorldUsed;
+        if (savedDtsCalls && currentDtsNonPrimCalls) {
+          currentDtsNonPrimCalls.length = 0;
+          currentDtsNonPrimCalls.push(...savedDtsCalls);
+        }
+        if (savedDtsRetNonPrims && currentDtsReturnedNonPrims) {
+          currentDtsReturnedNonPrims.length = 0;
+          currentDtsReturnedNonPrims.push(...savedDtsRetNonPrims);
+        }
+        if (savedAllDtsCalls && currentAllDtsCallNodes) {
+          currentAllDtsCallNodes.length = 0;
+          currentAllDtsCallNodes.push(...savedAllDtsCalls);
+        }
+        if (savedPureReads && currentPureNonPrimReads) {
+          currentPureNonPrimReads.length = 0;
+          currentPureNonPrimReads.push(...savedPureReads);
+        }
+        return emitGeneralLoop(true);
+      }
+      throw err;
+    }
   };
 
   /** Lower an exact-bounded monotonic `while` or prior-init `for (; cond; step)` loop cleanly to `List.foldl`. */
@@ -12787,7 +13022,12 @@ export function translateSource(
       dir === "up"
         ? `(tsRange ${leanIdent(idxName)} ${bound.inclusive ? `(${endT.code} + 1)` : endT.code})`
         : `(tsRangeDown ${leanIdent(idxName)} ${bound.inclusive ? `(${endT.code} - 1)` : endT.code})`;
-    const hasEarlyRet = !loopStateVars && !sctx.inAsync && hasReturnStmt(bodyStmts);
+    const hasEarlyRet =
+      (!loopStateVars || Boolean(sctx.earlyReturn)) &&
+      !sctx.inAsync &&
+      !sctx.tryTarget &&
+      !sctx.inVoidEffect &&
+      hasReturnStmt(bodyStmts);
     const idxUsedAfter = stmtsReferenceIdent(rest, idxName) || Boolean(loopStateVars?.includes(idxName));
 
     // Fast-path: unit-step loop where counter is dead after the loop -> identical Lean shape to `for (let i = ...; ...; i++/i--)`.
