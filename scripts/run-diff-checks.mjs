@@ -1503,7 +1503,7 @@ export function bumpMutableCounter(): void {
     const report = JSON.parse(res.stdout);
     assert.equal(report.counts.semanticChange, 0);
 
-    for (const goodName of ["WorkerChannel.unwrap", "WorkerChannel.withInherited", "WorkerChannel.readImmutableLet"]) {
+    for (const goodName of ["WorkerChannel.unwrap", "WorkerChannel.withSuper", "WorkerChannel.withInherited", "WorkerChannel.readImmutableLet"]) {
       const entry = report.entries.find((e) => e.displayName === goodName);
       assert.ok(entry, `expected ${goodName} entry`);
       assert.equal(entry.verdict, "proven", `expected ${goodName} proven from git ref, got ${JSON.stringify(entry)}`);
@@ -1512,8 +1512,8 @@ export function bumpMutableCounter(): void {
       assert.equal(entry.fuzz.status, "passed");
     }
 
-    // Soundness: super, dynamic-override dispatch, and mutated imported `let` MUST stay unverified (never proven).
-    for (const badName of ["WorkerChannel.withSuper", "WorkerChannel.withDynamicOverride", "WorkerChannel.readMutable"]) {
+    // Soundness: dynamic-override dispatch and mutated imported `let` MUST stay unverified (never proven).
+    for (const badName of ["WorkerChannel.withDynamicOverride", "WorkerChannel.readMutable"]) {
       const entry = report.entries.find((e) => e.displayName === badName);
       assert.ok(entry, `expected ${badName} entry`);
       assert.equal(entry.verdict, "unverified", `expected ${badName} to stay unverified, got ${JSON.stringify(entry)}`);
@@ -2130,7 +2130,8 @@ export class MutChild extends MutBase {
     assert.equal(swapRes.ok, false, `expected stateless field swap this.a -> this.b to fail, got ${JSON.stringify(swapRes)}`);
     assert.ok(swapRes.error?.includes("class instance state layout changed"), `expected layout mismatch, got ${JSON.stringify(swapRes)}`);
 
-    // Negative: `this` inside object-literal method or unbound method tear-off MUST be rejected.
+    // Nested object-literal method preserves its own `this.x` (NOT rewritten to class `__field_x`),
+    // while unbound method tear-off MUST still be rejected.
     const nestedThisSrc = `export class Holder {
   private x: number = 1;
   private helper(): number { return this.x; }
@@ -2138,10 +2139,9 @@ export class MutChild extends MutBase {
   public tearOff(): unknown { return this.helper; }
 }
 `;
-    assert.throws(
-      () => desugarClasses(nestedThisSrc, "holder.ts", "Holder__objMethod", (_n, msg) => { throw new Error(msg); }),
-      /dynamic 'this' inside a nested function/,
-    );
+    const objDesugared = desugarClasses(nestedThisSrc, "holder.ts", "Holder__objMethod", (_n, msg) => { throw new Error(msg); });
+    assert.ok(objDesugared.source.includes("f() { return this.x; }"), `expected inner object method this.x preserved:\n${objDesugared.source}`);
+    assert.ok(!objDesugared.source.includes("__field_x"), `expected outer class field x untouched:\n${objDesugared.source}`);
     assert.throws(
       () => desugarClasses(nestedThisSrc, "holder.ts", "Holder__tearOff", (_n, msg) => { throw new Error(msg); }),
       /unbound method 'this\.helper'/,
@@ -3041,6 +3041,238 @@ export const calcProvider = {
     assert.equal(entry.proofMethod, "lean");
     assert.equal(entry.customAxioms, 0);
     assert.equal(entry.fuzz.status, "passed");
+  });
+
+  // ---- PR #24 unit checks: sound super.method/getter, generic subclass extends, nested function this-scoping ----
+  await test("unit: PR #24 sound super.method/getter (3-level chain + state threading) and all negative super guards", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-pr24-super-"));
+    try {
+      const chainSrc = `class Base {
+  protected count = 0;
+  protected fieldVal = 7;
+  protected arrowField = () => 9;
+  protected get label(): string { return "base"; }
+  protected calc(x: number): number { return x + 1; }
+  protected baseOnly(x: number): number { return x * 3; }
+  protected bump(n: number): number { this.count += n; return this.count; }
+  protected weight(n: number): number { return n + 1; }
+  protected runWithOverride(n: number): number { return this.weight(n) * 2; }
+}
+class Mid extends Base {
+  protected override calc(x: number): number { return super.calc(x) + 10; }
+}
+export class Leaf extends Mid {
+  protected override weight(n: number): number { return n + 5; }
+  public override calc(x: number): number { return super.calc(x) + 100; }
+  public skipMid(x: number): number { return super.baseOnly(x); }
+  public readGetter(): string { return super.label; }
+  public step(n: number): number { const r = super.bump(n); return r + this.count; }
+  public badSuperCall(): void { super(); }
+  public badSuperIndex(k: string): unknown { return super[k]; }
+  public badSuperAssign(): void { super.fieldVal = 1; }
+  public badSuperField(): unknown { return super.fieldVal; }
+  public badSuperArrowField(): unknown { return super.arrowField(); }
+  public badSuperUnbound(): unknown { return super.calc; }
+  public badSuperNestedFn(): number { const f = function () { return super.calc(1); }; return f(); }
+  public badSuperObjMethod(): number { const o = { f() { return super.calc(1); } }; return o.f(); }
+  public badSuperOverride(n: number): number { return super.runWithOverride(n); }
+}
+`;
+      const p = join(tmpDir, "chain.ts");
+      const calcDesugared = desugarClasses(chainSrc, p, "Leaf__calc", (_n, msg) => { throw new Error(msg); });
+      assert.ok(calcDesugared.source.includes("function Leaf__super1__calc"), `expected depth-1 helper:\n${calcDesugared.source}`);
+      assert.ok(calcDesugared.source.includes("function Leaf__super2__calc"), `expected depth-2 helper:\n${calcDesugared.source}`);
+      assert.ok(calcDesugared.source.includes("Leaf__super1__calc(x) + 100"), `expected Leaf__calc calling super1:\n${calcDesugared.source}`);
+      assert.ok(calcDesugared.source.includes("Leaf__super2__calc(x) + 10"), `expected super1 calling super2:\n${calcDesugared.source}`);
+
+      const skipDesugared = desugarClasses(chainSrc, p, "Leaf__skipMid", (_n, msg) => { throw new Error(msg); });
+      assert.ok(skipDesugared.source.includes("function Leaf__super2__baseOnly"), `expected depth-2 baseOnly:\n${skipDesugared.source}`);
+
+      const getterDesugared = desugarClasses(chainSrc, p, "Leaf__readGetter", (_n, msg) => { throw new Error(msg); });
+      assert.ok(getterDesugared.source.includes("function Leaf__super2__label"), `expected depth-2 getter:\n${getterDesugared.source}`);
+
+      const stepDesugared = desugarClasses(chainSrc, p, "Leaf__step", (_n, msg) => { throw new Error(msg); });
+      assert.ok(stepDesugared.source.includes("Leaf__super2__bump"), `expected mutating super helper:\n${stepDesugared.source}`);
+      assert.ok(stepDesugared.source.includes("__field_count = __st1[0].count;"), `expected state threading from super.bump:\n${stepDesugared.source}`);
+
+      // Required negative super soundness guards:
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperCall", (_n, msg) => { throw new Error(msg); }), /unsupported 'super'/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperIndex", (_n, msg) => { throw new Error(msg); }), /unsupported 'super'/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperAssign", (_n, msg) => { throw new Error(msg); }), /assigns to 'super\.fieldVal'/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperField", (_n, msg) => { throw new Error(msg); }), /instance field 'super\.fieldVal'/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperArrowField", (_n, msg) => { throw new Error(msg); }), /instance field 'super\.arrowField'/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperUnbound", (_n, msg) => { throw new Error(msg); }), /unbound method 'super\.calc'/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperNestedFn", (_n, msg) => { throw new Error(msg); }), /'super' inside a nested function/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperObjMethod", (_n, msg) => { throw new Error(msg); }), /'super' inside a nested function/);
+      assert.throws(() => desugarClasses(chainSrc, p, "Leaf__badSuperOverride", (_n, msg) => { throw new Error(msg); }), /dispatches dynamically to overridden member 'this\.weight'/);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("unit: PR #24 generic subclass extends (recursive compound curTypeSubst + lifted State/fn) and negative guards", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-pr24-generic-"));
+    try {
+      writeFileSync(
+        join(tmpDir, "base.ts"),
+        `interface PrivateConstraint { secret: number; }
+export interface Box<A> { item: A; }
+export abstract class BaseStore<V, Extra> {
+  protected value!: V;
+  protected extra!: Extra;
+  protected getValue(): V { return this.value; }
+  protected getExtra(): Extra { return this.extra; }
+  protected badPrivateConstraint<K extends PrivateConstraint>(k: K, v: V): V { return k.secret > 0 ? v : this.value; }
+  protected badShadowInherited<T>(x: T, v: V): [T, V] { return [x, v]; }
+}
+`,
+      );
+      writeFileSync(
+        join(tmpDir, "mid.ts"),
+        `import { BaseStore, type Box } from "./base.js";
+export interface Wrap<U> { wrapped: U; }
+interface PrivateWrap<U> { hidden: U; }
+export abstract class MidStore<U> extends BaseStore<Wrap<Box<U>>, string> {}
+export abstract class MidPrivateWrap<U> extends BaseStore<PrivateWrap<U>, string> {}
+export abstract class MidUninstantiated<U> extends BaseStore<U> {}
+`,
+      );
+      const subPath = join(tmpDir, "sub.ts");
+      const subSrc = `import { MidStore, MidPrivateWrap, MidUninstantiated } from "./mid.js";
+export interface Payload { id: string; }
+export class SubStore<T extends Payload = Payload> extends MidStore<T> {
+  public read(): unknown { return this.getValue(); }
+  public withDisjointMethodTp<K>(k: K): [K, unknown] { return [k, this.getValue()]; }
+  public badShadowOwn<T>(x: T): T { return x; }
+  public badShadowBase(x: number): unknown { return this.badShadowInherited(x, this.value); }
+  public badCrossFileConstraint(): unknown { return this.badPrivateConstraint({ secret: 1 }, this.value); }
+}
+export class SubPrivateWrap<T> extends MidPrivateWrap<T> {
+  public read(): unknown { return this.getValue(); }
+}
+export class SubUninstantiated<T> extends MidUninstantiated<T> {
+  public read(): unknown { return this.getExtra(); }
+}
+`;
+      const okRead = desugarClasses(subSrc, subPath, "SubStore__read", (_n, msg) => { throw new Error(msg); });
+      assert.ok(
+        /interface SubStore__read__State<T extends Payload = Payload>/.test(okRead.source),
+        `expected lifted generic State<T>:\n${okRead.source}`,
+      );
+      assert.ok(
+        /value: __reproof_base_\d+_Wrap<__reproof_base_\d+_Box<T>>/.test(okRead.source),
+        `expected recursive compound curTypeSubst Wrap<Box<T>>:\n${okRead.source}`,
+      );
+      assert.ok(
+        /function SubStore__read<T extends Payload = Payload>\(__self: SubStore__read__State<T>\)/.test(okRead.source),
+        `expected lifted generic function SubStore__read:\n${okRead.source}`,
+      );
+
+      // Required method type param after optional class type param drops default on class tp (avoids TS2706).
+      const okDisjoint = desugarClasses(subSrc, subPath, "SubStore__withDisjointMethodTp", (_n, msg) => { throw new Error(msg); });
+      assert.ok(
+        /function SubStore__withDisjointMethodTp<T extends Payload, K>/.test(okDisjoint.source),
+        `expected TS2706-safe combined type params:\n${okDisjoint.source}`,
+      );
+
+      // Required negative tests:
+      // 1. Method <T> shadowing class <T> (both own and inherited!)
+      assert.throws(
+        () => desugarClasses(subSrc, subPath, "SubStore__badShadowOwn", (_n, msg) => { throw new Error(msg); }),
+        /shadowing class type parameter/,
+      );
+      assert.throws(
+        () => desugarClasses(subSrc, subPath, "SubStore__badShadowBase", (_n, msg) => { throw new Error(msg); }),
+        /shadowing class type parameter/,
+      );
+      // 2. Uninstantiated base param without default (`Extra` omitted in `MidUninstantiated<U> extends BaseStore<U>`)
+      assert.throws(
+        () => desugarClasses(subSrc, subPath, "SubUninstantiated__read", (_n, msg) => { throw new Error(msg); }),
+        /generic base-class type parameter/,
+      );
+      // 3. Cross-file non-exported constraint / compound wrapper types
+      assert.throws(
+        () => desugarClasses(subSrc, subPath, "SubStore__badCrossFileConstraint", (_n, msg) => { throw new Error(msg); }),
+        /non-exported base-module symbol 'PrivateConstraint'/,
+      );
+      assert.throws(
+        () => desugarClasses(subSrc, subPath, "SubPrivateWrap__read", (_n, msg) => { throw new Error(msg); }),
+        /non-exported base-module symbol 'PrivateWrap'/,
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("unit: PR #24 nested non-arrow function this-scoping preserves inner arrow this.x while traversing outer arrow", async () => {
+    const src = `export class ScopedHost {
+  private x: number = 10;
+  public makeInnerArrow(): () => () => number {
+    return function (this: { x: number }) {
+      return () => this.x;
+    };
+  }
+  public outerArrow(): () => number {
+    return () => this.x;
+  }
+  public nestedClass(): number {
+    class Inner {
+      x = 42;
+      read() { return this.x; }
+    }
+    return new Inner().read() + this.x;
+  }
+  public nestedFnMutDoesNotTaint(): () => void {
+    return function (this: { x: number }) {
+      this.x = 99;
+    };
+  }
+}
+`;
+    const innerArrowOut = desugarClasses(src, "scoped.ts", "ScopedHost__makeInnerArrow", (_n, msg) => { throw new Error(msg); });
+    assert.ok(innerArrowOut.source.includes("return () => this.x;"), `inner arrow inside nested function must NOT rewrite this.x:\n${innerArrowOut.source}`);
+    assert.ok(!innerArrowOut.source.includes("__field_x"), `outer class field x must NOT be captured by nested function:\n${innerArrowOut.source}`);
+
+    const outerArrowOut = desugarClasses(src, "scoped.ts", "ScopedHost__outerArrow", (_n, msg) => { throw new Error(msg); });
+    assert.ok(outerArrowOut.source.includes("return () => __field_x;"), `direct arrow function MUST still capture class this.x:\n${outerArrowOut.source}`);
+
+    const nestedClsOut = desugarClasses(src, "scoped.ts", "ScopedHost__nestedClass", (_n, msg) => { throw new Error(msg); });
+    assert.ok(nestedClsOut.source.includes("read() { return this.x; }"), `nested class this.x must be preserved:\n${nestedClsOut.source}`);
+    assert.ok(nestedClsOut.source.includes("new Inner().read() + __field_x"), `outer class this.x must still rewrite:\n${nestedClsOut.source}`);
+
+    const mutOut = desugarClasses(src, "scoped.ts", "ScopedHost__nestedFnMutDoesNotTaint", (_n, msg) => { throw new Error(msg); });
+    assert.ok(mutOut.source.includes("this.x = 99;"), `nested function mutation must be preserved:\n${mutOut.source}`);
+    assert.ok(!mutOut.source.includes("__field_x"), `nested function mutation must NOT mark outer class field as used/mutated:\n${mutOut.source}`);
+
+    // Verify faithful runtime behavior under fuzzSourcePair for `function() { return () => this.x; }`
+    const fuzzBefore = `export class Box {
+  private x: number = 1;
+  public run(obj: { x: number }): number {
+    const fn = function (this: { x: number }) { return () => this.x; };
+    return fn.call(obj)() + this.x;
+  }
+}
+`;
+    const fuzzAfterGood = `export class Box {
+  private x: number = 1;
+  public run(obj: { x: number }): number {
+    const fn = function (this: { x: number }) { const g = () => this.x; return g; };
+    return this.x + fn.call(obj)();
+  }
+}
+`;
+    const fuzzAfterBad = `export class Box {
+  private x: number = 1;
+  public run(obj: { x: number }): number {
+    const fn = () => () => this.x;
+    return fn.call(obj)() + this.x;
+  }
+}
+`;
+    const okFuzz = await fuzzSourcePair(fuzzBefore, fuzzAfterGood, "box.ts", "box.ts", "Box__run", 150);
+    assert.equal(okFuzz.ok, true, `expected faithful nested function inner-arrow fuzz pass, got ${JSON.stringify(okFuzz)}`);
+    const badFuzz = await fuzzSourcePair(fuzzBefore, fuzzAfterBad, "box.ts", "box.ts", "Box__run", 150);
+    assert.equal(badFuzz.ok, false, `expected bug converting nested function to arrow to be caught by fuzz`);
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

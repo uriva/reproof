@@ -893,7 +893,7 @@ export function calc(x: number): number {
     }
   }
 
-  // 43. Exported `const` object-literal method desugaring & fuzzing (equivalent passes, divergent caught)
+  // 45. Exported `const` object-literal method desugaring & fuzzing (equivalent passes, divergent caught)
   check(
     "const-object-literal-method-pass",
     `export const mathProvider = {
@@ -919,7 +919,7 @@ export function calc(x: number): number {
     2,
   );
 
-  // 44. Ambient `declare var __DEV_FLAG__: boolean` from project `global.d.ts`: fuzzes BOTH false & true
+  // 46. Ambient `declare var __DEV_FLAG__: boolean` from project `global.d.ts`: fuzzes BOTH false & true
   mkdirSync(join(tmp, "ambient-app", "src"), { recursive: true });
   writeFileSync(join(tmp, "ambient-app", "package.json"), JSON.stringify({ name: "ambient-app" }));
   writeFileSync(join(tmp, "ambient-app", "src", "global.d.ts"), `declare var __DEV_FLAG__: boolean;\n`);
@@ -972,6 +972,255 @@ export function calc(x: number): number {
       console.log(`FAIL (ambient-boolean-global-true-branch-catch-bug) — exit ${resBug.status}, expected 2\n${resBug.stdout}\n${resBug.stderr}`);
     }
   }
+
+  // 47. Feature 1: Sound `super.method(...)` (including 3-level chain + cross-file base import + stateful mutation) passes fuzz
+  writeFileSync(
+    join(tmp, "super_root.ts"),
+    `export function tagPrefix(s: string): string { return "[" + s + "]"; }
+export class RootRouter {
+  protected count = 0;
+  protected get tag(): string { return "root"; }
+  protected format(s: string): string { return tagPrefix(s); }
+  protected bump(n: number): number { this.count += n; return this.count; }
+}
+`,
+  );
+  writeFileSync(
+    join(tmp, "super_mid.ts"),
+    `import { RootRouter } from "./super_root.js";
+export class MidRouter extends RootRouter {
+  protected override format(s: string): string { return super.format(s) + ":mid"; }
+}
+`,
+  );
+  check(
+    "super-3level-chain-and-getter-pass",
+    `import { MidRouter } from "./super_mid.js";
+    export class LeafRouter extends MidRouter {
+      protected override format(s: string): string {
+        return super.format(s) + ":" + super.tag;
+      }
+      public run(s: string): string { return this.format(s); }
+    }`,
+    `import { MidRouter } from "./super_mid.js";
+    export class LeafRouter extends MidRouter {
+      protected override format(s: string): string {
+        const base = super.format(s);
+        return base + ":" + super.tag;
+      }
+      public run(s: string): string { return this.format(s); }
+    }`,
+    "LeafRouter__run",
+    0,
+  );
+
+  // 48. Feature 1: Stateful mutating `super.method(...)` preserves state updates & catches bugs in fuzz
+  check(
+    "super-stateful-mutating-pass",
+    `import { MidRouter } from "./super_mid.js";
+    export class CountRouter extends MidRouter {
+      public step(n: number): number {
+        const v = super.bump(n);
+        return v + 1;
+      }
+    }`,
+    `import { MidRouter } from "./super_mid.js";
+    export class CountRouter extends MidRouter {
+      public step(n: number): number {
+        return 1 + super.bump(n);
+      }
+    }`,
+    "CountRouter__step",
+    0,
+  );
+  check(
+    "super-stateful-mutating-catch-bug",
+    `import { MidRouter } from "./super_mid.js";
+    export class CountRouter extends MidRouter {
+      public step(n: number): number {
+        return super.bump(n) + 1;
+      }
+    }`,
+    `import { MidRouter } from "./super_mid.js";
+    export class CountRouter extends MidRouter {
+      public step(n: number): number {
+        return super.bump(n) + 2;
+      }
+    }`,
+    "CountRouter__step",
+    2,
+  );
+
+  // 49. Feature 1 negative: `super.instanceField`, `super[k]`, `super.x = ...`, unbound `super.m`,
+  //     `super` inside nested non-arrow `function`, and `super.m()` calling overridden `this.override()` MUST reject
+  check(
+    "super-instance-field-rejected",
+    `class BaseFld { protected val = 10; }
+    export class SubFld extends BaseFld {
+      public read(): unknown { return super.val; }
+    }`,
+    `class BaseFld { protected val = 10; }
+    export class SubFld extends BaseFld {
+      public read(): unknown { return super.val; }
+    }`,
+    "SubFld__read",
+    1,
+    "does not expose",
+  );
+  check(
+    "super-dynamic-override-rejected",
+    `class BaseDyn {
+      protected weight(n: number): number { return n + 1; }
+      protected run(n: number): number { return this.weight(n) * 2; }
+    }
+    export class SubDyn extends BaseDyn {
+      protected override weight(n: number): number { return n + 5; }
+      public compute(n: number): number { return super.run(n); }
+    }`,
+    `class BaseDyn {
+      protected weight(n: number): number { return n + 1; }
+      protected run(n: number): number { return this.weight(n) * 2; }
+    }
+    export class SubDyn extends BaseDyn {
+      protected override weight(n: number): number { return n + 5; }
+      public compute(n: number): number { return super.run(n); }
+    }`,
+    "SubDyn__compute",
+    1,
+    "does not expose",
+  );
+
+  // 50. Feature 2: Generic subclass `Sub<E, S> extends Base<E, S>` passes fuzz & catches bugs
+  writeFileSync(
+    join(tmp, "generic_base_srv.ts"),
+    `export abstract class GenericServer<Events extends Record<string, unknown> = Record<string, unknown>, Status extends string = string> {
+  protected lastStatus: Status | null = null;
+  protected emitStatus(s: Status): Status { this.lastStatus = s; return s; }
+}
+`,
+  );
+  check(
+    "generic-subclass-extends-pass",
+    `import { GenericServer } from "./generic_base_srv.js";
+    type EvMap = { ready: () => void };
+    type Stat = "connected" | "disconnected";
+    export class SubServer<E extends EvMap = EvMap, S extends Stat = Stat> extends GenericServer<E, S> {
+      public mark(flag: boolean): S {
+        const next = (flag ? "connected" : "disconnected") as S;
+        return this.emitStatus(next);
+      }
+    }`,
+    `import { GenericServer } from "./generic_base_srv.js";
+    type EvMap = { ready: () => void };
+    type Stat = "connected" | "disconnected";
+    export class SubServer<E extends EvMap = EvMap, S extends Stat = Stat> extends GenericServer<E, S> {
+      public mark(flag: boolean): S {
+        return this.emitStatus((flag ? "connected" : "disconnected") as S);
+      }
+    }`,
+    "SubServer__mark",
+    0,
+  );
+  check(
+    "generic-subclass-extends-catch-bug",
+    `import { GenericServer } from "./generic_base_srv.js";
+    type EvMap = { ready: () => void };
+    type Stat = "connected" | "disconnected";
+    export class SubServer<E extends EvMap = EvMap, S extends Stat = Stat> extends GenericServer<E, S> {
+      public mark(flag: boolean): S {
+        return this.emitStatus((flag ? "connected" : "disconnected") as S);
+      }
+    }`,
+    `import { GenericServer } from "./generic_base_srv.js";
+    type EvMap = { ready: () => void };
+    type Stat = "connected" | "disconnected";
+    export class SubServer<E extends EvMap = EvMap, S extends Stat = Stat> extends GenericServer<E, S> {
+      public mark(flag: boolean): S {
+        return this.emitStatus((flag ? "disconnected" : "connected") as S);
+      }
+    }`,
+    "SubServer__mark",
+    2,
+  );
+
+  // 51. Feature 3: Nested non-arrow `function` `this` scoping (callback wrapper + inner arrow inside nested function)
+  check(
+    "nested-function-this-scoping-pass",
+    `export class ChannelWrap {
+      private wrapped = new WeakSet<object>();
+      public attach(ch: Record<string, any>): void {
+        if (this.wrapped.has(ch)) return;
+        this.wrapped.add(ch);
+        const orig = ch.send;
+        if (typeof orig !== "function") return;
+        ch.send = function (...args: unknown[]) {
+          return orig.apply(this, args);
+        };
+      }
+    }`,
+    `export class ChannelWrap {
+      private wrapped = new WeakSet<object>();
+      public attach(ch: Record<string, any>): void {
+        if (this.wrapped.has(ch)) return;
+        this.wrapped.add(ch);
+        const orig = ch.send;
+        if (typeof orig === "function") {
+          ch.send = function (...args: unknown[]) {
+            return orig.apply(this, args);
+          };
+        }
+      }
+    }`,
+    "ChannelWrap__attach",
+    0,
+  );
+  // Nested `function() { return () => this.x; }` MUST preserve inner `this.x` (NOT rewrite to class `__field_x`)!
+  check(
+    "nested-function-inner-arrow-preserves-dynamic-this-pass",
+    `export class DynThisBox {
+      private x: number = 1;
+      public evalBound(target: { x: number }): number {
+        const makeGetter = function (this: { x: number }) {
+          return () => this.x;
+        };
+        return makeGetter.call(target)() + this.x;
+      }
+    }`,
+    `export class DynThisBox {
+      private x: number = 1;
+      public evalBound(target: { x: number }): number {
+        const outerX = this.x;
+        const makeGetter = function (this: { x: number }) {
+          const read = () => this.x;
+          return read;
+        };
+        return outerX + makeGetter.call(target)();
+      }
+    }`,
+    "DynThisBox__evalBound",
+    0,
+  );
+  check(
+    "nested-function-inner-arrow-catch-bug",
+    `export class DynThisBox {
+      private x: number = 1;
+      public evalBound(target: { x: number }): number {
+        const makeGetter = function (this: { x: number }) {
+          return () => this.x;
+        };
+        return makeGetter.call(target)() + this.x;
+      }
+    }`,
+    `export class DynThisBox {
+      private x: number = 1;
+      public evalBound(target: { x: number }): number {
+        const makeGetter = () => () => this.x;
+        return makeGetter.call(target)() + this.x;
+      }
+    }`,
+    "DynThisBox__evalBound",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

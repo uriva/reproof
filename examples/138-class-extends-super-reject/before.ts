@@ -1,7 +1,5 @@
-class BaseCalc {
-  compute(x: number): number {
-    return x + 1;
-  }
+declare class BaseCalc {
+  compute(x: number): number;
 }
 
 export class SubCalc extends BaseCalc {
