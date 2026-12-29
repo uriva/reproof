@@ -1,5 +1,5 @@
-class BaseCounter {
-  protected baseOffset = 10;
+declare class BaseCounter {
+  protected baseOffset: number;
 }
 
 export class SubCounter extends BaseCounter {

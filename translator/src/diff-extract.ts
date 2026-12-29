@@ -386,6 +386,52 @@ export function extractCallables(sourceText: string, fileName: string): Callable
       }
     }
   }
+  // Resolve top-level `const` function aliases (`export const f = g`) so refactoring a
+  // function into an alias of a local helper is recognized as modifying `f` (not renaming it).
+  const topFnUnits = new Map<string, CallableUnit>();
+  for (const u of units) {
+    if (u.kind === "function" || u.kind === "const-function") topFnUnits.set(u.name, u);
+  }
+  const aliasDecls = new Map<string, { decl: ts.VariableDeclaration; target: string; exported: boolean }>();
+  for (const stmt of sf.statements) {
+    if (hasModifier(stmt, ts.SyntaxKind.DeclareKeyword) || !ts.isVariableStatement(stmt)) continue;
+    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    const stmtExported = hasExportModifier(stmt);
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+      let init: ts.Expression = decl.initializer;
+      while (ts.isParenthesizedExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+      if (ts.isIdentifier(init) && !topFnUnits.has(decl.name.text)) {
+        aliasDecls.set(decl.name.text, {
+          decl,
+          target: init.text,
+          exported: stmtExported || reExportedNames.has(decl.name.text),
+        });
+      }
+    }
+  }
+  for (const [name, info] of aliasDecls) {
+    let cur = info.target;
+    const seen = new Set<string>([name]);
+    while (!topFnUnits.has(cur) && aliasDecls.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = aliasDecls.get(cur)!.target;
+    }
+    const targetUnit = topFnUnits.get(cur);
+    if (!targetUnit) continue;
+    units.push({
+      name,
+      displayName: name,
+      kind: "const-function",
+      exported: info.exported,
+      startLine: lineOf(info.decl.getStart(sf)),
+      endLine: lineOf(info.decl.getEnd()),
+      normalizedTokens: scanNormalizedTokens(info.decl.getText(sf)),
+      bodyTokens: targetUnit.bodyTokens,
+      signatureKey: targetUnit.signatureKey,
+      referencedIds: collectReferencedIds(info.decl),
+    });
+  }
   return units;
 }
 

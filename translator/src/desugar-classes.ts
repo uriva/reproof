@@ -2,7 +2,19 @@
 // and mutable stateful classes) into plain module-scope TypeScript functions and
 // state records so reproof can prove class-elimination refactors (e.g. class ->
 // module-scope functions / state transitions) directly in Lean.
+import { dirname, resolve } from "node:path";
 import ts from "typescript";
+import {
+  collectModuleTypes,
+  CrossFileTypeLoader,
+  type ModuleTypeEnv,
+  type VirtualFileReader,
+} from "./resolve-types.js";
+
+export interface DesugarClassesOptions {
+  resolveDirs?: readonly string[];
+  readFile?: VirtualFileReader;
+}
 
 interface FieldInfo {
   name: string;
@@ -13,6 +25,9 @@ interface FieldInfo {
   isReadonly: boolean;
   isOptional: boolean;
   node: ts.Node;
+  sf: ts.SourceFile;
+  definingDepth: number;
+  baseTypeParamNames?: ReadonlySet<string>;
 }
 
 interface MethodInfo {
@@ -29,6 +44,9 @@ interface MethodInfo {
   returnTypeText: string;
   body: ts.Block | ts.Expression;
   node: ts.ClassElement;
+  sf: ts.SourceFile;
+  definingDepth: number;
+  baseTypeParamNames?: ReadonlySet<string>;
 }
 
 interface ClassInfo {
@@ -216,6 +234,10 @@ function rewriteMethodBody(
     if (ts.isReturnStatement(stmt)) {
       if (cls.isStateful && method.mutates) {
         if (!stmt.expression) return `return ${statePackExpr};`;
+        if (method.isAsync) {
+          const tmp = `__ret${++tmpCounter}`;
+          return `{ const ${tmp} = await (${rewriteExpr(stmt.expression)}); return [${statePackExpr}, ${tmp}]; }`;
+        }
         return `return [${statePackExpr}, ${rewriteExpr(stmt.expression)}];`;
       }
       if (!stmt.expression) return "return;";
@@ -618,11 +640,162 @@ export function desugarClasses(
   fileName: string,
   entryName: string,
   fail: (node: ts.Node, msg: string) => never,
+  opts?: DesugarClassesOptions,
 ): DesugarClassesResult {
   const skippedClasses = new Map<string, string>();
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const hasClass = sf.statements.some((s) => ts.isClassDeclaration(s));
   if (!hasClass) return { source: sourceText, skippedClasses };
+  const rootDir = dirname(resolve(fileName));
+  const rootTypeEnv = collectModuleTypes(sf, rootDir);
+  const typeLoader = new CrossFileTypeLoader([rootDir, ...(opts?.resolveDirs ?? [])], opts?.readFile);
+  const rootScopeTypes = new Set<string>([
+    ...rootTypeEnv.typeAliases.keys(),
+    ...rootTypeEnv.interfaces.keys(),
+    ...rootTypeEnv.classes.keys(),
+    ...rootTypeEnv.importedFrom.keys(),
+  ]);
+  const BUILTIN_TYPE_NAMES = new Set([
+    "Array", "ReadonlyArray", "Record", "Partial", "Required", "Readonly", "Pick", "Omit",
+    "NonNullable", "Exclude", "Extract", "ReturnType", "Parameters", "Awaited", "InstanceType",
+    "Promise", "Set", "ReadonlySet", "Map", "ReadonlyMap", "WeakMap", "WeakSet", "Iterable",
+    "Error", "TypeError", "RangeError", "RegExp", "Date", "Buffer", "Uint8Array", "ArrayBuffer",
+    "Function", "URL", "Symbol", "BigInt",
+  ]);
+  const BUILTIN_VALUE_NAMES = new Set([
+    "Math", "Number", "String", "Boolean", "Array", "Object", "Error", "TypeError", "RangeError",
+    "SyntaxError", "Promise", "BigInt", "undefined", "NaN", "Infinity", "isNaN", "isFinite",
+    "Map", "Set", "WeakMap", "WeakSet", "Symbol", "JSON", "RegExp", "Date", "Buffer", "Uint8Array",
+    "ArrayBuffer", "URL", "isPromise",
+  ]);
+  const isDeclFilePath = (p: string): boolean => /\.d\.[cm]?ts$/i.test(p);
+
+  const resolveBaseClassDecl = (
+    baseName: string,
+    env: ModuleTypeEnv,
+    visited: Set<string>,
+  ): { cls: ts.ClassDeclaration; env: ModuleTypeEnv } | undefined => {
+    const key = `${env.sf.fileName}:${baseName}`;
+    if (visited.has(key)) return undefined;
+    visited.add(key);
+    const localCls = env.classes.get(baseName);
+    if (localCls) {
+      if (isDeclFilePath(env.sf.fileName) || hasModifier(localCls, ts.SyntaxKind.DeclareKeyword)) return undefined;
+      return { cls: localCls, env };
+    }
+    const imp = env.importedFrom.get(baseName) ?? env.reexports.get(baseName);
+    if (imp) {
+      const ext = typeLoader.loadModule(env.dir, imp.spec);
+      if (ext) return resolveBaseClassDecl(imp.exportedName, ext, visited);
+    }
+    for (const spec of env.starReexports) {
+      const ext = typeLoader.loadModule(env.dir, spec);
+      if (!ext) continue;
+      const found = resolveBaseClassDecl(baseName, ext, visited);
+      if (found) return found;
+    }
+    return undefined;
+  };
+
+  const resolveSuperclassChain = (
+    clsStmt: ts.ClassDeclaration,
+  ): Array<{ cls: ts.ClassDeclaration; env: ModuleTypeEnv; depth: number }> => {
+    const chain: Array<{ cls: ts.ClassDeclaration; env: ModuleTypeEnv; depth: number }> = [];
+    const visited = new Set<string>([`${rootTypeEnv.sf.fileName}:${clsStmt.name?.text ?? ""}`]);
+    let curCls: ts.ClassDeclaration = clsStmt;
+    let curEnv: ModuleTypeEnv = rootTypeEnv;
+    for (let depth = 1; depth <= 16; depth++) {
+      const extClause = curCls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
+      if (!extClause || extClause.types.length !== 1) break;
+      const expr = extClause.types[0]!.expression;
+      if (!ts.isIdentifier(expr)) break;
+      const hit = resolveBaseClassDecl(expr.text, curEnv, visited);
+      if (!hit) break;
+      chain.push({ cls: hit.cls, env: hit.env, depth });
+      curCls = hit.cls;
+      curEnv = hit.env;
+    }
+    return chain;
+  };
+
+  const findCrossFileFreeValueIdent = (m: MethodInfo): string | undefined => {
+    const bound = new Set<string>();
+    const addBinding = (b: ts.BindingName): void => {
+      if (ts.isIdentifier(b)) bound.add(b.text);
+      else if (ts.isObjectBindingPattern(b)) {
+        for (const el of b.elements) addBinding(el.name);
+      } else if (ts.isArrayBindingPattern(b)) {
+        for (const el of b.elements) if (ts.isBindingElement(el)) addBinding(el.name);
+      }
+    };
+    for (const p of m.paramNodes) addBinding(p.name);
+    const collectLocals = (n: ts.Node): void => {
+      if (ts.isVariableDeclaration(n)) addBinding(n.name);
+      else if (ts.isParameter(n)) addBinding(n.name);
+      else if (ts.isFunctionDeclaration(n) && n.name) bound.add(n.name.text);
+      else if (ts.isCatchClause(n) && n.variableDeclaration) addBinding(n.variableDeclaration.name);
+      ts.forEachChild(n, collectLocals);
+    };
+    collectLocals(m.body);
+    let free: string | undefined;
+    const walk = (n: ts.Node): void => {
+      if (free) return;
+      if (ts.isTypeNode(n)) return;
+      if (ts.isIdentifier(n)) {
+        const p = n.parent;
+        if (
+          p &&
+          ((ts.isPropertyAccessExpression(p) && p.name === n) ||
+            (ts.isPropertyAssignment(p) && p.name === n) ||
+            (ts.isMethodDeclaration(p) && p.name === n) ||
+            (ts.isPropertyDeclaration(p) && p.name === n) ||
+            (ts.isLabeledStatement(p) && p.label === n) ||
+            (ts.isBreakOrContinueStatement(p) && p.label === n))
+        ) {
+          return;
+        }
+        if (!bound.has(n.text) && !BUILTIN_VALUE_NAMES.has(n.text)) {
+          free = n.text;
+          return;
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(m.body);
+    return free;
+  };
+
+  const findMissingTypeRef = (
+    root: ts.Node | undefined,
+    allowedTypeParams: ReadonlySet<string>,
+    ownerEnv?: ModuleTypeEnv,
+  ): string | undefined => {
+    if (!root) return undefined;
+    let missing: string | undefined;
+    const isLocallyDeclaredIn = (env: ModuleTypeEnv, name: string): boolean =>
+      env.typeAliases.has(name) || env.interfaces.has(name) || env.classes.has(name);
+    const walk = (n: ts.Node): void => {
+      if (missing) return;
+      if (ts.isTypeReferenceNode(n)) {
+        let base: ts.EntityName = n.typeName;
+        while (ts.isQualifiedName(base)) base = base.left;
+        const tName = base.text;
+        if (!allowedTypeParams.has(tName) && !BUILTIN_TYPE_NAMES.has(tName)) {
+          if (!rootScopeTypes.has(tName)) {
+            missing = tName;
+            return;
+          }
+          if (ownerEnv && ownerEnv !== rootTypeEnv && isLocallyDeclaredIn(ownerEnv, tName) && isLocallyDeclaredIn(rootTypeEnv, tName)) {
+            missing = tName;
+            return;
+          }
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(root);
+    return missing;
+  };
 
   const classes = new Map<string, ClassInfo>();
   const topLevelFnNames = new Set<string>();
@@ -781,6 +954,27 @@ export function desugarClasses(
     const getters = new Map<string, MethodInfo>();
 
     const ctorPrelude: string[] = [];
+    const bodyfulMethodNames = new Set<string>();
+    for (const member of stmt.members) {
+      if (ts.isMethodDeclaration(member) && member.body) {
+        const mName = memberNameText(member.name);
+        if (mName) bodyfulMethodNames.add(mName);
+      }
+    }
+    const bodyHasValueReturn = (block: ts.Block): boolean => {
+      let found = false;
+      const scan = (n: ts.Node): void => {
+        if (found) return;
+        if (ts.isFunctionLike(n) || ts.isClassLike(n)) return;
+        if (ts.isReturnStatement(n) && n.expression !== undefined) {
+          found = true;
+          return;
+        }
+        ts.forEachChild(n, scan);
+      };
+      for (const st of block.statements) scan(st);
+      return found;
+    };
     for (const member of stmt.members) {
       if (ts.isConstructorDeclaration(member)) {
         for (let pi = 0; pi < member.parameters.length; pi++) {
@@ -803,6 +997,8 @@ export function desugarClasses(
               isReadonly: hasModifier(p, ts.SyntaxKind.ReadonlyKeyword),
               isOptional: Boolean(p.questionToken),
               node: p,
+              sf,
+              definingDepth: 0,
             });
           }
         }
@@ -833,6 +1029,8 @@ export function desugarClasses(
             returnTypeText: arrow.type ? arrow.type.getText(sf) : "",
             body: arrow.body,
             node: member,
+            sf,
+            definingDepth: 0,
           });
           continue;
         }
@@ -847,6 +1045,8 @@ export function desugarClasses(
           isReadonly: hasModifier(member, ts.SyntaxKind.ReadonlyKeyword),
           isOptional: Boolean(member.questionToken),
           node: member,
+          sf,
+          definingDepth: 0,
         });
       } else if (ts.isMethodDeclaration(member)) {
         const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
@@ -856,24 +1056,10 @@ export function desugarClasses(
           fail(member, "computed method names are not supported");
         }
         if (!member.body) {
-          // Skip TypeScript overload signatures in isolated mode; non-isolated mode fails if no body.
-          if (isolatedMode) continue;
+          // Skip TypeScript overload signatures when an implementation exists or in isolated mode.
+          if (isolatedMode || bodyfulMethodNames.has(mName)) continue;
           fail(member, `method '${mName}' has no body`);
         }
-        const bodyHasValueReturn = (block: ts.Block): boolean => {
-          let found = false;
-          const scan = (n: ts.Node): void => {
-            if (found) return;
-            if (ts.isFunctionLike(n) || ts.isClassLike(n)) return;
-            if (ts.isReturnStatement(n) && n.expression !== undefined) {
-              found = true;
-              return;
-            }
-            ts.forEachChild(n, scan);
-          };
-          for (const st of block.statements) scan(st);
-          return found;
-        };
         const isVoid = member.type
           ? member.type.kind === ts.SyntaxKind.VoidKeyword
           : !bodyHasValueReturn(member.body);
@@ -892,6 +1078,8 @@ export function desugarClasses(
           returnTypeText: member.type ? member.type.getText(sf) : (isVoid ? "void" : ""),
           body: member.body,
           node: member,
+          sf,
+          definingDepth: 0,
         };
         if (isStatic) staticMethods.set(mName, info);
         else methods.set(mName, info);
@@ -920,17 +1108,195 @@ export function desugarClasses(
           returnTypeText: member.type ? member.type.getText(sf) : "",
           body: member.body,
           node: member,
+          sf,
+          definingDepth: 0,
         });
       }
     }
 
     if (isolatedMode) {
       // Sound isolated method desugaring for `class extends` / generic classes:
-      // allow ONLY if the target method (and all transitively reachable own
-      // helpers) never uses `super`, never accesses inherited or undeclared
-      // `this.<member>`, never escapes `this`, and never references class-level
-      // type parameters.
+      // resolves single-level or finite-chain non-overridden base-class fields,
+      // methods, and getters when the base class is resolvable (same-file or
+      // cross-file), while strictly rejecting `super`, dynamic dispatch into
+      // overridden subclass members, unresolvable external bases, escaping
+      // `this`, cross-file free symbol capture, and class-level type params.
       const ownFieldMap = new Map(allProps.map((f) => [f.name, f]));
+      const memberMinDepth = new Map<string, number>();
+      const setterNames = new Set<string>();
+      const sfToEnv = new Map<ts.SourceFile, ModuleTypeEnv>([[sf, rootTypeEnv]]);
+      for (const f of allProps) memberMinDepth.set(f.name, 0);
+      for (const mName of methods.keys()) memberMinDepth.set(mName, 0);
+      for (const gName of getters.keys()) memberMinDepth.set(gName, 0);
+      for (const member of stmt.members) {
+        if (ts.isSetAccessorDeclaration(member) && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
+          const sName = memberNameText(member.name);
+          if (sName) {
+            setterNames.add(sName);
+            if (!memberMinDepth.has(sName)) memberMinDepth.set(sName, 0);
+          }
+        }
+      }
+
+      if (hasExtends) {
+        const superChain = resolveSuperclassChain(stmt);
+        for (const { cls: baseCls, env: baseEnv, depth } of superChain) {
+          const baseSf = baseEnv.sf;
+          sfToEnv.set(baseSf, baseEnv);
+          const baseTpNames = new Set((baseCls.typeParameters ?? []).map((tp) => tp.name.text));
+          const baseTypeParamsOf = (
+            tps: ts.NodeArray<ts.TypeParameterDeclaration> | undefined,
+          ): { text: string; names: Set<string> } => {
+            if (!tps || tps.length === 0) return { text: "", names: new Set() };
+            return {
+              text: `<${tps.map((tp) => tp.getText(baseSf)).join(", ")}>`,
+              names: new Set(tps.map((tp) => tp.name.text)),
+            };
+          };
+          for (const member of baseCls.members) {
+            if (ts.isConstructorDeclaration(member)) {
+              for (const p of member.parameters) {
+                if (!ts.isIdentifier(p.name) || !isParamProp(p)) continue;
+                const pName = p.name.text;
+                if (memberMinDepth.has(pName)) continue;
+                memberMinDepth.set(pName, depth);
+                const field: FieldInfo = {
+                  name: pName,
+                  typeText: p.type ? p.type.getText(baseSf) : "unknown",
+                  typeNode: p.type,
+                  fromCtorParam: true,
+                  isReadonly: hasModifier(p, ts.SyntaxKind.ReadonlyKeyword),
+                  isOptional: Boolean(p.questionToken),
+                  node: p,
+                  sf: baseSf,
+                  definingDepth: depth,
+                  baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+                };
+                allProps.push(field);
+                ownFieldMap.set(pName, field);
+              }
+            } else if (ts.isPropertyDeclaration(member)) {
+              if (hasModifier(member, ts.SyntaxKind.StaticKeyword) || hasModifier(member, ts.SyntaxKind.DeclareKeyword)) {
+                continue;
+              }
+              if (ts.isPrivateIdentifier(member.name)) continue;
+              const propName = memberNameText(member.name);
+              if (!propName || memberMinDepth.has(propName)) continue;
+              memberMinDepth.set(propName, depth);
+              if (member.initializer && ts.isArrowFunction(member.initializer)) {
+                const arrow = member.initializer;
+                const isVoid = arrow.type?.kind === ts.SyntaxKind.VoidKeyword;
+                const tp = baseTypeParamsOf(arrow.typeParameters);
+                methods.set(propName, {
+                  name: propName,
+                  isGetter: false,
+                  isStatic: false,
+                  isAsync: hasModifier(arrow, ts.SyntaxKind.AsyncKeyword),
+                  isVoid,
+                  mutates: false,
+                  typeParamsText: tp.text,
+                  typeParamNames: tp.names,
+                  paramsText: arrow.parameters.map((p) => p.getText(baseSf)).join(", "),
+                  paramNodes: arrow.parameters,
+                  returnTypeText: arrow.type ? arrow.type.getText(baseSf) : "",
+                  body: arrow.body,
+                  node: member,
+                  sf: baseSf,
+                  definingDepth: depth,
+                  baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+                });
+                continue;
+              }
+              const initText = member.initializer?.getText(baseSf);
+              const typeText =
+                member.type?.getText(baseSf) ??
+                (member.initializer ? inferFieldTypeFromInit(member.initializer, baseSf) : "unknown") ??
+                "unknown";
+              const field: FieldInfo = {
+                name: propName,
+                typeText,
+                typeNode: member.type,
+                initText,
+                fromCtorParam: false,
+                isReadonly: hasModifier(member, ts.SyntaxKind.ReadonlyKeyword),
+                isOptional: Boolean(member.questionToken),
+                node: member,
+                sf: baseSf,
+                definingDepth: depth,
+                baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+              };
+              allProps.push(field);
+              ownFieldMap.set(propName, field);
+            } else if (ts.isMethodDeclaration(member)) {
+              if (ts.isPrivateIdentifier(member.name)) continue;
+              const isStatic = hasModifier(member, ts.SyntaxKind.StaticKeyword);
+              const mName = memberNameText(member.name);
+              if (!mName || !member.body) continue;
+              if (isStatic) {
+                if (staticMethods.has(mName)) continue;
+              } else {
+                if (memberMinDepth.has(mName)) continue;
+                memberMinDepth.set(mName, depth);
+              }
+              const isVoid = member.type
+                ? member.type.kind === ts.SyntaxKind.VoidKeyword
+                : !bodyHasValueReturn(member.body);
+              const tp = baseTypeParamsOf(member.typeParameters);
+              const info: MethodInfo = {
+                name: mName,
+                isGetter: false,
+                isStatic,
+                isAsync: hasModifier(member, ts.SyntaxKind.AsyncKeyword),
+                isVoid,
+                mutates: false,
+                typeParamsText: tp.text,
+                typeParamNames: tp.names,
+                paramsText: member.parameters.map((p) => p.getText(baseSf)).join(", "),
+                paramNodes: member.parameters,
+                returnTypeText: member.type ? member.type.getText(baseSf) : (isVoid ? "void" : ""),
+                body: member.body,
+                node: member,
+                sf: baseSf,
+                definingDepth: depth,
+                baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+              };
+              if (isStatic) staticMethods.set(mName, info);
+              else methods.set(mName, info);
+            } else if (ts.isSetAccessorDeclaration(member)) {
+              if (hasModifier(member, ts.SyntaxKind.StaticKeyword) || ts.isPrivateIdentifier(member.name)) continue;
+              const sName = memberNameText(member.name);
+              if (sName) {
+                setterNames.add(sName);
+                if (!memberMinDepth.has(sName)) memberMinDepth.set(sName, depth);
+              }
+            } else if (ts.isGetAccessorDeclaration(member)) {
+              if (hasModifier(member, ts.SyntaxKind.StaticKeyword) || ts.isPrivateIdentifier(member.name)) continue;
+              const gName = memberNameText(member.name);
+              if (!gName || !member.body || memberMinDepth.has(gName)) continue;
+              memberMinDepth.set(gName, depth);
+              getters.set(gName, {
+                name: gName,
+                isGetter: true,
+                isStatic: false,
+                isAsync: false,
+                isVoid: false,
+                mutates: false,
+                typeParamsText: "",
+                typeParamNames: new Set(),
+                paramsText: "",
+                paramNodes: [],
+                returnTypeText: member.type ? member.type.getText(baseSf) : "",
+                body: member.body,
+                node: member,
+                sf: baseSf,
+                definingDepth: depth,
+                baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+              });
+            }
+          }
+        }
+      }
+
       type MemberRef = { kind: "method" | "getter" | "static"; name: string };
       const startRef: MemberRef | undefined =
         methods.has(isolatedTarget!)
@@ -968,9 +1334,47 @@ export function desugarClasses(
         else if (ref.kind === "getter") reachableGetters.set(ref.name, m);
         else reachableStatics.set(ref.name, m);
 
-        if (hasClassTypeParams) {
+        if (m.definingDepth === 0 && hasClassTypeParams) {
           const badTp = referencesTypeParam(m.node, classTypeParamNames, m.typeParamNames);
           if (badTp) fail(badTp, "generic classes are not supported in the reproof subset");
+        }
+        if (m.definingDepth > 0 && m.baseTypeParamNames?.size) {
+          const badBaseTp = referencesTypeParam(m.node, m.baseTypeParamNames, m.typeParamNames);
+          if (badBaseTp) {
+            fail(stmt, `inherited member '${m.name}' on subclass '${clsName}' references generic base-class type parameter`);
+          }
+        }
+        if (m.sf !== sf) {
+          const ownerEnv = sfToEnv.get(m.sf);
+          const freeId = findCrossFileFreeValueIdent(m);
+          if (freeId) {
+            fail(
+              stmt,
+              `inherited member '${m.name}' from '${m.sf.fileName}' references non-local symbol '${freeId}'`,
+            );
+          }
+          for (const p of m.paramNodes) {
+            const missingT = findMissingTypeRef(p.type, m.typeParamNames, ownerEnv);
+            if (missingT) {
+              fail(
+                stmt,
+                `inherited member '${m.name}' from '${m.sf.fileName}' references type '${missingT}' not in scope`,
+              );
+            }
+          }
+          const retTypeNode =
+            ts.isMethodDeclaration(m.node) || ts.isGetAccessorDeclaration(m.node)
+              ? m.node.type
+              : ts.isPropertyDeclaration(m.node) && m.node.initializer && ts.isArrowFunction(m.node.initializer)
+                ? m.node.initializer.type
+                : undefined;
+          const missingRet = findMissingTypeRef(retTypeNode, m.typeParamNames, ownerEnv);
+          if (missingRet) {
+            fail(
+              stmt,
+              `inherited member '${m.name}' from '${m.sf.fileName}' references type '${missingRet}' not in scope`,
+            );
+          }
         }
 
         const isMutatedTarget = (node: ts.Node): boolean => {
@@ -998,30 +1402,45 @@ export function desugarClasses(
         };
 
         const inspect = (n: ts.Node, inNestedFn = false): void => {
+          const errNode = m.sf === sf ? n : stmt;
           if (n.kind === ts.SyntaxKind.SuperKeyword) {
-            fail(n, "class 'extends' inheritance with 'super' is not supported in the reproof subset");
+            fail(errNode, "class 'extends' inheritance with 'super' is not supported in the reproof subset");
           }
           if (n !== m.node && (ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n))) {
             ts.forEachChild(n, (c) => inspect(c, true));
             return;
           }
           if (inNestedFn && n.kind === ts.SyntaxKind.ThisKeyword) {
-            fail(n, `method '${m.name}' on subclass '${clsName}' uses dynamic 'this' inside a nested function`);
+            fail(errNode, `method '${m.name}' on subclass '${clsName}' uses dynamic 'this' inside a nested function`);
           }
           if (ts.isPropertyAccessExpression(n) && n.expression.kind === ts.SyntaxKind.ThisKeyword) {
             if (n.questionDotToken) {
-              fail(n, `method '${m.name}' on subclass '${clsName}' uses optional chaining on 'this'`);
+              fail(errNode, `method '${m.name}' on subclass '${clsName}' uses optional chaining on 'this'`);
             }
             const prop = memberNameText(n.name);
             if (!prop) {
-              fail(n, `method '${m.name}' on subclass '${clsName}' accesses computed member on 'this'`);
+              fail(errNode, `method '${m.name}' on subclass '${clsName}' accesses computed member on 'this'`);
             }
             if (ref.kind === "static") {
               if (staticMethods.has(prop)) {
                 refQueue.push({ kind: "static", name: prop });
                 return;
               }
-              fail(n, `static method '${m.name}' on subclass '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
+              fail(errNode, `static method '${m.name}' on subclass '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
+            }
+            // Soundness guard: reject dynamic dispatch where an inherited base method/getter
+            // accesses a member that is overridden or redeclared by a nearer subclass.
+            if (m.definingDepth > 0) {
+              const targetDepth = memberMinDepth.get(prop);
+              if (targetDepth !== undefined && targetDepth < m.definingDepth) {
+                fail(
+                  errNode,
+                  `inherited method '${m.name}' on subclass '${clsName}' dispatches dynamically to overridden member 'this.${prop}'`,
+                );
+              }
+            }
+            if (setterNames.has(prop) && isMutatedTarget(n)) {
+              fail(errNode, `method '${m.name}' on subclass '${clsName}' assigns to setter 'this.${prop}'`);
             }
             if (ownFieldMap.has(prop)) {
               usedFieldNames.add(prop);
@@ -1029,22 +1448,22 @@ export function desugarClasses(
             }
             if (methods.has(prop)) {
               if (isMutatedTarget(n)) {
-                fail(n, `method '${m.name}' on subclass '${clsName}' mutates method 'this.${prop}'`);
+                fail(errNode, `method '${m.name}' on subclass '${clsName}' mutates method 'this.${prop}'`);
               }
               refQueue.push({ kind: "method", name: prop });
               return;
             }
             if (getters.has(prop)) {
               if (isMutatedTarget(n)) {
-                fail(n, `method '${m.name}' on subclass '${clsName}' assigns to setter/getter 'this.${prop}'`);
+                fail(errNode, `method '${m.name}' on subclass '${clsName}' assigns to setter/getter 'this.${prop}'`);
               }
               refQueue.push({ kind: "getter", name: prop });
               return;
             }
-            fail(n, `method '${m.name}' on subclass '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
+            fail(errNode, `method '${m.name}' on subclass '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
           }
           if (n.kind === ts.SyntaxKind.ThisKeyword) {
-            fail(n, `method '${m.name}' on subclass '${clsName}' uses escaping or dynamically-indexed 'this'`);
+            fail(errNode, `method '${m.name}' on subclass '${clsName}' uses escaping or dynamically-indexed 'this'`);
           }
           if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === clsName) {
             const prop = memberNameText(n.name);
@@ -1058,11 +1477,24 @@ export function desugarClasses(
       }
 
       const usedFields = allProps.filter((f) => usedFieldNames.has(f.name));
-      if (hasClassTypeParams) {
-        for (const f of usedFields) {
-          if (f.typeNode) {
-            const badTp = referencesTypeParam(f.typeNode, classTypeParamNames, new Set());
-            if (badTp) fail(badTp, "generic classes are not supported in the reproof subset");
+      for (const f of usedFields) {
+        if (f.definingDepth === 0 && hasClassTypeParams && f.typeNode) {
+          const badTp = referencesTypeParam(f.typeNode, classTypeParamNames, new Set());
+          if (badTp) fail(badTp, "generic classes are not supported in the reproof subset");
+        }
+        if (f.definingDepth > 0 && f.baseTypeParamNames?.size && f.typeNode) {
+          const badBaseTp = referencesTypeParam(f.typeNode, f.baseTypeParamNames, new Set());
+          if (badBaseTp) {
+            fail(stmt, `inherited field '${f.name}' on subclass '${clsName}' references generic base-class type parameter`);
+          }
+        }
+        if (f.sf !== sf) {
+          const missingT = findMissingTypeRef(f.typeNode, new Set(), sfToEnv.get(f.sf));
+          if (missingT) {
+            fail(
+              stmt,
+              `inherited field '${f.name}' from '${f.sf.fileName}' references type '${missingT}' not in scope`,
+            );
           }
         }
       }
@@ -1199,7 +1631,7 @@ export function desugarClasses(
       // Emit getters
       for (const g of cls.getters.values()) {
         const retAnn = g.returnTypeText ? `: ${g.returnTypeText}` : "";
-        const body = rewriteMethodBody(g.body, sf, cls, g);
+        const body = rewriteMethodBody(g.body, g.sf, cls, g);
         if (cls.isStateful) {
           const unpack = cls.fields.map((f) => `  const ${fieldVar(f.name)}: ${f.typeText} = __self.${f.name};`).join("\n");
           lines.push(`function ${cls.name}__${g.name}(__self: ${stateTypeName})${retAnn} {\n${unpack}\n${body}\n}`);
@@ -1212,7 +1644,7 @@ export function desugarClasses(
       // Emit static methods
       for (const m of cls.staticMethods.values()) {
         const asyncKw = m.isAsync ? "async " : "";
-        const body = rewriteMethodBody(m.body, sf, cls, m);
+        const body = rewriteMethodBody(m.body, m.sf, cls, m);
         const retAnn = m.returnTypeText && m.returnTypeText !== "void" ? `: ${m.returnTypeText}` : "";
         lines.push(`${asyncKw}function ${cls.name}__${m.name}${m.typeParamsText}(${m.paramsText})${retAnn} {\n${body}\n}`);
       }
@@ -1220,7 +1652,7 @@ export function desugarClasses(
       // Emit methods
       for (const m of cls.methods.values()) {
         const asyncKw = m.isAsync ? "async " : "";
-        const body = rewriteMethodBody(m.body, sf, cls, m);
+        const body = rewriteMethodBody(m.body, m.sf, cls, m);
         if (cls.isStateful) {
           // For a directly-targeted non-mutating leaf method on a stateful class, project
           // `__self` down to only the fields this method reads so unrelated class-wide
@@ -1268,7 +1700,7 @@ export function desugarClasses(
       if (!topLevelFnNames.has(entryName)) {
         const target = cls.methods.get(entryName) ?? cls.getters.get(entryName);
         if (target && !cls.isStateful) {
-          const body = rewriteMethodBody(target.body, sf, cls, target);
+          const body = rewriteMethodBody(target.body, target.sf, cls, target);
           // Only include constructor fields actually referenced by the desugared body (dead-field elimination).
           const usedFields = cls.fields.filter((f) => new RegExp(`\\b${fieldVar(f.name)}\\b`).test(body));
           const fParams = usedFields.map((f) => `${fieldVar(f.name)}: ${f.typeText}`).join(", ");

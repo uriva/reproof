@@ -504,6 +504,77 @@ export function assertReady<T>(v: T | null | undefined, msg: string): T {
     "WorkerState__step",
     1,
   );
+
+  // 31. Cross-file inherited base-class field & helper method refactor passes fuzz
+  writeFileSync(
+    join(tmp, "base_tracker.ts"),
+    `export abstract class BaseTracker<E = unknown> {
+  protected baseOffset: number = 10;
+  protected bumpBase(x: number): number { return x + this.baseOffset; }
+}
+`,
+  );
+  check(
+    "cross-file-inherited-base-member-pass",
+    `import { BaseTracker } from "./base_tracker.js";
+    export class StepTracker extends BaseTracker<string> {
+      private bonus: number = 2;
+      public total(x: number): number { return this.bumpBase(x) + this.bonus; }
+    }`,
+    `import { BaseTracker } from "./base_tracker.js";
+    export class StepTracker extends BaseTracker<string> {
+      private bonus: number = 2;
+      public total(x: number): number { return x + this.baseOffset + this.bonus; }
+    }`,
+    "StepTracker__total",
+    0,
+  );
+
+  // 32. Cross-file inherited base-class bug is caught by fuzz
+  check(
+    "cross-file-inherited-base-member-catch-bug",
+    `import { BaseTracker } from "./base_tracker.js";
+    export class StepTracker extends BaseTracker<string> {
+      private bonus: number = 2;
+      public total(x: number): number { return this.bumpBase(x) + this.bonus; }
+    }`,
+    `import { BaseTracker } from "./base_tracker.js";
+    export class StepTracker extends BaseTracker<string> {
+      private bonus: number = 2;
+      public total(x: number): number { return x + this.baseOffset - this.bonus; }
+    }`,
+    "StepTracker__total",
+    2,
+  );
+
+  // 33. Async stateful mutating method `return helperPromise(...)` awaits returned rejection cleanly (no false discrepancy)
+  writeFileSync(
+    join(tmp, "async_runner.ts"),
+    `export async function runStream(src: any, onDone: () => void): Promise<void> {
+  for await (const _x of src.items()) {}
+  onDone();
+}
+`,
+  );
+  check(
+    "async-stateful-return-promise-rejection-pass",
+    `export class AsyncWorker {
+      private active: boolean = true;
+      public async process(src: any) {
+        for await (const _x of src.items()) {}
+        this.active = false;
+      }
+    }`,
+    `import { runStream } from "./async_runner.js";
+    export class AsyncWorker {
+      private active: boolean = true;
+      public async process(src: any) {
+        return runStream(src, () => { this.active = false; });
+      }
+    }`,
+    "AsyncWorker__process",
+    0,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -28,7 +28,7 @@ export interface UnverifiedReason {
 const SUPPORTED_MATH_METHODS = new Set(["min", "max", "abs", "floor", "ceil", "trunc", "round"]);
 const SUPPORTED_PROMISE_METHODS = new Set(["resolve", "reject", "all"]);
 const SUPPORTED_OBJECT_METHODS = new Set(["freeze"]);
-const SUPPORTED_NUMBER_METHODS = new Set(["isNaN"]);
+const SUPPORTED_NUMBER_METHODS = new Set(["isNaN", "isInteger"]);
 
 const SUPPORTED_INSTANCE_METHODS = new Set([
   "toString",
@@ -51,6 +51,7 @@ const SUPPORTED_INSTANCE_METHODS = new Set([
   "join",
   "trim",
   "toLowerCase",
+  "toUpperCase",
   "forEach",
   "startsWith",
   "endsWith",

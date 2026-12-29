@@ -50,9 +50,15 @@ function loadModuleExports(
   let effectiveSource = sourceText;
   if (entry) {
     try {
-      effectiveSource = desugarClasses(sourceText, abs, entry, (_node, msg) => {
-        throw new Error(msg);
-      }).source;
+      effectiveSource = desugarClasses(
+        sourceText,
+        abs,
+        entry,
+        (_node, msg) => {
+          throw new Error(msg);
+        },
+        { resolveDirs: [dirname(abs)], readFile },
+      ).source;
     } catch {
       effectiveSource = sourceText;
     }
