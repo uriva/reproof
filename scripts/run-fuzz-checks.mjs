@@ -1,5 +1,5 @@
 // Integration tests for `reproof fuzz` (adversarial JS differential checker).
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -457,6 +457,52 @@ export function assertReady<T>(v: T | null | undefined, msg: string): T {
     }`,
     "SubConn__unwrap",
     2,
+  );
+
+  // 28. `tsconfig.json` `paths` alias (`@shared/*`) resolves cleanly in VM fuzzer
+  mkdirSync(join(tmp, "shared"), { recursive: true });
+  writeFileSync(
+    join(tmp, "tsconfig.json"),
+    JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "@shared/*": ["./shared/*"] } } }),
+  );
+  writeFileSync(
+    join(tmp, "shared", "math.ts"),
+    `export function clampPositive(n: number): number { return n < 0 ? 0 : n; }\n`,
+  );
+  check(
+    "tsconfig-paths-alias-pass",
+    `export function floorZero(n: number): number { return n < 0 ? 0 : n; }`,
+    `import { clampPositive } from "@shared/math";
+    export function floorZero(n: number): number { return clampPositive(n); }`,
+    "floorZero",
+    0,
+  );
+
+  // 29. Behavioral regression via `@shared/*` alias is caught by VM fuzzer
+  check(
+    "tsconfig-paths-alias-catch-bug",
+    `export function floorZero(n: number): number { return n < 0 ? 0 : n; }`,
+    `import { clampPositive } from "@shared/math";
+    export function floorZero(n: number): number { return clampPositive(n) + 1; }`,
+    "floorZero",
+    2,
+  );
+
+  // 30. Stateful class internal field layout rename must NOT produce a false-positive fuzz discrepancy (exit 2)
+  check(
+    "stateful-class-field-layout-change-no-false-discrepancy",
+    `export class WorkerState {
+      private count: number = 0;
+      private seenMap: Record<string, boolean> = {};
+      public step(n: number): number { this.count = this.count + n; return this.count; }
+    }`,
+    `export class WorkerState {
+      private count: number = 0;
+      private dedupStore: Record<string, boolean> = {};
+      public step(n: number): number { this.count = this.count + n; return this.count; }
+    }`,
+    "WorkerState__step",
+    1,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

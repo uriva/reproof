@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import ts from "typescript";
+import { resolveTsConfigPathTargets } from "./resolve-types.js";
 
 export class LibraryLoadError extends Error {}
 
@@ -313,6 +314,32 @@ function tryFile(base: string): string | undefined {
   return resolveFileCandidate(base);
 }
 
+const reflectEntryCache = new Map<string, string | null>();
+
+/** Locate `reflect-metadata`'s runtime entry in `node_modules` starting from `fromDir`,
+ *  if installed in the target project. */
+export function resolveReflectMetadataEntry(fromDir: string): string | undefined {
+  const key = resolve(fromDir);
+  if (reflectEntryCache.has(key)) return reflectEntryCache.get(key) ?? undefined;
+  const hit = nodeModulesPackage("reflect-metadata", key)?.entryFile;
+  reflectEntryCache.set(key, hit ?? null);
+  return hit;
+}
+
+/** Preload `reflect-metadata` into the host realm before evaluating transitive
+ *  decorator-heavy modules (e.g. packages whose subpath imports run `__decorate`
+ *  before the main entrypoint imports `reflect-metadata`). */
+export function ensureReflectMetadata(fromDir: string): void {
+  if (typeof (Reflect as { getOwnMetadata?: unknown }).getOwnMetadata === "function") return;
+  const entry = resolveReflectMetadataEntry(fromDir);
+  if (!entry) return;
+  try {
+    loadModuleFile(entry);
+  } catch {
+    // Non-fatal: let downstream module loading report the real error if needed.
+  }
+}
+
 function makeRequire(dir: string): (spec: string) => unknown {
   const realRequire = createRequire(join(dir, "__reproof__.js"));
   return (spec: string): unknown => {
@@ -322,8 +349,18 @@ function makeRequire(dir: string): (spec: string) => unknown {
       return loadModuleFile(f);
     }
     if (spec.startsWith("node:") || isBuiltin(spec)) return realRequire(spec);
-    const resolved = resolveLibrary(spec, dir);
-    return loadModuleFile(resolved.entryFile);
+    ensureReflectMetadata(dir);
+    try {
+      const resolved = resolveLibrary(spec, dir);
+      return loadModuleFile(resolved.entryFile);
+    } catch (e) {
+      const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(dir, spec);
+      for (const target of [...pathTargets, ...baseUrlTargets]) {
+        const f = tryFile(target);
+        if (f) return loadModuleFile(f);
+      }
+      throw e;
+    }
   };
 }
 
@@ -361,8 +398,18 @@ export function loadLibraryExports(spec: string, fromDir: string): Record<string
   if (spec.startsWith("node:") || isBuiltin(spec)) {
     return createRequire(join(fromDir, "__reproof__.js"))(spec) as Record<string, unknown>;
   }
-  const resolved = resolveLibrary(spec, fromDir);
-  return loadModuleFile(resolved.entryFile);
+  ensureReflectMetadata(fromDir);
+  try {
+    const resolved = resolveLibrary(spec, fromDir);
+    return loadModuleFile(resolved.entryFile);
+  } catch (e) {
+    const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(fromDir, spec);
+    for (const target of [...pathTargets, ...baseUrlTargets]) {
+      const f = tryFile(target);
+      if (f) return loadModuleFile(f);
+    }
+    throw e;
+  }
 }
 
 function findDefiningFile(pkgDir: string, name: string): string | undefined {
@@ -402,6 +449,7 @@ function findDefiningFile(pkgDir: string, name: string): string | undefined {
 /** Load one named export from an installed library, preferring the file
  *  that defines it (leaner graph) and falling back to the package entry. */
 export function loadLibraryExport(spec: string, name: string, fromDir: string): unknown {
+  ensureReflectMetadata(fromDir);
   const resolved = resolveLibrary(spec, fromDir);
   const defFile = findDefiningFile(resolved.pkgDir, name);
   const candidates = [...new Set([defFile, resolved.entryFile].filter((x): x is string => !!x))];

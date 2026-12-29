@@ -193,6 +193,15 @@ const cases = [
   { dir: "140-nullable-object-truthiness-equiv", entry: "isConnected", expect: 0 },
   { dir: "141-primitive-ambiguous-truthiness-reject", entry: "unwrapValue", expect: 1 },
   { dir: "142-any-null-helper-soundness-reject", entry: "check", expect: 1 },
+  { dir: "143-string-and-bool-condition-equiv", entry: "stripGroupPrefix", expect: 0 },
+  { dir: "144-string-and-bool-value-reject", entry: "hasGroupPrefix", expect: 1 },
+  { dir: "145-type-predicate-runtime-body-equiv", entry: "countMatching", expect: 0 },
+  { dir: "146-lying-type-predicate-reject", entry: "unsafeLength", expect: 1 },
+  { dir: "147-closed-record-entries-indexed-access", entry: "buildLimitOptions", expect: 0 },
+  { dir: "148-open-record-entries-reject", entry: "copyOpenEntries", expect: 1 },
+  { dir: "149-proto-unsafe-map-write-reject", entry: "setKey", expect: 1 },
+  { dir: "150-tsconfig-paths-alias-helper", entry: "normalizeScore", expect: 0 },
+  { dir: "151-is-undefined-nullable-reject", entry: "checkMissing", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

@@ -29,6 +29,8 @@ import {
 
 export class InferError extends Error {}
 
+export type RuntimeTypePredKind = "undefined" | "nil" | "object" | "string" | "number" | "boolean";
+
 export type Term =
   | { k: "input"; path: number[] }
   | { k: "data"; i: number; path: number[] }
@@ -42,7 +44,8 @@ export type Term =
   | { k: "filter"; predArg: number }
   | { k: "boolComb"; op: "and" | "or"; fns: number[] }
   | { k: "intRange"; loArg: number; hiArg: number; loInc: boolean; hiInc: boolean }
-  | { k: "eqPred"; valArg: number };
+  | { k: "eqPred"; valArg: number }
+  | { k: "typePred"; pred: RuntimeTypePredKind; argIndex: number };
 
 export type InputShapeTag =
   | "firstFunDom"
@@ -641,6 +644,84 @@ function jsToString(v: unknown): string {
   return typeof v === "string" ? v : String(v);
 }
 
+function evalRuntimeTypePred(pred: RuntimeTypePredKind, v: unknown): boolean {
+  switch (pred) {
+    case "undefined":
+      return typeof v === "undefined";
+    case "nil":
+      return v === null || typeof v === "undefined";
+    case "object":
+      return v !== null && typeof v === "object";
+    case "string":
+      return typeof v === "string";
+    case "number":
+      return typeof v === "number";
+    case "boolean":
+      return typeof v === "boolean";
+  }
+}
+
+function makeRuntimeTypeMatrix(): unknown[] {
+  return [
+    undefined,
+    null,
+    false,
+    true,
+    0,
+    -0,
+    1,
+    -1,
+    NaN,
+    Infinity,
+    "",
+    "a",
+    "undefined",
+    "object",
+    "string",
+    Symbol("reproof"),
+    () => {},
+    {},
+    { a: 1 },
+    Object.create(null),
+    [],
+    [1, 2],
+    0n,
+    1n,
+    new Date(0),
+    new Error("reproof"),
+    new RegExp("a"),
+    new Map(),
+    new Set(),
+  ];
+}
+
+/** Probe a unary library function against an exhaustive JS runtime value matrix
+ *  to detect exact runtime type/nullability predicates (e.g. `typeof x === 'undefined'`,
+ *  `x === null || x === undefined`, `x !== null && typeof x === 'object'`, `typeof x === 'string'`).
+ *  Never conflates `isPlainObject` (false on arrays/Date) or `isNonEmptyString` (false on "")
+ *  with the primitive/object runtime predicates. */
+function probeRuntimeTypePred(F: (...args: any[]) => any): RuntimeTypePredKind | undefined {
+  const samples = makeRuntimeTypeMatrix();
+  const observed: boolean[] = [];
+  for (const s of samples) {
+    let out: unknown;
+    try {
+      out = F(s);
+    } catch {
+      return undefined;
+    }
+    if (typeof out !== "boolean") return undefined;
+    observed.push(out);
+  }
+  const kinds: RuntimeTypePredKind[] = ["undefined", "nil", "object", "string", "number", "boolean"];
+  for (const kind of kinds) {
+    if (samples.every((s, idx) => observed[idx] === evalRuntimeTypePred(kind, s))) {
+      return kind;
+    }
+  }
+  return undefined;
+}
+
 export function evalTerm(term: Term, env: { args: unknown[]; input: unknown }): unknown {
   const atPath = (base: unknown, path: number[]): unknown => {
     let v = base;
@@ -693,6 +774,8 @@ export function evalTerm(term: Term, env: { args: unknown[]; input: unknown }): 
     }
     case "eqPred":
       return env.input === env.args[term.valArg];
+    case "typePred":
+      return evalRuntimeTypePred(term.pred, env.args[term.argIndex]);
   }
 }
 
@@ -760,6 +843,19 @@ function verifyAgainstReal(
   def: InferredFunctionDef,
   argTypes: LeanType[],
 ): boolean {
+  if (def.kind === "direct" && def.term.k === "typePred") {
+    const pred = def.term.pred;
+    for (const v of makeRuntimeTypeMatrix()) {
+      let realOut: unknown;
+      try {
+        realOut = (F as any)(v);
+      } catch {
+        return false;
+      }
+      if (realOut !== evalRuntimeTypePred(pred, v)) return false;
+    }
+    return true;
+  }
   const perArg: unknown[][] = argTypes.map((t) => {
     if (isFunType(t)) return fnVariants(t);
     return sampleValues(t);
@@ -837,8 +933,16 @@ export function inferLibraryFunction(
   const Fn = F as (...args: any[]) => any;
 
   let def: InferredFunctionDef | undefined;
-  // Direct probe first: does F(args...) return data or a function?
-  {
+  // For unary calls, first check if the real function is an exact JS runtime
+  // type/nullability predicate (before direct probing collapses it to a constant literal).
+  if (argTypes.length === 1) {
+    const pred = probeRuntimeTypePred(Fn);
+    if (pred) {
+      def = { kind: "direct", term: { k: "typePred", pred, argIndex: 0 } };
+    }
+  }
+  // Direct probe: does F(args...) return data or a function?
+  if (!def) {
     const probe = new Probe();
     const args = probeArgs(probe, argTypes);
     let out: unknown;

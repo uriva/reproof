@@ -860,7 +860,23 @@ export function desugarClasses(
           if (isolatedMode) continue;
           fail(member, `method '${mName}' has no body`);
         }
-        const isVoid = !member.type || member.type.kind === ts.SyntaxKind.VoidKeyword;
+        const bodyHasValueReturn = (block: ts.Block): boolean => {
+          let found = false;
+          const scan = (n: ts.Node): void => {
+            if (found) return;
+            if (ts.isFunctionLike(n) || ts.isClassLike(n)) return;
+            if (ts.isReturnStatement(n) && n.expression !== undefined) {
+              found = true;
+              return;
+            }
+            ts.forEachChild(n, scan);
+          };
+          for (const st of block.statements) scan(st);
+          return found;
+        };
+        const isVoid = member.type
+          ? member.type.kind === ts.SyntaxKind.VoidKeyword
+          : !bodyHasValueReturn(member.body);
         const tp = typeParamsOf(member.typeParameters);
         const info: MethodInfo = {
           name: mName,
@@ -873,7 +889,7 @@ export function desugarClasses(
           typeParamNames: tp.names,
           paramsText: member.parameters.map((p) => p.getText(sf)).join(", "),
           paramNodes: member.parameters,
-          returnTypeText: member.type ? member.type.getText(sf) : "void",
+          returnTypeText: member.type ? member.type.getText(sf) : (isVoid ? "void" : ""),
           body: member.body,
           node: member,
         };
@@ -1236,7 +1252,7 @@ export function desugarClasses(
           const kw = m.mutates ? "let" : "const";
           const unpack = cls.fields.map((f) => `  ${kw} ${fieldVar(f.name)}: ${fieldTypeText(f)} = __self.${f.name};`).join("\n");
           const retType = m.mutates
-            ? (m.isVoid ? stateTypeName : `[${stateTypeName}, ${m.returnTypeText}]`)
+            ? (m.isVoid ? stateTypeName : (m.returnTypeText ? `[${stateTypeName}, ${m.returnTypeText}]` : ""))
             : m.returnTypeText;
           const retAnn = retType ? `: ${retType}` : "";
           lines.push(`${asyncKw}function ${cls.name}__${m.name}${m.typeParamsText}(${sigParams})${retAnn} {\n${unpack}\n${body}\n}`);
@@ -1262,7 +1278,7 @@ export function desugarClasses(
         } else if (target && cls.isolatedStateName) {
           const sigParams = target.paramsText ? `__self: ${stateTypeName}, ${target.paramsText}` : `__self: ${stateTypeName}`;
           const retType = target.mutates
-            ? (target.isVoid ? stateTypeName : `[${stateTypeName}, ${target.returnTypeText}]`)
+            ? (target.isVoid ? stateTypeName : (target.returnTypeText ? `[${stateTypeName}, ${target.returnTypeText}]` : ""))
             : target.returnTypeText;
           const callArgs = target.paramNodes.map((p) => {
             if (!ts.isIdentifier(p.name)) {

@@ -474,21 +474,23 @@ export function collectSingleSideDiagnostics(
       }
       return false;
     });
-    if (cls.typeParameters?.length) {
-      add({
-        category: "syntax",
-        construct: `generic class ${cls.name?.text ?? ""}`,
-        message: `generic class '${cls.name?.text ?? ""}' is not supported in the Lean subset`,
-        location: locOf(sf, fileName, cls),
-      });
-    }
-    if (cls.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) {
-      add({
-        category: "syntax",
-        construct: `class extends (${cls.name?.text ?? ""})`,
-        message: `class inheritance (\`extends\`) on '${cls.name?.text ?? ""}' is not supported in the Lean subset`,
-        location: locOf(sf, fileName, cls),
-      });
+    if (!matchingMember) {
+      if (cls.typeParameters?.length) {
+        add({
+          category: "syntax",
+          construct: `generic class ${cls.name?.text ?? ""}`,
+          message: `generic class '${cls.name?.text ?? ""}' is not supported in the Lean subset`,
+          location: locOf(sf, fileName, cls),
+        });
+      }
+      if (cls.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword)) {
+        add({
+          category: "syntax",
+          construct: `class extends (${cls.name?.text ?? ""})`,
+          message: `class inheritance (\`extends\`) on '${cls.name?.text ?? ""}' is not supported in the Lean subset`,
+          location: locOf(sf, fileName, cls),
+        });
+      }
     }
     rootNodes = matchingMember ? [matchingMember] : [cls];
   } else if (entryName === "<module-top-level>") {

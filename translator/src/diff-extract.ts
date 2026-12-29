@@ -395,10 +395,249 @@ interface NonFnDeclInfo {
   classFieldOwner?: string;
 }
 
+interface ConstructorDeclInfo {
+  tokens: string[];
+  paramTokens: string[];
+  statements: Array<{ stmt: ts.Statement; tokens: string[] }>;
+  sf: ts.SourceFile;
+  referencedIds: Set<string>;
+  setterNames: Set<string>;
+}
+
+interface TopLevelNonFnCollection {
+  decls: Map<string, NonFnDeclInfo>;
+  constructors: Map<string, ConstructorDeclInfo>;
+}
+
 function propMemberName(name: ts.PropertyName): string | undefined {
   if (ts.isIdentifier(name)) return name.text;
   if (ts.isPrivateIdentifier(name)) return `__priv_${name.text.slice(1)}`;
   return undefined;
+}
+
+function collectDeclaredLocalNames(stmts: readonly ts.Statement[]): Set<string> {
+  const names = new Set<string>();
+  const addBinding = (b: ts.BindingName): void => {
+    if (ts.isIdentifier(b)) names.add(b.text);
+    else if (ts.isObjectBindingPattern(b)) {
+      for (const el of b.elements) addBinding(el.name);
+    } else if (ts.isArrayBindingPattern(b)) {
+      for (const el of b.elements) if (ts.isBindingElement(el)) addBinding(el.name);
+    }
+  };
+  for (const s of stmts) {
+    if (ts.isVariableStatement(s)) {
+      for (const d of s.declarationList.declarations) addBinding(d.name);
+    }
+  }
+  return names;
+}
+
+function isAssignmentOperator(kind: ts.SyntaxKind): boolean {
+  return kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
+}
+
+function nodeContainsThis(node: ts.Node): boolean {
+  let found = false;
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (n.kind === ts.SyntaxKind.ThisKeyword || n.kind === ts.SyntaxKind.SuperKeyword) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(node);
+  return found;
+}
+
+/** Analyze a changed constructor statement hunk to determine whether its effects
+ *  on `this` are strictly confined to direct assignments to a finite set of known
+ *  fields (plus identical in-order `this.<method>(...)` calls). Returns `null` on
+ *  any control flow, `super`, `throw`, `delete`, `this` escape, method call on a
+ *  `this.<field>` object, or passing `this.<field>` to a non-`this.<method>` call
+ *  so callers conservatively taint the entire class. */
+function analyzeConstructorHunk(
+  stmts: readonly ts.Statement[],
+  sf: ts.SourceFile,
+): { writtenFields: Set<string>; thisCalls: string[] } | null {
+  const writtenFields = new Set<string>();
+  const thisCalls: string[] = [];
+
+  const inspectExpr = (node: ts.Node, inDirectThisCall = false): boolean => {
+    if (
+      node.kind === ts.SyntaxKind.SuperKeyword ||
+      ts.isDeleteExpression(node) ||
+      ts.isAwaitExpression(node) ||
+      ts.isYieldExpression(node)
+    ) {
+      return false;
+    }
+    if (ts.isArrowFunction(node) || ts.isFunctionExpression(node) || ts.isClassExpression(node)) {
+      return !nodeContainsThis(node);
+    }
+    if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
+      if (node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken) {
+        if (nodeContainsThis(node.operand)) return false;
+      }
+    }
+    if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
+      if (nodeContainsThis(node.left)) return false;
+    }
+    if (ts.isCallExpression(node)) {
+      if (
+        ts.isPropertyAccessExpression(node.expression) &&
+        node.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        // Direct `this.<method>(args)`: must match identically in before & after.
+        thisCalls.push(scanNormalizedTokens(node.getText(sf)).join(" "));
+        for (const arg of node.arguments) {
+          if (!inspectExpr(arg, true)) return false;
+        }
+        return true;
+      }
+      // Reject method calls on `this.<field>` chains (e.g. `this.arr.push(...)`).
+      if (nodeContainsThis(node.expression)) return false;
+      // Reject passing a `this.<field>` reference directly to an external call (could mutate it in-place),
+      // unless it is inside an identical direct `this.<method>(...)` call.
+      for (const arg of node.arguments) {
+        if (
+          !inDirectThisCall &&
+          ts.isPropertyAccessExpression(arg) &&
+          arg.expression.kind === ts.SyntaxKind.ThisKeyword
+        ) {
+          return false;
+        }
+        if (!inspectExpr(arg, inDirectThisCall)) return false;
+      }
+      return inspectExpr(node.expression, inDirectThisCall);
+    }
+    if (ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ThisKeyword) {
+      // Plain read `this.<field>`: safe.
+      return true;
+    }
+    if (node.kind === ts.SyntaxKind.ThisKeyword) {
+      // Bare `this` escape (e.g. `foo(this)`, `this[k]`, `return this`): reject conservatively.
+      return false;
+    }
+    let ok = true;
+    ts.forEachChild(node, (child) => {
+      if (ok && !inspectExpr(child, inDirectThisCall)) ok = false;
+    });
+    return ok;
+  };
+
+  for (const s of stmts) {
+    if (ts.isVariableStatement(s)) {
+      for (const d of s.declarationList.declarations) {
+        if (d.initializer && !inspectExpr(d.initializer)) return null;
+      }
+      continue;
+    }
+    if (
+      ts.isExpressionStatement(s) &&
+      ts.isBinaryExpression(s.expression) &&
+      isAssignmentOperator(s.expression.operatorToken.kind) &&
+      ts.isPropertyAccessExpression(s.expression.left) &&
+      s.expression.left.expression.kind === ts.SyntaxKind.ThisKeyword
+    ) {
+      const fName = propMemberName(s.expression.left.name);
+      if (!fName) return null;
+      if (!inspectExpr(s.expression.right)) return null;
+      writtenFields.add(fName);
+      continue;
+    }
+    return null;
+  }
+
+  return { writtenFields, thisCalls };
+}
+
+/** Soundly narrow a modified constructor to the exact field names it writes when
+ *  its parameters, prefix/suffix statements, local bindings, setters, suffix
+ *  dataflow, and `this.<method>` calls are unchanged. Returns `undefined`
+ *  whenever class-wide taint is required. */
+function narrowConstructorChangedFields(
+  clsName: string,
+  beforeCtor: ConstructorDeclInfo | undefined,
+  afterCtor: ConstructorDeclInfo | undefined,
+  clsMethods: readonly CallableUnit[],
+): Set<string> | undefined {
+  if (!beforeCtor || !afterCtor) return undefined;
+  if (!arraysEqual(beforeCtor.paramTokens, afterCtor.paramTokens)) return undefined;
+
+  const bStmts = beforeCtor.statements;
+  const aStmts = afterCtor.statements;
+  let pre = 0;
+  while (pre < bStmts.length && pre < aStmts.length && arraysEqual(bStmts[pre]!.tokens, aStmts[pre]!.tokens)) {
+    pre += 1;
+  }
+  let bEnd = bStmts.length;
+  let aEnd = aStmts.length;
+  while (bEnd > pre && aEnd > pre && arraysEqual(bStmts[bEnd - 1]!.tokens, aStmts[aEnd - 1]!.tokens)) {
+    bEnd -= 1;
+    aEnd -= 1;
+  }
+
+  const beforeHunk = bStmts.slice(pre, bEnd).map((s) => s.stmt);
+  const afterHunk = aStmts.slice(pre, aEnd).map((s) => s.stmt);
+  const suffixStmts = bStmts.slice(bEnd).map((s) => s.stmt);
+
+  const bInfo = analyzeConstructorHunk(beforeHunk, beforeCtor.sf);
+  const aInfo = analyzeConstructorHunk(afterHunk, afterCtor.sf);
+  if (!bInfo || !aInfo) return undefined;
+  if (!arraysEqual(bInfo.thisCalls, aInfo.thisCalls)) return undefined;
+
+  const fields = new Set<string>([...bInfo.writtenFields, ...aInfo.writtenFields]);
+  if (fields.size === 0) return undefined;
+
+  // Reject if any written field has a setter on the before or after class.
+  for (const f of fields) {
+    if (beforeCtor.setterNames.has(f) || afterCtor.setterNames.has(f)) return undefined;
+  }
+
+  if (suffixStmts.length > 0) {
+    const suffixRefs = new Set<string>();
+    for (const s of suffixStmts) collectReferencedIds(s, suffixRefs, undefined, clsName);
+    const declaredInHunk = new Set<string>([
+      ...collectDeclaredLocalNames(beforeHunk),
+      ...collectDeclaredLocalNames(afterHunk),
+    ]);
+    for (const v of declaredInHunk) {
+      if (suffixRefs.has(v)) return undefined;
+    }
+    const wild = `${clsName}__*`;
+    if (suffixRefs.has(wild)) return undefined;
+    const writtenKeys = new Set([...fields].map((f) => `${clsName}__${f}`));
+    for (const k of writtenKeys) {
+      if (suffixRefs.has(k)) return undefined;
+    }
+    // Check if any own method called in suffixStmts transitively reads a modified field.
+    const methodByName = new Map<string, CallableUnit[]>();
+    for (const u of clsMethods) {
+      const arr = methodByName.get(u.name) ?? [];
+      arr.push(u);
+      methodByName.set(u.name, arr);
+    }
+    const visited = new Set<string>();
+    const queue = [...suffixRefs].filter((r) => methodByName.has(r));
+    while (queue.length > 0) {
+      const cur = queue.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      for (const u of methodByName.get(cur) ?? []) {
+        if (u.referencedIds.has(wild)) return undefined;
+        for (const k of writtenKeys) {
+          if (u.referencedIds.has(k)) return undefined;
+        }
+        for (const dep of u.referencedIds) {
+          if (methodByName.has(dep) && !visited.has(dep)) queue.push(dep);
+        }
+      }
+    }
+  }
+
+  return fields;
 }
 
 function hasModuleExports(sourceText: string, fileName: string): boolean {
@@ -409,9 +648,10 @@ function hasModuleExports(sourceText: string, fileName: string): boolean {
   return false;
 }
 
-function collectTopLevelNonFnDecls(sourceText: string, fileName: string): Map<string, NonFnDeclInfo> {
+function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLevelNonFnCollection {
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const map = new Map<string, NonFnDeclInfo>();
+  const constructors = new Map<string, ConstructorDeclInfo>();
   let topExprIdx = 0;
   for (const stmt of sf.statements) {
     if (ts.isVariableStatement(stmt)) {
@@ -431,9 +671,9 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): Map<st
       map.set(stmt.name.text, { tokens: scanNormalizedTokens(stmt.getText(sf)), referencedIds: new Set() });
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       const clsName = stmt.name.text;
-      // Track constructor & heritage clauses under `clsName` (affects all methods of the class),
-      // while tracking each non-arrow field individually under `${clsName}__${fieldName}` so
-      // unrelated field changes do not falsely taint methods that never touch that field.
+      // Track heritage clauses & static blocks under `clsName` (affects all methods of the class),
+      // constructors in `constructors` (narrowed soundly to modified fields when safe),
+      // and each non-arrow field individually under `${clsName}__${fieldName}`.
       const headerParts: string[] = [];
       const headerRefs = new Set<string>();
       if (stmt.heritageClauses) {
@@ -442,8 +682,29 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): Map<st
           collectReferencedIds(hc, headerRefs);
         }
       }
+      const setterNames = new Set<string>();
+      for (const m of stmt.members) {
+        if (ts.isSetAccessorDeclaration(m)) {
+          const sn = propMemberName(m.name);
+          if (sn) setterNames.add(sn);
+        }
+      }
       for (const m of stmt.members) {
         if (ts.isConstructorDeclaration(m)) {
+          if (m.body) {
+            constructors.set(clsName, {
+              tokens: scanNormalizedTokens(m.getText(sf)),
+              paramTokens: scanNormalizedTokens(m.parameters.map((p) => p.getText(sf)).join(",")),
+              statements: m.body.statements.map((s) => ({ stmt: s, tokens: scanNormalizedTokens(s.getText(sf)) })),
+              sf,
+              referencedIds: collectReferencedIds(m, undefined, undefined, clsName),
+              setterNames,
+            });
+          } else {
+            headerParts.push(m.getText(sf));
+            collectReferencedIds(m, headerRefs, undefined, clsName);
+          }
+        } else if (ts.isClassStaticBlockDeclaration(m)) {
           headerParts.push(m.getText(sf));
           collectReferencedIds(m, headerRefs, undefined, clsName);
         } else if (ts.isPropertyDeclaration(m) && !(m.initializer && ts.isArrowFunction(m.initializer))) {
@@ -469,7 +730,7 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): Map<st
       });
     }
   }
-  return map;
+  return { decls: map, constructors };
 }
 
 /** Multiset (bag-of-tokens) Jaccard similarity in [0, 1].
@@ -546,8 +807,11 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
     afterUnits.some((u) => u.exported) || (afterText !== null && hasModuleExports(afterText, file.afterPath));
 
   // Detect changed non-function declarations (consts, types, class fields, constructors, export default).
-  const beforeNonFns = beforeText ? collectTopLevelNonFnDecls(beforeText, file.beforePath) : new Map<string, NonFnDeclInfo>();
-  const afterNonFns = afterText ? collectTopLevelNonFnDecls(afterText, file.afterPath) : new Map<string, NonFnDeclInfo>();
+  const emptyCol: TopLevelNonFnCollection = { decls: new Map(), constructors: new Map() };
+  const beforeNonFnCol = beforeText ? collectTopLevelNonFnDecls(beforeText, file.beforePath) : emptyCol;
+  const afterNonFnCol = afterText ? collectTopLevelNonFnDecls(afterText, file.afterPath) : emptyCol;
+  const beforeNonFns = beforeNonFnCol.decls;
+  const afterNonFns = afterNonFnCol.decls;
   const changedSymbols = new Set<string>();
   const changedNonFnBeforeRefs = new Set<string>();
   const changedNonFnAfterRefs = new Set<string>();
@@ -561,6 +825,30 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
       if (bInfo) for (const r of bInfo.referencedIds) changedNonFnBeforeRefs.add(r);
       if (aInfo) for (const r of aInfo.referencedIds) changedNonFnAfterRefs.add(r);
     }
+  }
+  for (const clsName of new Set([...beforeNonFnCol.constructors.keys(), ...afterNonFnCol.constructors.keys()])) {
+    const bCtor = beforeNonFnCol.constructors.get(clsName);
+    const aCtor = afterNonFnCol.constructors.get(clsName);
+    if (bCtor && aCtor && arraysEqual(bCtor.tokens, aCtor.tokens)) continue;
+    if (bCtor) for (const r of bCtor.referencedIds) changedNonFnBeforeRefs.add(r);
+    if (aCtor) for (const r of aCtor.referencedIds) changedNonFnAfterRefs.add(r);
+    const clsMethods = [...beforeUnits, ...afterUnits].filter((u) => classPrefixOf(u) === clsName);
+    const narrowedFields = narrowConstructorChangedFields(clsName, bCtor, aCtor, clsMethods);
+    if (narrowedFields) {
+      // Only narrow if every modified field is actually read/written by at least one method
+      // of the class (so unread/public-only constructor field changes are never silently dropped).
+      const allCoveredByMethods = [...narrowedFields].every((f) => {
+        const key = `${clsName}__${f}`;
+        const wild = `${clsName}__*`;
+        return clsMethods.some((u) => u.referencedIds.has(key) || u.referencedIds.has(wild));
+      });
+      if (allCoveredByMethods) {
+        for (const f of narrowedFields) changedSymbols.add(`${clsName}__${f}`);
+        changedSymbols.add(`${clsName}__*`);
+        continue;
+      }
+    }
+    changedSymbols.add(clsName);
   }
 
   // Directly modified callables (same name, different tokens).
