@@ -3042,7 +3042,6 @@ export const calcProvider = {
     assert.equal(entry.customAxioms, 0);
     assert.equal(entry.fuzz.status, "passed");
   });
-<<<<<<< HEAD
 
   // ---- PR #24 unit checks: sound super.method/getter, generic subclass extends, nested function this-scoping ----
   await test("unit: PR #24 sound super.method/getter (3-level chain + state threading) and all negative super guards", () => {
