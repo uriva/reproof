@@ -25,7 +25,9 @@ import {
   computeCrossFileCoveredAddedCallables,
   createGitFileReader,
   extractChangedCallables,
+  filterAuditableChangedFiles,
   getChangedTsFiles,
+  isTestFilePath,
   listRepoTsFiles,
   resolveCrossFileImportReplacements,
   resolveDiffSpec,
@@ -412,7 +414,7 @@ export async function auditChangedPair(
 
 export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditReport> {
   const spec = resolveDiffSpec(opts.cwd, opts.range, opts.base, opts.head);
-  const changedFiles = getChangedTsFiles(spec);
+  const rawChangedFiles = getChangedTsFiles(spec);
   const leanCwd = findLeanCwd(opts.cwd);
   const pairOpts: AuditPairOptions = {
     cwd: spec.cwd,
@@ -423,6 +425,22 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
     beforeReadFile: createGitFileReader(spec.cwd, spec.base),
     afterReadFile: spec.head ? createGitFileReader(spec.cwd, spec.head) : undefined,
   };
+  let cachedRepoTsFiles: string[] | undefined;
+  const getRepoTsFiles = (): string[] => {
+    if (!cachedRepoTsFiles) cachedRepoTsFiles = listRepoTsFiles(spec.cwd, spec.head);
+    return cachedRepoTsFiles;
+  };
+  const hasTestCandidate = rawChangedFiles.some(
+    (f) => isTestFilePath(f.beforePath) && isTestFilePath(f.afterPath),
+  );
+  const changedFiles = hasTestCandidate
+    ? filterAuditableChangedFiles(rawChangedFiles, spec.cwd, {
+        beforeReadFile: pairOpts.beforeReadFile,
+        afterReadFile: pairOpts.afterReadFile,
+        repoTsFiles: getRepoTsFiles(),
+        beforeRepoTsFiles: listRepoTsFiles(spec.cwd, spec.base),
+      })
+    : rawChangedFiles;
 
   const rawNonAddedPairs: ChangedCallablePair[] = [];
   const addedPairs: ChangedCallablePair[] = [];
@@ -486,7 +504,7 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
   }
 
   if (addedPairs.length > 0) {
-    const repoTsFiles = listRepoTsFiles(spec.cwd, spec.head);
+    const repoTsFiles = getRepoTsFiles();
     const coveredAdded = computeCrossFileCoveredAddedCallables(
       changedFiles,
       addedPairs,

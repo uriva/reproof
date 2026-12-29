@@ -1,10 +1,10 @@
 // Integration tests for `reproof fuzz` (adversarial JS differential checker).
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadLibraryExports } from "../dist/libload.js";
+import { LibraryLoadError, loadLibraryExports, resolvePackageImports } from "../dist/libload.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(repoRoot, "dist", "cli.js");
@@ -1220,6 +1220,383 @@ export class MidRouter extends RootRouter {
     }`,
     "DynThisBox__evalBound",
     2,
+  );
+
+  // 52. Wave 4A Item 1: Unused blocked/missing file-level import isolation in JS fuzzer
+  check(
+    "unused-fs-import-pruned-pass",
+    `import fs from "node:fs/promises";
+    import { missingHelper } from "nonexistent-pkg-w4a";
+    export async function saveText(p: string) { return fs.readFile(p, "utf8"); }
+    export function runMissing() { return missingHelper(); }
+    export function doublePlus(x: number): number { return x + x + 1; }`,
+    `import fs from "node:fs/promises";
+    import { missingHelper } from "nonexistent-pkg-w4a";
+    export async function saveText(p: string) { return fs.readFile(p, "utf8"); }
+    export function runMissing() { return missingHelper(); }
+    export function doublePlus(x: number): number { return x * 2 + 1; }`,
+    "doublePlus",
+    0,
+  );
+  check(
+    "unused-fs-import-pruned-catch-bug",
+    `import fs from "node:fs/promises";
+    import { missingHelper } from "nonexistent-pkg-w4a";
+    export async function saveText(p: string) { return fs.readFile(p, "utf8"); }
+    export function runMissing() { return missingHelper(); }
+    export function doublePlus(x: number): number { return x + x + 1; }`,
+    `import fs from "node:fs/promises";
+    import { missingHelper } from "nonexistent-pkg-w4a";
+    export async function saveText(p: string) { return fs.readFile(p, "utf8"); }
+    export function runMissing() { return missingHelper(); }
+    export function doublePlus(x: number): number { return x * 2 + 2; }`,
+    "doublePlus",
+    2,
+  );
+  writeFileSync(
+    join(tmp, "util_with_fs.ts"),
+    `import fs from "node:fs/promises";
+export async function saveDisk(p: string): Promise<string> {
+  return fs.readFile(p, "utf8");
+}
+export function pureHelper(n: number): number {
+  return n * 3;
+}
+`,
+  );
+  check(
+    "unused-fs-import-crossfile-util-pass",
+    `import { pureHelper } from "./util_with_fs.js";
+    export function scoreVal(x: number): number { return pureHelper(x) + 1; }`,
+    `import { pureHelper } from "./util_with_fs.js";
+    export function scoreVal(x: number): number { return 1 + pureHelper(x); }`,
+    "scoreVal",
+    0,
+  );
+  check(
+    "unused-fs-import-crossfile-util-reachable-blocked",
+    `import { saveDisk } from "./util_with_fs.js";
+    export function readDisk(p: string) { return saveDisk(p); }`,
+    `import { saveDisk } from "./util_with_fs.js";
+    export function readDisk(p: string) { return saveDisk(p); }`,
+    "readDisk",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  check(
+    "unused-fs-import-bare-side-effect-blocked",
+    `import "node:child_process";
+    export function inc(x: number): number { return x + 1; }`,
+    `import "node:child_process";
+    export function inc(x: number): number { return 1 + x; }`,
+    "inc",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  check(
+    "unused-fs-import-class-static-block-blocked",
+    `import fs from "node:fs";
+    export class Boot { static { void fs; } }
+    export function inc(x: number): number { return x + 1; }`,
+    `import fs from "node:fs";
+    export class Boot { static { void fs; } }
+    export function inc(x: number): number { return 1 + x; }`,
+    "inc",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  check(
+    "unused-fs-import-top-level-init-blocked",
+    `import { execSync } from "node:child_process";
+    const INIT_VAL = execSync("echo 1");
+    export function inc(x: number): number { return x + 1; }`,
+    `import { execSync } from "node:child_process";
+    const INIT_VAL = execSync("echo 1");
+    export function inc(x: number): number { return 1 + x; }`,
+    "inc",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  check(
+    "unused-fs-import-eval-in-file-blocked",
+    `import { execSync } from "node:child_process";
+    export function unusedOther() { return execSync("echo 1"); }
+    export function runEval(n: number): number { return Number(eval("n")); }`,
+    `import { execSync } from "node:child_process";
+    export function unusedOther() { return execSync("echo 1"); }
+    export function runEval(n: number): number { return Number(eval("n")); }`,
+    "runEval",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  writeFileSync(
+    join(tmp, "mutates_global.ts"),
+    `(globalThis as any).__w4a_flag = 1;
+export const unusedConst = 99;
+`,
+  );
+  check(
+    "unused-local-side-effect-not-pruned-catch-bug",
+    `import { unusedConst } from "./mutates_global.js";
+    export function unusedOther(): number { return unusedConst; }
+    export function readFlag(x: number): number { return x + ((globalThis as any).__w4a_flag ?? 0); }`,
+    `export function readFlag(x: number): number { return x + ((globalThis as any).__w4a_flag ?? 0); }`,
+    "readFlag",
+    2,
+  );
+
+  // 53. Wave 4A Item 2: ESM `const require = createRequire(...)` + `__filename`/`__dirname` CJS wrapper collision fix
+  writeFileSync(join(tmp, "esm_createreq_data.json"), JSON.stringify({ factor: 4 }));
+  writeFileSync(
+    join(tmp, "esm_createreq_mod.mjs"),
+    `import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { dirname } from "node:path";
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const require = createRequire(import.meta.url);
+const cfg = require("./esm_createreq_data.json");
+export function scaleByCfg(n) {
+  return __dirname.length > 0 && __filename.length > 0 ? n * cfg.factor : 0;
+}
+`,
+  );
+  check(
+    "esm-create-require-collision-pass",
+    `import { scaleByCfg } from "./esm_createreq_mod.mjs";
+    export function runScale(x: number): number { return scaleByCfg(x) + 1; }`,
+    `import { scaleByCfg } from "./esm_createreq_mod.mjs";
+    export function runScale(x: number): number { return 1 + scaleByCfg(x); }`,
+    "runScale",
+    0,
+  );
+  check(
+    "esm-create-require-collision-catch-bug",
+    `import { scaleByCfg } from "./esm_createreq_mod.mjs";
+    export function runScale(x: number): number { return scaleByCfg(x) + 1; }`,
+    `import { scaleByCfg } from "./esm_createreq_mod.mjs";
+    export function runScale(x: number): number { return scaleByCfg(x) + 2; }`,
+    "runScale",
+    2,
+  );
+  writeFileSync(
+    join(tmp, "esm_createreq_unsafe.mjs"),
+    `import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const fs = require("node:fs");
+export function peekFs() {
+  return fs.existsSync("/");
+}
+`,
+  );
+  check(
+    "esm-create-require-blocks-unsafe-fs",
+    `import { peekFs } from "./esm_createreq_unsafe.mjs";
+    export function runPeek(): boolean { return peekFs(); }`,
+    `import { peekFs } from "./esm_createreq_unsafe.mjs";
+    export function runPeek(): boolean { return peekFs(); }`,
+    "runPeek",
+    1,
+    "blocked unsafe Node builtin",
+  );
+  writeFileSync(
+    join(tmp, "esm_createreq_lazy_unsafe.mjs"),
+    `import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+export function peekLazy() {
+  return require("node:fs").existsSync("/");
+}
+`,
+  );
+  check(
+    "esm-create-require-lazy-blocks-unsafe-fs",
+    `import { peekLazy } from "./esm_createreq_lazy_unsafe.mjs";
+    export function runPeek(): boolean { return peekLazy(); }`,
+    `export function runPeek(): boolean { return false; }`,
+    "runPeek",
+    2,
+    "blocked unsafe Node builtin",
+  );
+
+  // 54. Wave 4A Item 3A: Node package.json `"imports"` (`#...`) subpath resolution & security containment
+  const mockHashPkgDir = join(tmp, "node_modules", "mock-hash-pkg");
+  mkdirSync(join(mockHashPkgDir, "src", "utils"), { recursive: true });
+  writeFileSync(join(tmp, "w4a_outside_secret.js"), `export const secret = "OUTSIDE";\n`);
+  symlinkSync(join(tmp, "w4a_outside_secret.js"), join(mockHashPkgDir, "src", "sym-escape.js"));
+  writeFileSync(
+    join(mockHashPkgDir, "package.json"),
+    JSON.stringify({
+      name: "mock-hash-pkg",
+      version: "1.0.0",
+      main: "./src/index.js",
+      imports: {
+        "#style": { node: "./src/style-node.js", default: "./src/style-default.js" },
+        "#util/secret/*": null,
+        "#util/*": "./src/utils/*.js",
+        "#crypto": "node:crypto",
+        "#blocked": null,
+        "#escape-rel": "./../../w4a_outside_secret.js",
+        "#escape-unsafe": "node:child_process",
+        "#sym-escape": "./src/sym-escape.js",
+      },
+    }),
+  );
+  writeFileSync(
+    join(mockHashPkgDir, "src", "style-node.js"),
+    `export function wrapTag(s) { return "[" + s + "]"; }\n`,
+  );
+  writeFileSync(
+    join(mockHashPkgDir, "src", "style-default.js"),
+    `export function wrapTag(s) { return "(" + s + ")"; }\n`,
+  );
+  writeFileSync(
+    join(mockHashPkgDir, "src", "utils", "pad.js"),
+    `export function padText(s) { return s + "!"; }\n`,
+  );
+  writeFileSync(
+    join(mockHashPkgDir, "src", "index.js"),
+    `import { wrapTag } from "#style";
+import { padText } from "#util/pad";
+import crypto from "#crypto";
+export function formatDigest(s) {
+  const digest = crypto.createHash("sha256").update(String(s)).digest("hex").slice(0, 6);
+  return padText(wrapTag(s + ":" + digest));
+}
+`,
+  );
+  check(
+    "pkg-imports-subpath-and-wildcard-pass",
+    `import { formatDigest } from "mock-hash-pkg";
+    export function tag(s: string): string { return formatDigest(s); }`,
+    `import { formatDigest } from "mock-hash-pkg";
+    export function tag(s: string): string { const out = formatDigest(s); return out; }`,
+    "tag",
+    0,
+  );
+  check(
+    "pkg-imports-subpath-catch-bug",
+    `import { formatDigest } from "mock-hash-pkg";
+    export function tag(s: string): string { return formatDigest(s); }`,
+    `import { formatDigest } from "mock-hash-pkg";
+    export function tag(s: string): string { return formatDigest(s + " "); }`,
+    "tag",
+    2,
+  );
+  {
+    const secName = "pkg-imports-security-blocks-traversal-and-unsafe";
+    try {
+      const fromSrc = join(mockHashPkgDir, "src");
+      const okStyle = resolvePackageImports("#style", fromSrc, { pkgRoot: mockHashPkgDir });
+      if (okStyle.kind !== "file" || !okStyle.entryFile.endsWith("style-node.js")) {
+        throw new Error(`expected style-node.js, got ${JSON.stringify(okStyle)}`);
+      }
+      const okWild = resolvePackageImports("#util/pad", fromSrc, { pkgRoot: mockHashPkgDir });
+      if (okWild.kind !== "file" || !okWild.entryFile.endsWith("pad.js")) {
+        throw new Error(`expected pad.js, got ${JSON.stringify(okWild)}`);
+      }
+      const okCrypto = resolvePackageImports("#crypto", fromSrc, { pkgRoot: mockHashPkgDir });
+      if (okCrypto.kind !== "builtin" || okCrypto.spec !== "crypto") {
+        throw new Error(`expected crypto builtin, got ${JSON.stringify(okCrypto)}`);
+      }
+      const blockedSpecs = [
+        ["#escape-rel", /escaping package root/],
+        ["#sym-escape", /escaping package root/],
+        ["#escape-unsafe", /blocked unsafe Node builtin/],
+        ["#blocked", /did not resolve/],
+        ["#util/secret/foo", /explicitly blocked/],
+        ["#../etc", /invalid package import specifier/],
+        ["#", /invalid package import specifier/],
+        ["#/", /invalid package import specifier/],
+      ];
+      for (const [spec, rx] of blockedSpecs) {
+        let threw = false;
+        try {
+          resolvePackageImports(spec, fromSrc, { pkgRoot: mockHashPkgDir });
+        } catch (err) {
+          threw = true;
+          if (!(err instanceof LibraryLoadError) || !rx.test(err.message)) {
+            throw new Error(`spec '${spec}' threw unexpected error: ${String(err)}`);
+          }
+        }
+        if (!threw) throw new Error(`expected '${spec}' to throw LibraryLoadError`);
+      }
+      console.log(`PASS (${secName})`);
+    } catch (err) {
+      failures += 1;
+      console.log(`FAIL (${secName}): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // 55. Wave 4A Item 3B: Imported string-literal-union / `typeof ARR[number]` / `keyof typeof OBJ` alias fuzzing
+  writeFileSync(
+    join(tmp, "mode_types.ts"),
+    `export type LogTier = "trace" | "notice" | "alert";
+export const STATUS_LIST = ["idle", "busy"] as const;
+export type RunState = typeof STATUS_LIST[number];
+export const LEVEL_MAP = { low: 1, high: 2 } as const;
+export type LevelKey = keyof typeof LEVEL_MAP;
+`,
+  );
+  check(
+    "imported-literal-union-catch-bug",
+    `import type { LogTier } from "./mode_types.js";
+    export function tierWeight(tier: LogTier): number {
+      if (tier === "alert") return 3;
+      if (tier === "notice") return 2;
+      return 1;
+    }`,
+    `import type { LogTier } from "./mode_types.js";
+    export function tierWeight(tier: LogTier): number {
+      if (tier === "alert") return 99;
+      if (tier === "notice") return 2;
+      return 1;
+    }`,
+    "tierWeight",
+    2,
+    "alert",
+  );
+  check(
+    "imported-typeof-array-union-catch-bug",
+    `import type { RunState } from "./mode_types.js";
+    export function stateCode(state: RunState): number {
+      return state === "busy" ? 2 : 1;
+    }`,
+    `import type { RunState } from "./mode_types.js";
+    export function stateCode(state: RunState): number {
+      return state === "busy" ? 9 : 1;
+    }`,
+    "stateCode",
+    2,
+    "busy",
+  );
+  check(
+    "imported-keyof-typeof-union-catch-bug",
+    `import type { LevelKey } from "./mode_types.js";
+    export function levelNum(k: LevelKey): number {
+      return k === "high" ? 2 : 1;
+    }`,
+    `import type { LevelKey } from "./mode_types.js";
+    export function levelNum(k: LevelKey): number {
+      return k === "high" ? 20 : 1;
+    }`,
+    "levelNum",
+    2,
+    "high",
+  );
+  check(
+    "imported-literal-union-equiv-pass",
+    `import type { LogTier } from "./mode_types.js";
+    export function tierWeight(tier: LogTier): number {
+      if (tier === "alert") return 3;
+      if (tier === "notice") return 2;
+      return 1;
+    }`,
+    `import type { LogTier } from "./mode_types.js";
+    export function tierWeight(tier: LogTier): number {
+      return tier === "alert" ? 3 : tier === "notice" ? 2 : 1;
+    }`,
+    "tierWeight",
+    0,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });

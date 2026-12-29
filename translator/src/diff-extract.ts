@@ -175,6 +175,208 @@ function isTargetTsFile(path: string): boolean {
   return lower.endsWith(".ts") || lower.endsWith(".tsx");
 }
 
+/** Conservative test-file recognition: matches ONLY explicit `__tests__` / `__mocks__` /
+ *  `__fixtures__` directory segments OR filenames with an explicit `.test.`, `.tests.`,
+ *  `.spec.`, `.specs.`, `-test.`, `-tests.`, `_test.`, `_tests.`, `-spec.`, `-specs.`,
+ *  `_spec.`, or `_specs.` suffix right before the TS/JS extension. Never matches production
+ *  directories like `src/test-runner/` or `src/testing/`, or production files like
+ *  `src/testUtils.ts`, `src/test-utils.ts`, `src/test.ts`, or `src/latest.ts`. */
+export function isTestFilePath(filePath: string): boolean {
+  const norm = filePath.replace(/\\/g, "/");
+  const segs = norm.split("/").filter((s) => s.length > 0);
+  if (segs.length === 0) return false;
+  const base = segs[segs.length - 1]!;
+  for (let i = 0; i < segs.length - 1; i++) {
+    if (/^(?:__tests__|__mocks__|__fixtures__)$/i.test(segs[i]!)) return true;
+  }
+  return /^.+[._-](?:test|tests|spec|specs)\.[cm]?[jt]sx?$/i.test(base);
+}
+
+/** Filter out changed test-only files from `reproof diff` auditing when BOTH before and
+ *  after paths satisfy `isTestFilePath` AND no non-test repository file imports/re-exports
+ *  them (nor does any ancestor `package.json` expose them as a runtime entrypoint).
+ *  Renames between production and test paths are NEVER skipped. */
+export function filterAuditableChangedFiles(
+  changedFiles: readonly ChangedFile[],
+  cwd: string,
+  opts?: {
+    beforeReadFile?: VirtualFileReader;
+    afterReadFile?: VirtualFileReader;
+    repoTsFiles?: readonly string[];
+    beforeRepoTsFiles?: readonly string[];
+  },
+): ChangedFile[] {
+  const normCwd = resolve(cwd);
+  const candidates = changedFiles.filter(
+    (f) => isTestFilePath(f.beforePath) && isTestFilePath(f.afterPath),
+  );
+  if (candidates.length === 0) return [...changedFiles];
+
+  const afterReader: VirtualFileReader = opts?.afterReadFile ?? readDiskTsFile;
+  const beforeReader: VirtualFileReader = opts?.beforeReadFile ?? readDiskTsFile;
+  const repoFiles = opts?.repoTsFiles ?? listRepoTsFiles(normCwd);
+  const beforeRepoFiles = opts?.beforeRepoTsFiles ?? [];
+
+  const candAbsSet = new Set<string>();
+  const candStems: string[] = [];
+  for (const f of candidates) {
+    const bAbs = resolve(normCwd, f.beforePath);
+    const aAbs = resolve(normCwd, f.afterPath);
+    candAbsSet.add(bAbs);
+    candAbsSet.add(aAbs);
+    const addStemsFor = (p: string): void => {
+      const segs = p.replace(/\\/g, "/").split("/").filter((s) => s.length > 0);
+      const base = segs[segs.length - 1] ?? "";
+      const stem = base.replace(/\.[cm]?[jt]sx?$/i, "");
+      if (stem) candStems.push(stem);
+      if (stem.toLowerCase() === "index" && segs.length >= 2) {
+        candStems.push(segs[segs.length - 2]!);
+      }
+    };
+    addStemsFor(f.beforePath);
+    addStemsFor(f.afterPath);
+  }
+  const uniqueStems = [...new Set(candStems.filter((s) => s.length > 0))];
+
+  const importedCandAbs = new Set<string>();
+  const scanTextForCandImports = (
+    absF: string,
+    text: string,
+    reader: VirtualFileReader,
+    fallbackReader?: VirtualFileReader,
+  ): void => {
+    if (!uniqueStems.some((st) => text.includes(st)) && !text.includes("__tests__") && !text.includes("__mocks__") && !text.includes("__fixtures__")) {
+      return;
+    }
+    const dirF = dirname(absF);
+    const sf = ts.createSourceFile(absF, text, ts.ScriptTarget.Latest, true);
+    const tryResolve = (dirs: string[], spec: string, r: VirtualFileReader): boolean => {
+      const hit = resolveTsModuleFile(dirs, spec, r);
+      if (!hit) return false;
+      const hitAbs = resolve(hit.filePath);
+      if (candAbsSet.has(hitAbs)) {
+        importedCandAbs.add(hitAbs);
+        return true;
+      }
+      return false;
+    };
+    const checkSpec = (spec: string): void => {
+      if (tryResolve([dirF], spec, reader)) return;
+      if (fallbackReader && fallbackReader !== reader && tryResolve([dirF], spec, fallbackReader)) return;
+      if (spec.startsWith("@/") || spec.startsWith("~/") || spec.startsWith("#/")) {
+        const stripped = `./${spec.slice(2)}`;
+        const aliasDirs = [normCwd, join(normCwd, "src")];
+        if (tryResolve(aliasDirs, stripped, reader)) return;
+        if (fallbackReader && fallbackReader !== reader) tryResolve(aliasDirs, stripped, fallbackReader);
+      }
+    };
+    const walk = (n: ts.Node): void => {
+      if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier)) {
+        checkSpec(n.moduleSpecifier.text);
+        return;
+      }
+      if (ts.isExportDeclaration(n) && n.moduleSpecifier && ts.isStringLiteral(n.moduleSpecifier)) {
+        checkSpec(n.moduleSpecifier.text);
+        return;
+      }
+      if (
+        ts.isImportEqualsDeclaration(n) &&
+        ts.isExternalModuleReference(n.moduleReference) &&
+        ts.isStringLiteral(n.moduleReference.expression)
+      ) {
+        checkSpec(n.moduleReference.expression.text);
+        return;
+      }
+      if (
+        ts.isCallExpression(n) &&
+        ((ts.isIdentifier(n.expression) && n.expression.text === "require") ||
+          n.expression.kind === ts.SyntaxKind.ImportKeyword) &&
+        n.arguments.length >= 1 &&
+        (ts.isStringLiteral(n.arguments[0]!) || ts.isNoSubstitutionTemplateLiteral(n.arguments[0]!))
+      ) {
+        checkSpec(n.arguments[0]!.text);
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+  };
+
+  // Scan all non-test repo files at HEAD and BEFORE, plus changed non-test files.
+  const scannedAfter = new Set<string>();
+  for (const rel of repoFiles) {
+    if (isTestFilePath(rel)) continue;
+    const absF = resolve(normCwd, rel);
+    scannedAfter.add(absF);
+    const txt = afterReader(absF);
+    if (txt !== null) scanTextForCandImports(absF, txt, afterReader, beforeReader);
+  }
+  const scannedBefore = new Set<string>();
+  for (const rel of beforeRepoFiles) {
+    if (isTestFilePath(rel)) continue;
+    const absF = resolve(normCwd, rel);
+    scannedBefore.add(absF);
+    const txt = beforeReader(absF);
+    if (txt !== null) scanTextForCandImports(absF, txt, beforeReader, afterReader);
+  }
+  for (const f of changedFiles) {
+    if (!isTestFilePath(f.afterPath) && f.afterText !== null) {
+      const absF = resolve(normCwd, f.afterPath);
+      if (!scannedAfter.has(absF)) {
+        scanTextForCandImports(absF, f.afterText, afterReader, beforeReader);
+      }
+    }
+    if (!isTestFilePath(f.beforePath) && f.beforeText !== null) {
+      const absF = resolve(normCwd, f.beforePath);
+      if (!scannedBefore.has(absF)) {
+        scanTextForCandImports(absF, f.beforeText, beforeReader, afterReader);
+      }
+    }
+  }
+
+  // Also ensure none of the candidate test files is exposed as a package.json entrypoint.
+  const isPkgEntrypoint = (absTarget: string, reader: VirtualFileReader): boolean => {
+    let dir = dirname(absTarget);
+    for (;;) {
+      const pkgText = reader(join(dir, "package.json"));
+      if (pkgText !== null) {
+        try {
+          const pkg = JSON.parse(pkgText) as Record<string, unknown>;
+          const targets: string[] = [];
+          if (typeof pkg.main === "string") targets.push(pkg.main);
+          if (typeof pkg.module === "string") targets.push(pkg.module);
+          if (typeof pkg.bin === "string") targets.push(pkg.bin);
+          else if (pkg.bin && typeof pkg.bin === "object") collectPackageRuntimeExportTargets(pkg.bin, targets);
+          if (pkg.exports !== undefined) collectPackageRuntimeExportTargets(pkg.exports, targets);
+          const relFromPkg = relative(dir, absTarget).split(sep).join("/");
+          const relStem = relFromPkg.replace(/\.(?:[cm]?tsx?|[cm]?js)$/i, "");
+          const relStemNoSrc = relStem.replace(/^(?:src|lib)\//, "");
+          for (const t of targets) {
+            if (targetPatternMatchesRelStem(t, relStem, relStemNoSrc)) return true;
+          }
+        } catch {
+          // Fail closed on malformed package.json rather than skipping a potentially public entrypoint.
+          return true;
+        }
+      }
+      if (dir === normCwd) break;
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+    return false;
+  };
+
+  return changedFiles.filter((f) => {
+    if (!isTestFilePath(f.beforePath) || !isTestFilePath(f.afterPath)) return true;
+    const bAbs = resolve(normCwd, f.beforePath);
+    const aAbs = resolve(normCwd, f.afterPath);
+    if (importedCandAbs.has(bAbs) || importedCandAbs.has(aAbs)) return true;
+    if (isPkgEntrypoint(aAbs, afterReader) || isPkgEntrypoint(bAbs, beforeReader)) return true;
+    return false;
+  });
+}
+
 export function getChangedTsFiles(spec: DiffSpec): ChangedFile[] {
   const diffArgs = spec.head
     ? ["diff", "--name-status", "-M", "-z", spec.base, spec.head]

@@ -23,10 +23,12 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { desugarClasses } from "./desugar-classes.js";
 import {
+  isPathContainedIn,
   isSafeNodeBuiltin,
   makeImportMeta,
   normalizeBuiltinSpecifier,
   resolveLibrary,
+  resolvePackageImports,
   resolveReflectMetadataEntry,
   SAFE_NODE_BUILTINS,
   transpileToCommonJs,
@@ -87,14 +89,50 @@ function readDiskFile(absPath: string): string | null {
   }
 }
 
+function unwrapCallTarget(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  for (;;) {
+    if (ts.isParenthesizedExpression(cur)) {
+      cur = cur.expression;
+      continue;
+    }
+    if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+      cur = cur.right;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
 function extractRequireSpecifiers(cjsCode: string, fileName: string): string[] {
   const sf = ts.createSourceFile(fileName, cjsCode, ts.ScriptTarget.ES2022, false, ts.ScriptKind.JS);
+  const reqFnNames = new Set<string>(["require"]);
+  const findReqAliases = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      ts.isCallExpression(node.initializer)
+    ) {
+      const callee = unwrapCallTarget(node.initializer.expression);
+      if (
+        (ts.isIdentifier(callee) && callee.text === "createRequire") ||
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === "createRequire")
+      ) {
+        reqFnNames.add(node.name.text);
+      }
+    }
+    ts.forEachChild(node, findReqAliases);
+  };
+  findReqAliases(sf);
+
   const specs = new Set<string>();
   const visit = (node: ts.Node): void => {
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
-      node.expression.text === "require" &&
+      (reqFnNames.has(node.expression.text) || node.expression.text.startsWith("__reproof_esm_require")) &&
       node.arguments.length >= 1
     ) {
       const arg = node.arguments[0]!;
@@ -106,6 +144,558 @@ function extractRequireSpecifiers(cjsCode: string, fileName: string): string[] {
   };
   visit(sf);
   return [...specs];
+}
+
+function isPureLazyFunctionInit(expr: ts.Expression): boolean {
+  let cur = expr;
+  while (
+    ts.isParenthesizedExpression(cur) ||
+    ts.isAsExpression(cur) ||
+    ts.isSatisfiesExpression(cur) ||
+    ts.isTypeAssertionExpression(cur)
+  ) {
+    cur = cur.expression;
+  }
+  return ts.isArrowFunction(cur) || ts.isFunctionExpression(cur);
+}
+
+function collectBindingIds(b: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(b)) out.add(b.text);
+  else if (ts.isObjectBindingPattern(b)) {
+    for (const el of b.elements) collectBindingIds(el.name, out);
+  } else if (ts.isArrayBindingPattern(b)) {
+    for (const el of b.elements) {
+      if (ts.isBindingElement(el)) collectBindingIds(el.name, out);
+    }
+  }
+}
+
+/** Conservatively collect all value-position identifier references within `root`
+ *  (skipping only pure type positions; ALWAYS walking `ExpressionWithTypeArguments.expression`,
+ *  decorators, JSX tags, shorthand properties, and computed property names). */
+function collectValueIdentifiers(root: ts.Node, out: Set<string>): void {
+  const walk = (n: ts.Node): void => {
+    if (ts.isExpressionWithTypeArguments(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (
+      ts.isTypeNode(n) ||
+      ts.isTypeAliasDeclaration(n) ||
+      ts.isInterfaceDeclaration(n) ||
+      ts.isTypeParameterDeclaration(n)
+    ) {
+      return;
+    }
+    if (ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isTypeAssertionExpression(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (ts.isIdentifier(n)) {
+      out.add(n.text);
+      return;
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (ts.isPropertyAssignment(n)) {
+      if (ts.isComputedPropertyName(n.name)) walk(n.name.expression);
+      walk(n.initializer);
+      return;
+    }
+    if (ts.isShorthandPropertyAssignment(n)) {
+      out.add(n.name.text);
+      if (n.objectAssignmentInitializer) walk(n.objectAssignmentInitializer);
+      return;
+    }
+    if (ts.isLabeledStatement(n)) {
+      walk(n.statement);
+      return;
+    }
+    if (ts.isBreakOrContinueStatement(n)) {
+      return;
+    }
+    if (ts.isImportDeclaration(n) || ts.isImportEqualsDeclaration(n)) {
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(root);
+}
+
+function fileHasEvalOrWith(sf: ts.SourceFile): boolean {
+  let bad = false;
+  const walk = (n: ts.Node): void => {
+    if (bad) return;
+    if (ts.isWithStatement(n)) {
+      bad = true;
+      return;
+    }
+    if (ts.isExpressionWithTypeArguments(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (
+      ts.isTypeNode(n) ||
+      ts.isTypeAliasDeclaration(n) ||
+      ts.isInterfaceDeclaration(n) ||
+      ts.isTypeParameterDeclaration(n)
+    ) {
+      return;
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (ts.isPropertyAssignment(n)) {
+      if (ts.isComputedPropertyName(n.name)) walk(n.name.expression);
+      walk(n.initializer);
+      return;
+    }
+    if (ts.isIdentifier(n) && n.text === "eval") {
+      bad = true;
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+  walk(sf);
+  return bad;
+}
+
+/** True iff `sourceText` contains only lazy/pure top-level declarations, imports, and
+ *  exports (zero load-time side-effect statements, zero non-lazy variable initializers,
+ *  zero class heritage/static initializers/blocks, zero `eval`/`with`). */
+function isModuleLoadSideEffectFree(sourceText: string, fileName: string): boolean {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  if (fileHasEvalOrWith(sf)) return false;
+  for (const stmt of sf.statements) {
+    if (
+      ts.isEmptyStatement(stmt) ||
+      ts.isTypeAliasDeclaration(stmt) ||
+      ts.isInterfaceDeclaration(stmt) ||
+      ts.isImportDeclaration(stmt) ||
+      ts.isImportEqualsDeclaration(stmt) ||
+      ts.isExportDeclaration(stmt)
+    ) {
+      if (ts.isImportDeclaration(stmt)) {
+        // Bare side-effect import `import "./init"` or `import {} from "./init"` is NOT side-effect-free.
+        const cl = stmt.importClause;
+        if (!cl) return false;
+        if (
+          !cl.isTypeOnly &&
+          !cl.name &&
+          cl.namedBindings &&
+          ts.isNamedImports(cl.namedBindings) &&
+          cl.namedBindings.elements.length === 0
+        ) {
+          return false;
+        }
+      }
+      continue;
+    }
+    if (ts.isFunctionDeclaration(stmt)) {
+      if (ts.canHaveDecorators(stmt) && (ts.getDecorators(stmt)?.length ?? 0) > 0) return false;
+      continue;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      const ok = stmt.declarationList.declarations.every(
+        (d) =>
+          ts.isIdentifier(d.name) &&
+          d.initializer !== undefined &&
+          isPureLazyFunctionInit(d.initializer),
+      );
+      if (!ok) return false;
+      continue;
+    }
+    if (ts.isClassDeclaration(stmt)) {
+      if (ts.canHaveDecorators(stmt) && (ts.getDecorators(stmt)?.length ?? 0) > 0) return false;
+      if (stmt.heritageClauses && stmt.heritageClauses.some((hc) => hc.token === ts.SyntaxKind.ExtendsKeyword)) {
+        return false;
+      }
+      for (const m of stmt.members) {
+        if (ts.canHaveDecorators(m) && (ts.getDecorators(m)?.length ?? 0) > 0) return false;
+        if (ts.isClassStaticBlockDeclaration(m)) return false;
+        if ("name" in m && m.name && ts.isComputedPropertyName(m.name)) return false;
+        if (
+          ts.isPropertyDeclaration(m) &&
+          ts.canHaveModifiers(m) &&
+          ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword) &&
+          m.initializer
+        ) {
+          return false;
+        }
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/** Collect exported-name -> local-binding mapping for a local module. Returns `null`
+ *  for any requested export that cannot be resolved to a local declaration (e.g. re-export). */
+function resolveLocalExportRoots(
+  sf: ts.SourceFile,
+  requestedExports: ReadonlySet<string>,
+): Set<string> | null {
+  const localDecls = new Set<string>();
+  const exportToLocal = new Map<string, string>();
+  const hasExportMod = (n: ts.Node): boolean =>
+    ts.canHaveModifiers(n) && Boolean(ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword));
+  const hasDefaultMod = (n: ts.Node): boolean =>
+    ts.canHaveModifiers(n) && Boolean(ts.getModifiers(n)?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));
+
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      localDecls.add(stmt.name.text);
+      if (hasExportMod(stmt)) {
+        if (hasDefaultMod(stmt)) exportToLocal.set("default", stmt.name.text);
+        else exportToLocal.set(stmt.name.text, stmt.name.text);
+      }
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      localDecls.add(stmt.name.text);
+      if (hasExportMod(stmt)) {
+        if (hasDefaultMod(stmt)) exportToLocal.set("default", stmt.name.text);
+        else exportToLocal.set(stmt.name.text, stmt.name.text);
+      }
+    } else if (ts.isEnumDeclaration(stmt)) {
+      localDecls.add(stmt.name.text);
+      if (hasExportMod(stmt)) exportToLocal.set(stmt.name.text, stmt.name.text);
+    } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+      localDecls.add(stmt.name.text);
+      if (hasExportMod(stmt)) exportToLocal.set(stmt.name.text, stmt.name.text);
+    } else if (ts.isVariableStatement(stmt)) {
+      const exp = hasExportMod(stmt);
+      for (const d of stmt.declarationList.declarations) {
+        const ids = new Set<string>();
+        collectBindingIds(d.name, ids);
+        for (const id of ids) {
+          localDecls.add(id);
+          if (exp) exportToLocal.set(id, id);
+        }
+      }
+    }
+  }
+  for (const stmt of sf.statements) {
+    if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) continue;
+        const localName = (el.propertyName ?? el.name).text;
+        if (localDecls.has(localName)) exportToLocal.set(el.name.text, localName);
+      }
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+      if (localDecls.has(stmt.expression.text)) exportToLocal.set("default", stmt.expression.text);
+    }
+  }
+
+  const out = new Set<string>();
+  for (const exp of requestedExports) {
+    const local = exportToLocal.get(exp);
+    if (!local) return null;
+    out.add(local);
+  }
+  return out;
+}
+
+/** Extract strictly-named imported symbols per specifier from a TS source file.
+ *  Any specifier imported via default, namespace (`* as`), bare side-effect, `export ... from`,
+ *  or direct `require(...)` is mapped to `"ALL"` so no pruning happens on that dependency. */
+function collectNamedImportsBySpec(sourceText: string, fileName: string): Map<string, Set<string> | "ALL"> {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const out = new Map<string, Set<string> | "ALL">();
+  const markAll = (spec: string): void => {
+    out.set(spec, "ALL");
+  };
+  const addName = (spec: string, name: string): void => {
+    const cur = out.get(spec);
+    if (cur === "ALL") return;
+    if (cur) cur.add(name);
+    else out.set(spec, new Set([name]));
+  };
+
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const spec = stmt.moduleSpecifier.text;
+      const cl = stmt.importClause;
+      if (!cl) {
+        markAll(spec);
+        continue;
+      }
+      if (cl.isTypeOnly) continue;
+      if (cl.name) {
+        markAll(spec);
+        continue;
+      }
+      const nb = cl.namedBindings;
+      if (!nb) {
+        markAll(spec);
+        continue;
+      }
+      if (ts.isNamespaceImport(nb)) {
+        markAll(spec);
+        continue;
+      }
+      if (nb.elements.length === 0) {
+        markAll(spec);
+        continue;
+      }
+      const runtimeEls = nb.elements.filter((el) => !el.isTypeOnly);
+      if (runtimeEls.length === 0) continue;
+      for (const el of runtimeEls) {
+        addName(spec, (el.propertyName ?? el.name).text);
+      }
+    } else if (
+      ts.isImportEqualsDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      ts.isExternalModuleReference(stmt.moduleReference) &&
+      ts.isStringLiteral(stmt.moduleReference.expression)
+    ) {
+      markAll(stmt.moduleReference.expression.text);
+    } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      markAll(stmt.moduleSpecifier.text);
+    }
+  }
+
+  // Also detect any raw `require("...")`, `createRequire`-derived calls, or dynamic `import("...")`.
+  const reqFns = new Set<string>(["require"]);
+  const findReqFns = (n: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(n) &&
+      ts.isIdentifier(n.name) &&
+      n.initializer &&
+      ts.isCallExpression(n.initializer)
+    ) {
+      const callee = unwrapCallTarget(n.initializer.expression);
+      if (
+        (ts.isIdentifier(callee) && callee.text === "createRequire") ||
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === "createRequire")
+      ) {
+        reqFns.add(n.name.text);
+      }
+    }
+    ts.forEachChild(n, findReqFns);
+  };
+  findReqFns(sf);
+  const scanRequireCalls = (n: ts.Node): void => {
+    if (ts.isCallExpression(n) && n.arguments.length >= 1) {
+      const arg = n.arguments[0]!;
+      if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+        if (
+          n.expression.kind === ts.SyntaxKind.ImportKeyword ||
+          (ts.isIdentifier(n.expression) && reqFns.has(n.expression.text))
+        ) {
+          markAll(arg.text);
+        }
+      }
+    }
+    ts.forEachChild(n, scanRequireCalls);
+  };
+  scanRequireCalls(sf);
+  return out;
+}
+
+/** Blank out unreachable top-level import declarations whose target specifiers would
+ *  fail to load in the zero-permission sandbox (e.g. unused `import fs from "node:fs/promises"`
+ *  or unresolvable/native packages), while NEVER pruning bare side-effect imports,
+ *  imports reachable from `rootNames` or load-time top-level code, or healthy loadable modules. */
+function pruneUnusedBlockedImports(
+  rawSource: string,
+  fileName: string,
+  rootNames: ReadonlySet<string>,
+  shouldPruneSpec: (spec: string) => boolean,
+): string {
+  if (rootNames.size === 0) return rawSource;
+  const sf = ts.createSourceFile(fileName, rawSource, ts.ScriptTarget.Latest, true);
+  if (fileHasEvalOrWith(sf)) return rawSource;
+
+  const declNodesByName = new Map<string, ts.Node[]>();
+  const addDecl = (name: string, node: ts.Node): void => {
+    const arr = declNodesByName.get(name);
+    if (arr) arr.push(node);
+    else declNodesByName.set(name, [node]);
+  };
+  const importedLocalNames = new Set<string>();
+  const candidateImports: Array<{ stmt: ts.Statement; spec: string; bindings: string[] }> = [];
+
+  for (const stmt of sf.statements) {
+    if (ts.isImportDeclaration(stmt) && ts.isStringLiteral(stmt.moduleSpecifier)) {
+      const cl = stmt.importClause;
+      if (!cl || cl.isTypeOnly) continue;
+      const bindings: string[] = [];
+      if (cl.name) bindings.push(cl.name.text);
+      const nb = cl.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) {
+        bindings.push(nb.name.text);
+      } else if (nb && ts.isNamedImports(nb)) {
+        if (nb.elements.length === 0 && !cl.name) continue; // bare `import {} from "..."`
+        for (const el of nb.elements) {
+          if (!el.isTypeOnly) bindings.push(el.name.text);
+        }
+      }
+      if (bindings.length === 0) continue;
+      for (const b of bindings) importedLocalNames.add(b);
+      candidateImports.push({ stmt, spec: stmt.moduleSpecifier.text, bindings });
+    } else if (
+      ts.isImportEqualsDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      ts.isExternalModuleReference(stmt.moduleReference) &&
+      ts.isStringLiteral(stmt.moduleReference.expression)
+    ) {
+      importedLocalNames.add(stmt.name.text);
+      candidateImports.push({
+        stmt,
+        spec: stmt.moduleReference.expression.text,
+        bindings: [stmt.name.text],
+      });
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      addDecl(stmt.name.text, stmt);
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      addDecl(stmt.name.text, stmt);
+    } else if (ts.isEnumDeclaration(stmt)) {
+      addDecl(stmt.name.text, stmt);
+    } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+      addDecl(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        const ids = new Set<string>();
+        collectBindingIds(d.name, ids);
+        for (const id of ids) addDecl(id, d);
+      }
+    }
+  }
+
+  if (candidateImports.length === 0) return rawSource;
+  // Every root must map to a local declaration (never an imported binding or missing name).
+  for (const r of rootNames) {
+    if (!declNodesByName.has(r) || importedLocalNames.has(r)) return rawSource;
+  }
+
+  const reachable = new Set<string>(rootNames);
+  const queue: string[] = [...rootNames];
+  const markReachable = (id: string): void => {
+    if (!reachable.has(id)) {
+      reachable.add(id);
+      queue.push(id);
+    }
+  };
+  const markNodeRefs = (node: ts.Node): void => {
+    const refs = new Set<string>();
+    collectValueIdentifiers(node, refs);
+    for (const r of refs) markReachable(r);
+  };
+
+  // Seed reachable set with all load-time-executing top-level statements/initializers/headers.
+  for (const stmt of sf.statements) {
+    if (
+      ts.isEmptyStatement(stmt) ||
+      ts.isTypeAliasDeclaration(stmt) ||
+      ts.isInterfaceDeclaration(stmt) ||
+      ts.isImportDeclaration(stmt) ||
+      ts.isImportEqualsDeclaration(stmt)
+    ) {
+      continue;
+    }
+    if (ts.isFunctionDeclaration(stmt)) {
+      if (ts.canHaveDecorators(stmt)) {
+        for (const dec of ts.getDecorators(stmt) ?? []) markNodeRefs(dec);
+      }
+      continue;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(d.name) && d.initializer && isPureLazyFunctionInit(d.initializer)) {
+          continue;
+        }
+        markNodeRefs(d);
+      }
+      continue;
+    }
+    if (ts.isClassDeclaration(stmt)) {
+      if (ts.canHaveDecorators(stmt)) {
+        for (const dec of ts.getDecorators(stmt) ?? []) markNodeRefs(dec);
+      }
+      if (stmt.heritageClauses) {
+        for (const hc of stmt.heritageClauses) {
+          if (hc.token === ts.SyntaxKind.ExtendsKeyword) markNodeRefs(hc);
+        }
+      }
+      for (const m of stmt.members) {
+        if (ts.canHaveDecorators(m)) {
+          for (const dec of ts.getDecorators(m) ?? []) markNodeRefs(dec);
+        }
+        if (ts.isClassStaticBlockDeclaration(m)) {
+          markNodeRefs(m);
+        } else {
+          if ("name" in m && m.name && ts.isComputedPropertyName(m.name)) {
+            markNodeRefs(m.name.expression);
+          }
+          if (
+            ts.isPropertyDeclaration(m) &&
+            ts.canHaveModifiers(m) &&
+            ts.getModifiers(m)?.some((mod) => mod.kind === ts.SyntaxKind.StaticKeyword) &&
+            m.initializer
+          ) {
+            markNodeRefs(m.initializer);
+          }
+        }
+      }
+      continue;
+    }
+    if (ts.isExportDeclaration(stmt)) {
+      if (!stmt.isTypeOnly && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+        for (const el of stmt.exportClause.elements) {
+          if (el.isTypeOnly) continue;
+          const localName = (el.propertyName ?? el.name).text;
+          if (importedLocalNames.has(localName)) markReachable(localName);
+        }
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(stmt)) {
+      if (ts.isIdentifier(stmt.expression)) {
+        if (importedLocalNames.has(stmt.expression.text)) markReachable(stmt.expression.text);
+      } else if (!isPureLazyFunctionInit(stmt.expression)) {
+        markNodeRefs(stmt.expression);
+      }
+      continue;
+    }
+    // Any other top-level statement (`ExpressionStatement`, `IfStatement`, `Enum`, `Namespace`, etc.)
+    markNodeRefs(stmt);
+  }
+
+  // Fixed-point reachability closure over local declarations.
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    const nodes = declNodesByName.get(cur);
+    if (!nodes) continue;
+    for (const n of nodes) markNodeRefs(n);
+  }
+
+  const pruneSpans: Array<{ start: number; end: number }> = [];
+  for (const cand of candidateImports) {
+    if (cand.bindings.some((b) => reachable.has(b))) continue;
+    if (!shouldPruneSpec(cand.spec)) continue;
+    pruneSpans.push({ start: cand.stmt.getStart(sf), end: cand.stmt.getEnd() });
+  }
+  if (pruneSpans.length === 0) return rawSource;
+
+  pruneSpans.sort((a, b) => a.start - b.start);
+  let out = "";
+  let cursor = 0;
+  for (const sp of pruneSpans) {
+    out += rawSource.slice(cursor, sp.start);
+    out += rawSource.slice(sp.start, sp.end).replace(/[^\r\n]/g, " ");
+    cursor = sp.end;
+  }
+  out += rawSource.slice(cursor);
+  return out;
 }
 
 function tryResolveVirtualLocal(
@@ -148,6 +738,11 @@ export interface BundleOptions {
   desugarMode: "always" | "class-method-only";
   resolveDir?: string;
   readFile?: VirtualFileReader;
+  /** When true, strip top-level imports that are strictly unreachable from `entryName`
+   *  (and all load-time top-level code) AND would fail to load in the zero-permission
+   *  sandbox (e.g. unused `node:fs/promises` or missing/native packages). Never strips
+   *  bare side-effect imports, reachable imports, or healthy loadable modules. */
+  pruneUnusedImports?: boolean;
 }
 
 /** Statically collect and transpile the entry module plus all transitively
@@ -184,7 +779,172 @@ export function collectTranspiledBundle(
   }
 
   const modules: Record<string, BundledModule> = {};
-  const resolveMap: Record<string, Record<string, { target: string } | { error: string }>> = {};
+  const resolveMap: Record<string, Record<string, { target: string } | { builtin: string } | { error: string }>> = {};
+  const requestedLocalExports = new Map<string, Set<string> | "ALL">();
+  const prunedLocalRoots = new Map<string, Set<string> | "ALL">();
+
+  /** Bounded static check (zero execution) whether loading `spec` from `fromDir` would
+   *  fail on a blocked unsafe Node builtin, absolute path, or unresolvable module. */
+  const specWouldFailInSandbox = (
+    spec: string,
+    fromDir: string,
+    fromPkg: boolean,
+    curPkgRoot?: string,
+  ): boolean => {
+    const checkModuleTransitiveFail = (
+      startFile: string,
+      startText: string,
+      startFromPkg: boolean,
+      startPkgRoot?: string,
+    ): boolean => {
+      const seen = new Set<string>();
+      const queue: Array<{ abs: string; text: string; fromPkg: boolean; pkgRoot?: string }> = [
+        { abs: startFile, text: startText, fromPkg: startFromPkg, pkgRoot: startPkgRoot },
+      ];
+      while (queue.length > 0 && seen.size < 64) {
+        const cur = queue.pop()!;
+        if (seen.has(cur.abs)) continue;
+        seen.add(cur.abs);
+        if (cur.abs.endsWith(".json")) continue;
+        let cjs: string;
+        try {
+          cjs = transpileToCommonJs(cur.text, cur.abs);
+        } catch {
+          return true;
+        }
+        const curDir = dirname(cur.abs);
+        for (const s of extractRequireSpecifiers(cjs, cur.abs)) {
+          const norm = normalizeBuiltinSpecifier(s);
+          if (norm === "module" || isSafeNodeBuiltin(s)) continue;
+          if (s.startsWith("node:") || isBuiltin(s)) return true;
+          if (s.startsWith("/")) return true;
+          if (s.startsWith("#")) {
+            try {
+              const hit = resolvePackageImports(s, curDir, {
+                pkgRoot: cur.fromPkg ? cur.pkgRoot : undefined,
+                readFile: cur.fromPkg ? undefined : readFile,
+                resolveLocal: cur.fromPkg ? undefined : (b) => tryResolveVirtualLocal(b, readFile)?.filePath,
+              });
+              if (hit.kind === "builtin") continue;
+              const txt = hit.isExternalPkg ? readDiskFile(hit.entryFile) : readFile(hit.entryFile);
+              if (txt === null) return true;
+              queue.push({
+                abs: hit.entryFile,
+                text: txt,
+                fromPkg: hit.isExternalPkg,
+                pkgRoot: hit.isExternalPkg ? hit.pkgDir : undefined,
+              });
+              continue;
+            } catch {
+              return true;
+            }
+          }
+          if (s.startsWith("./") || s.startsWith("../") || s === "." || s === "..") {
+            if (cur.fromPkg) {
+              const hf = tryResolveFileCandidate(resolve(curDir, s));
+              if (!hf || (cur.pkgRoot && !isPathContainedIn(cur.pkgRoot, hf))) return true;
+              const txt = readDiskFile(hf);
+              if (txt === null) return true;
+              queue.push({ abs: hf, text: txt, fromPkg: true, pkgRoot: cur.pkgRoot });
+            } else {
+              const hit = tryResolveVirtualLocal(resolve(curDir, s), readFile);
+              if (!hit) return true;
+              queue.push({ abs: hit.filePath, text: hit.text, fromPkg: false });
+            }
+            continue;
+          }
+          try {
+            const rp = resolveLibrary(s, curDir);
+            const txt = readDiskFile(rp.entryFile);
+            if (txt === null) return true;
+            queue.push({ abs: rp.entryFile, text: txt, fromPkg: true, pkgRoot: rp.pkgDir });
+          } catch {
+            const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(
+              curDir,
+              s,
+              cur.fromPkg ? readDiskFile : readFile,
+            );
+            let matched = false;
+            for (const target of [...pathTargets, ...baseUrlTargets]) {
+              const hit = tryResolveVirtualLocal(target, cur.fromPkg ? readDiskFile : readFile);
+              if (hit) {
+                queue.push({ abs: hit.filePath, text: hit.text, fromPkg: cur.fromPkg, pkgRoot: cur.pkgRoot });
+                matched = true;
+                break;
+              }
+            }
+            if (!matched) return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const norm = normalizeBuiltinSpecifier(spec);
+    if (norm === "module" || isSafeNodeBuiltin(spec)) return false;
+    if (spec.startsWith("node:") || isBuiltin(spec)) return true;
+    if (spec.startsWith("/")) return true;
+    if (spec.startsWith("#")) {
+      try {
+        const hit = resolvePackageImports(spec, fromDir, {
+          pkgRoot: fromPkg ? curPkgRoot : undefined,
+          readFile: fromPkg ? undefined : readFile,
+          resolveLocal: fromPkg ? undefined : (b) => tryResolveVirtualLocal(b, readFile)?.filePath,
+        });
+        if (hit.kind === "builtin") return false;
+        const txt = hit.isExternalPkg ? readDiskFile(hit.entryFile) : readFile(hit.entryFile);
+        if (txt === null) return true;
+        if (!hit.isExternalPkg && !isModuleLoadSideEffectFree(txt, hit.entryFile)) return false;
+        return checkModuleTransitiveFail(hit.entryFile, txt, hit.isExternalPkg, hit.isExternalPkg ? hit.pkgDir : undefined);
+      } catch {
+        return true;
+      }
+    }
+    if (spec.startsWith("./") || spec.startsWith("../") || spec === "." || spec === "..") {
+      const hit = tryResolveVirtualLocal(resolve(fromDir, spec), readFile);
+      if (!hit) return true;
+      // Never prune a local module that has load-time side effects (e.g. setting globals).
+      if (!isModuleLoadSideEffectFree(hit.text, hit.filePath)) return false;
+      return checkModuleTransitiveFail(hit.filePath, hit.text, false);
+    }
+    try {
+      const rp = resolveLibrary(spec, fromDir);
+      const txt = readDiskFile(rp.entryFile);
+      if (txt === null) return true;
+      return checkModuleTransitiveFail(rp.entryFile, txt, true, rp.pkgDir);
+    } catch {
+      const { pathTargets, baseUrlTargets } = resolveTsConfigPathTargets(fromDir, spec, readFile);
+      for (const target of [...pathTargets, ...baseUrlTargets]) {
+        const hit = tryResolveVirtualLocal(target, readFile);
+        if (hit) {
+          if (!isModuleLoadSideEffectFree(hit.text, hit.filePath)) return false;
+          return checkModuleTransitiveFail(hit.filePath, hit.text, false);
+        }
+      }
+      return true;
+    }
+  };
+
+  const mergeRequestedExports = (targetAbs: string, incoming: Set<string> | "ALL"): boolean => {
+    const existing = requestedLocalExports.get(targetAbs);
+    if (existing === "ALL") return false;
+    if (incoming === "ALL") {
+      requestedLocalExports.set(targetAbs, "ALL");
+      return true;
+    }
+    if (!existing) {
+      requestedLocalExports.set(targetAbs, new Set(incoming));
+      return true;
+    }
+    let grew = false;
+    for (const n of incoming) {
+      if (!existing.has(n)) {
+        existing.add(n);
+        grew = true;
+      }
+    }
+    return grew;
+  };
 
   const addModule = (
     modAbs: string,
@@ -192,8 +952,20 @@ export function collectTranspiledBundle(
     isEntry: boolean,
     fromPackage: boolean,
     modResolveDir?: string,
+    pkgRoot?: string,
   ): void => {
-    if (Object.prototype.hasOwnProperty.call(modules, modAbs)) return;
+    const desiredRoots = !isEntry && !fromPackage ? requestedLocalExports.get(modAbs) : undefined;
+    if (Object.prototype.hasOwnProperty.call(modules, modAbs)) {
+      if (isEntry || fromPackage || !opts.pruneUnusedImports) return;
+      const prev = prunedLocalRoots.get(modAbs);
+      if (prev === "ALL") return;
+      if (desiredRoots !== "ALL" && prev && desiredRoots && [...desiredRoots].every((n) => prev.has(n))) {
+        return;
+      }
+      // Requested export set grew for this local dependency: re-bundle with the enlarged set.
+      delete modules[modAbs];
+      delete resolveMap[modAbs];
+    }
     if (modAbs.endsWith(".json")) {
       modules[modAbs] = {
         code: rawSource,
@@ -203,20 +975,56 @@ export function collectTranspiledBundle(
       };
       return;
     }
+
+    const dir = modResolveDir ?? dirname(modAbs);
+    let sourceForTranspile = rawSource;
+    if (opts.pruneUnusedImports && !fromPackage) {
+      if (isEntry && opts.entryName) {
+        sourceForTranspile = pruneUnusedBlockedImports(
+          rawSource,
+          modAbs,
+          new Set([opts.entryName]),
+          (s) => specWouldFailInSandbox(s, dir, false),
+        );
+      } else if (!isEntry) {
+        if (desiredRoots && desiredRoots !== "ALL") {
+          const sfDep = ts.createSourceFile(modAbs, rawSource, ts.ScriptTarget.Latest, true);
+          const localRoots = resolveLocalExportRoots(sfDep, desiredRoots);
+          if (localRoots) {
+            sourceForTranspile = pruneUnusedBlockedImports(
+              rawSource,
+              modAbs,
+              localRoots,
+              (s) => specWouldFailInSandbox(s, dir, false),
+            );
+            prunedLocalRoots.set(modAbs, new Set(desiredRoots));
+          } else {
+            prunedLocalRoots.set(modAbs, "ALL");
+          }
+        } else {
+          prunedLocalRoots.set(modAbs, "ALL");
+        }
+      }
+    }
+
+    const namedBySpec =
+      opts.pruneUnusedImports && !fromPackage
+        ? collectNamedImportsBySpec(sourceForTranspile, modAbs)
+        : undefined;
+
     const exposeEntry =
       isEntry && opts.entryName && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(opts.entryName)
         ? `\nif (typeof exports[${JSON.stringify(opts.entryName)}] === "undefined") { try { if (typeof ${opts.entryName} === "function") exports[${JSON.stringify(opts.entryName)}] = ${opts.entryName}; } catch (_) {} }\n`
         : "";
-    const cjsCode = `${transpileToCommonJs(rawSource, modAbs)}${exposeEntry}`;
+    const cjsCode = `${transpileToCommonJs(sourceForTranspile, modAbs)}${exposeEntry}`;
     modules[modAbs] = {
       code: cjsCode,
       dir: dirname(modAbs),
       importMeta: makeImportMeta(modAbs),
     };
-    const perFile: Record<string, { target: string } | { error: string }> = {};
+    const perFile: Record<string, { target: string } | { builtin: string } | { error: string }> = {};
     resolveMap[modAbs] = perFile;
 
-    const dir = modResolveDir ?? dirname(modAbs);
     const specs = extractRequireSpecifiers(cjsCode, modAbs);
     for (const spec of specs) {
       const norm = normalizeBuiltinSpecifier(spec);
@@ -225,14 +1033,51 @@ export function collectTranspiledBundle(
         perFile[spec] = { error: `blocked unsafe Node builtin '${spec}'` };
         continue;
       }
+      if (spec.startsWith("#")) {
+        try {
+          const hit = resolvePackageImports(spec, dir, {
+            pkgRoot: fromPackage ? pkgRoot : undefined,
+            readFile: fromPackage ? undefined : readFile,
+            resolveLocal: fromPackage ? undefined : (absBase) => tryResolveVirtualLocal(absBase, readFile)?.filePath,
+          });
+          if (hit.kind === "builtin") {
+            perFile[spec] = { builtin: hit.spec };
+            continue;
+          }
+          const text = hit.isExternalPkg ? readDiskFile(hit.entryFile) : readFile(hit.entryFile);
+          if (text !== null) {
+            perFile[spec] = { target: hit.entryFile };
+            if (!hit.isExternalPkg && namedBySpec) {
+              mergeRequestedExports(hit.entryFile, namedBySpec.get(spec) ?? "ALL");
+            }
+            addModule(
+              hit.entryFile,
+              text,
+              false,
+              hit.isExternalPkg,
+              undefined,
+              hit.isExternalPkg ? hit.pkgDir : undefined,
+            );
+            continue;
+          }
+          perFile[spec] = { error: `cannot read resolved package import '${spec}'` };
+        } catch (e) {
+          perFile[spec] = { error: e instanceof Error ? e.message : String(e) };
+        }
+        continue;
+      }
       if (spec.startsWith("./") || spec.startsWith("../") || spec === "." || spec === "..") {
         if (fromPackage) {
           const hitFile = tryResolveFileCandidate(resolve(dir, spec));
           if (hitFile) {
+            if (pkgRoot && !isPathContainedIn(pkgRoot, hitFile)) {
+              perFile[spec] = { error: `blocked relative import '${spec}' escaping package root '${pkgRoot}'` };
+              continue;
+            }
             const text = readDiskFile(hitFile);
             if (text !== null) {
               perFile[spec] = { target: hitFile };
-              addModule(hitFile, text, false, true);
+              addModule(hitFile, text, false, true, undefined, pkgRoot);
               continue;
             }
           }
@@ -240,6 +1085,9 @@ export function collectTranspiledBundle(
           const hit = tryResolveVirtualLocal(resolve(dir, spec), readFile);
           if (hit) {
             perFile[spec] = { target: hit.filePath };
+            if (namedBySpec) {
+              mergeRequestedExports(hit.filePath, namedBySpec.get(spec) ?? "ALL");
+            }
             addModule(hit.filePath, hit.text, false, false);
             continue;
           }
@@ -264,7 +1112,7 @@ export function collectTranspiledBundle(
         const text = readDiskFile(resolvedPkg.entryFile);
         if (text !== null) {
           perFile[spec] = { target: resolvedPkg.entryFile };
-          addModule(resolvedPkg.entryFile, text, false, true);
+          addModule(resolvedPkg.entryFile, text, false, true, undefined, resolvedPkg.pkgDir);
           continue;
         }
       }
@@ -274,7 +1122,10 @@ export function collectTranspiledBundle(
         const hit = tryResolveVirtualLocal(target, fromPackage ? readDiskFile : readFile);
         if (hit) {
           perFile[spec] = { target: hit.filePath };
-          addModule(hit.filePath, hit.text, false, fromPackage);
+          if (!fromPackage && namedBySpec) {
+            mergeRequestedExports(hit.filePath, namedBySpec.get(spec) ?? "ALL");
+          }
+          addModule(hit.filePath, hit.text, false, fromPackage, undefined, fromPackage ? pkgRoot : undefined);
           matchedTsConfig = true;
           break;
         }

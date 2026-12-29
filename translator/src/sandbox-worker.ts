@@ -15,7 +15,7 @@ export interface BundledModule {
 export interface ModuleBundle {
   entryAbs: string;
   modules: Record<string, BundledModule>;
-  resolveMap: Record<string, Record<string, { target: string } | { error: string }>>;
+  resolveMap: Record<string, Record<string, { target: string } | { builtin: string } | { error: string }>>;
   reflectSource?: string;
 }
 
@@ -24,6 +24,7 @@ export interface SandboxParamHint {
     | "number"
     | "string"
     | "boolean"
+    | "literal-union"
     | "array"
     | "fn"
     | "record"
@@ -33,6 +34,7 @@ export interface SandboxParamHint {
     | "weakmap"
     | "unknown";
   nullable?: boolean;
+  literals?: Array<string | number | boolean>;
   fields?: Array<{ name: string; hint: SandboxParamHint }>;
   returnsBool?: boolean;
   returnsArray?: boolean;
@@ -269,6 +271,13 @@ function loadBundleInVm(
       const entry = perFile && Object.prototype.hasOwnProperty.call(perFile, spec) ? perFile[spec] : undefined;
       if (entry) {
         if ("error" in entry) throw new Error(entry.error);
+        if ("builtin" in entry) {
+          const bNorm = normalizeBuiltin(entry.builtin);
+          if (safeSet.has(bNorm) && Object.prototype.hasOwnProperty.call(host.safeBuiltins, bNorm)) {
+            return host.safeBuiltins[bNorm];
+          }
+          throw new Error(`module '${spec}' is blocked inside sandbox`);
+        }
         return loadAbs(entry.target);
       }
       throw new Error(`module '${spec}' is blocked or unavailable inside sandbox`);
@@ -800,6 +809,28 @@ function sampleValuesForHint(hint: SandboxParamHint): Array<[string, () => unkno
     case "boolean":
       out.push(["false", () => false], ["true", () => true]);
       break;
+    case "literal-union": {
+      const lits = hint.literals ?? [];
+      const seen = new Set<string>();
+      for (const lit of lits.slice(0, 16)) {
+        const lbl = JSON.stringify(lit);
+        if (seen.has(lbl)) continue;
+        seen.add(lbl);
+        out.push([lbl, () => lit]);
+      }
+      // For string-literal unions, also probe untyped-caller edge strings after all valid members.
+      if (lits.length > 0 && lits.every((v) => typeof v === "string")) {
+        for (const extra of ["", "toString", "__proto__"]) {
+          const lbl = JSON.stringify(extra);
+          if (!seen.has(lbl)) {
+            seen.add(lbl);
+            out.push([lbl, () => extra]);
+          }
+        }
+      }
+      if (out.length === 0) out.push(["''", () => ""]);
+      break;
+    }
     case "array":
       out.push(["[]", () => []], ["[1, 2, 3]", () => [1, 2, 3]], ["[0, '', null, undefined, false]", () => [0, "", null, undefined, false]], ["sparse [1,,3]", () => makeSparse()]);
       break;
@@ -826,6 +857,7 @@ function sampleValuesForHint(hint: SandboxParamHint): Array<[string, () => unkno
         const vals = sampleValuesForHint(h);
         if (h.kind === "fn") return vals.find(([l]) => l === "returns 1") ?? vals[0]!;
         if (h.kind === "string") return vals.find(([l]) => l === "'fallback'") ?? vals[0]!;
+        if (h.kind === "literal-union") return vals.find(([l]) => l !== "undefined" && l !== "null") ?? vals[0]!;
         if (h.kind === "number") return vals.find(([l]) => l === "1") ?? vals[0]!;
         if (h.kind === "array") return vals.find(([l]) => l === "[1, 2, 3]") ?? vals[0]!;
         return vals[0] ?? ["0", () => 0];
@@ -912,7 +944,13 @@ function buildProbes(sig: SandboxFnSignatureHints): ProbeCase[] {
     }
     return cases;
   }
-  if (hints.length === 2 && hints[0]!.kind !== "fn" && hints[0]!.kind !== "record" && hints[1]!.kind === "number") {
+  if (
+    hints.length === 2 &&
+    hints[0]!.kind !== "fn" &&
+    hints[0]!.kind !== "record" &&
+    hints[0]!.kind !== "literal-union" &&
+    hints[1]!.kind === "number"
+  ) {
     for (const n of [0, -1, 1, 3, 2.3, NaN, Infinity]) {
       cases.push({ label: `("a", ${n})`, makeArgs: () => ["a", n] });
     }
@@ -967,6 +1005,7 @@ function buildProbes(sig: SandboxFnSignatureHints): ProbeCase[] {
     const h = hints[i]!;
     if (h.kind === "fn") return vals.find(([l]) => l === "sync id") ?? vals[0]!;
     if (h.kind === "string") return vals.find(([l]) => l === "'fallback'") ?? vals[0]!;
+    if (h.kind === "literal-union") return vals.find(([l]) => l !== "undefined" && l !== "null") ?? vals[0]!;
     if (h.kind === "number") return vals.find(([l]) => l === "1") ?? vals[0]!;
     if (h.kind === "array") return vals.find(([l]) => l === "[1, 2, 3]") ?? vals[0]!;
     return vals[0]!;
