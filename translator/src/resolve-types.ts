@@ -460,7 +460,7 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
       typeAliases.set(stmt.name.text, stmt.type);
     } else if (ts.isInterfaceDeclaration(stmt) && hasOnlyDefaultTypeParams(stmt.typeParameters)) {
       interfaces.set(stmt.name.text, stmt);
-    } else if (ts.isClassDeclaration(stmt) && stmt.name && !stmt.typeParameters?.length) {
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       classes.set(stmt.name.text, stmt);
     }
   }
@@ -486,6 +486,27 @@ export class CrossFileTypeLoader {
     const env = collectModuleTypes(sf, dirname(hit.filePath));
     this.cache.set(hit.filePath, env);
     return env;
+  }
+
+  /** Load a sibling declaration file (`.d.ts`/`.d.mts`/`.d.cts`) for a `.ts`
+   *  source file, used as a type-annotation fallback when a verified-pure getter
+   *  omits its explicit return type in `.ts`. */
+  loadSiblingDeclModule(tsFilePath: string): ModuleTypeEnv | undefined {
+    const abs = resolve(tsFilePath);
+    if (isDeclFile(abs)) return undefined;
+    const stem = abs.replace(/\.[cm]?tsx?$/i, "");
+    for (const cand of [`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`]) {
+      const cached = this.cache.get(cand);
+      if (cached) return cached;
+      const text = this.readFile(cand);
+      if (text !== null) {
+        const sf = ts.createSourceFile(cand, text, ts.ScriptTarget.Latest, true);
+        const env = collectModuleTypes(sf, dirname(cand));
+        this.cache.set(cand, env);
+        return env;
+      }
+    }
+    return undefined;
   }
 }
 

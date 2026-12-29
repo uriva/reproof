@@ -202,6 +202,14 @@ const cases = [
   { dir: "149-proto-unsafe-map-write-reject", entry: "setKey", expect: 1 },
   { dir: "150-tsconfig-paths-alias-helper", entry: "normalizeScore", expect: 0 },
   { dir: "151-is-undefined-nullable-reject", entry: "checkMissing", expect: 1 },
+  { dir: "152-opaque-class-prop-and-pure-getter", entry: "StreamAdapter__unwrap", expect: 0 },
+  { dir: "153-side-effecting-getter-reject", entry: "readTwice", expect: 1 },
+  { dir: "154-class-extends-inherited-member-equiv", entry: "StepMeter__total", expect: 0 },
+  { dir: "155-class-extends-dynamic-override-reject", entry: "CustomProcessor__compute", expect: 1 },
+  { dir: "156-pure-helpers-alias-immutable-let", entry: "formatEntry", expect: 0 },
+  { dir: "157-mutated-export-let-reject", entry: "withinLimit", expect: 1 },
+  { dir: "158-invalid-generic-constraint-reject", entry: "badConstraintCall", expect: 1 },
+  { dir: "159-constrained-generic-primitive-truthiness-reject", entry: "isPresent", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

@@ -55,7 +55,7 @@ interface Outcome {
 }
 
 interface ParamHint {
-  kind: "number" | "string" | "boolean" | "array" | "fn" | "record" | "unknown";
+  kind: "number" | "string" | "boolean" | "array" | "fn" | "record" | "map" | "set" | "weakset" | "weakmap" | "unknown";
   nullable?: boolean;
   fields?: Array<{ name: string; hint: ParamHint }>;
   returnsBool?: boolean;
@@ -78,12 +78,26 @@ function isPromiseLike(x: unknown): x is Promise<unknown> {
   );
 }
 
-function maybeDesugarForEntry(sourceText: string, filePath: string, entryName?: string): string {
+function maybeDesugarForEntry(
+  sourceText: string,
+  filePath: string,
+  entryName?: string,
+  resolveDir?: string,
+  readFile?: VirtualFileReader,
+): string {
   if (!entryName || !entryName.includes("__")) return sourceText;
+  const abs = resolve(filePath);
+  const dirs = resolveDir ? [resolve(resolveDir), dirname(abs)] : [dirname(abs)];
   try {
-    return desugarClasses(sourceText, filePath, entryName, (_node, msg) => {
-      throw new Error(msg);
-    }).source;
+    return desugarClasses(
+      sourceText,
+      abs,
+      entryName,
+      (_node, msg) => {
+        throw new Error(msg);
+      },
+      { resolveDirs: dirs, readFile },
+    ).source;
   } catch {
     return sourceText;
   }
@@ -117,7 +131,7 @@ function loadSourceInVm(
     cache.set(abs, parsed);
     return parsed;
   }
-  const effectiveSource = maybeDesugarForEntry(sourceText, abs, entryName);
+  const effectiveSource = maybeDesugarForEntry(sourceText, abs, entryName, resolveDir, readFile);
   const outputText = transpileToCommonJs(effectiveSource, abs);
   const mod: { exports: unknown } = { exports: {} };
   cache.set(abs, mod.exports);
@@ -241,6 +255,10 @@ function classifyTypeNode(
   if (ts.isArrayTypeNode(t) || text.startsWith("Array<") || text.startsWith("ReadonlyArray<") || text.endsWith("[]")) {
     return { kind: "array" };
   }
+  if (text === "Map" || text.startsWith("Map<") || text.startsWith("ReadonlyMap<")) return { kind: "map" };
+  if (text === "Set" || text.startsWith("Set<") || text.startsWith("ReadonlySet<")) return { kind: "set" };
+  if (text === "WeakSet" || text.startsWith("WeakSet<")) return { kind: "weakset" };
+  if (text === "WeakMap" || text.startsWith("WeakMap<")) return { kind: "weakmap" };
   if (ts.isFunctionTypeNode(t) || /\bFunc\b|\bUnary\b|=>/.test(text)) {
     return {
       kind: "fn",
@@ -287,8 +305,14 @@ function classifyTypeNode(
 }
 
 /** Inspect the entry function's TS AST to pick targeted adversarial probes. */
-function inferParamHints(sourceText: string, fileName: string, entry: string): FnSignatureHints {
-  const effectiveSource = maybeDesugarForEntry(sourceText, fileName, entry);
+function inferParamHints(
+  sourceText: string,
+  fileName: string,
+  entry: string,
+  resolveDir?: string,
+  readFile?: VirtualFileReader,
+): FnSignatureHints {
+  const effectiveSource = maybeDesugarForEntry(sourceText, fileName, entry, resolveDir, readFile);
   const sf = ts.createSourceFile(fileName, effectiveSource, ts.ScriptTarget.Latest, true);
   const typeMap = new Map<string, ts.TypeNode | ts.InterfaceDeclaration>();
   for (const stmt of sf.statements) {
@@ -435,6 +459,18 @@ function sampleValuesForHint(hint: ParamHint): Array<[string, () => unknown]> {
       for (const fp of ADVERSARIAL_FN_PROBES.slice(0, 16)) {
         out.push([fp.name, () => fp.mk()]);
       }
+      break;
+    case "map":
+      out.push(["new Map()", () => new Map()], ["new Map([['k', 1]])", () => new Map([["k", 1]])]);
+      break;
+    case "set":
+      out.push(["new Set()", () => new Set()], ["new Set(['a'])", () => new Set(["a"])]);
+      break;
+    case "weakset":
+      out.push(["new WeakSet()", () => new WeakSet()]);
+      break;
+    case "weakmap":
+      out.push(["new WeakMap()", () => new WeakMap()]);
       break;
     case "record": {
       const fields = hint.fields ?? [];
@@ -1083,8 +1119,8 @@ export async function fuzzSourcePair(
     if (typeof fnA !== "function") return { ok: false, tried: 0, error: `before file does not expose function '${entry}'` };
     if (typeof fnB !== "function") return { ok: false, tried: 0, error: `after file does not expose function '${afterEntry}'` };
 
-    const sigHints = inferParamHints(beforeText, beforePath, entry);
-    const sigHintsAfter = inferParamHints(afterText, afterPath, afterEntry);
+    const sigHints = inferParamHints(beforeText, beforePath, entry, resolveDir, options?.beforeReadFile);
+    const sigHintsAfter = inferParamHints(afterText, afterPath, afterEntry, resolveDir, options?.afterReadFile);
     if (sigHints.hasSyntheticSelf && sigHintsAfter.hasSyntheticSelf) {
       const pA = sigHints.params[0];
       const pB = sigHintsAfter.params[0];

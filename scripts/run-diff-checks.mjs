@@ -1335,6 +1335,8 @@ export class SessionTracker {
     `export abstract class BaseChannel<E> {
   protected baseFlag = true;
   protected baseBump(n: number): number { return n + 1; }
+  protected scale(n: number): number { return n + 1; }
+  protected runScale(n: number): number { return this.scale(n) * 2; }
   public abstract unwrap<T>(): T;
 }
 `,
@@ -1350,18 +1352,26 @@ export function assertReady<T>(value: T | null | undefined, message: string): T 
   return value;
 }
 
+export let immutableLimit = 10;
 export let mutableCounter = 0;
+export function bumpMutableCounter(): void {
+  mutableCounter += 1;
+}
 `,
   );
   writeRel(
     "src/worker-channel.ts",
     `import { BaseChannel } from "./base-channel.js";
-import { mutableCounter } from "./guard-util.js";
+import { immutableLimit, mutableCounter } from "./guard-util.js";
 
 type ClientHandle = any;
 
 export class WorkerChannel<E> extends BaseChannel<E> {
   protected handle: ClientHandle | null = null;
+
+  protected scale(n: number): number {
+    return n + 5;
+  }
 
   public unwrap<T>(): T {
     if (!this.handle) {
@@ -1378,6 +1388,14 @@ export class WorkerChannel<E> extends BaseChannel<E> {
     return this.baseFlag;
   }
 
+  public withDynamicOverride(n: number): number {
+    return this.runScale(n);
+  }
+
+  public readImmutableLet(): number {
+    return immutableLimit + 1;
+  }
+
   public readMutable(): number {
     return mutableCounter + 1;
   }
@@ -1391,12 +1409,16 @@ export class WorkerChannel<E> extends BaseChannel<E> {
   writeRel(
     "src/worker-channel.ts",
     `import { BaseChannel } from "./base-channel.js";
-import { assertReady, mutableCounter, NOT_READY_MSG } from "./guard-util.js";
+import { assertReady, immutableLimit, mutableCounter, NOT_READY_MSG } from "./guard-util.js";
 
 type ClientHandle = any;
 
 export class WorkerChannel<E> extends BaseChannel<E> {
   protected handle: ClientHandle | null = null;
+
+  protected scale(n: number): number {
+    return n + 5;
+  }
 
   public unwrap<T>(): T {
     return assertReady(this.handle, NOT_READY_MSG);
@@ -1408,6 +1430,14 @@ export class WorkerChannel<E> extends BaseChannel<E> {
 
   public withInherited(): boolean {
     return !(!this.baseFlag);
+  }
+
+  public withDynamicOverride(n: number): number {
+    return (n + 5) * 2;
+  }
+
+  public readImmutableLet(): number {
+    return 1 + immutableLimit;
   }
 
   public readMutable(): number {
@@ -1431,14 +1461,18 @@ export function assertReady<T>(value: T | null | undefined, message: string): T 
   return value;
 }
 
+export let immutableLimit = 10;
 export let mutableCounter = 0;
+export function bumpMutableCounter(): void {
+  mutableCounter += 1;
+}
 `,
   );
   git("add", "-A");
   git("commit", "-q", "-m", "cross-file helper regression");
   const cfRegress = git("rev-parse", "HEAD");
 
-  await test("e2e: cross-file relative linking + isolated class extends proves from git refs even when worktree helper diverges, while rejecting super/inherited/mutable-let", () => {
+  await test("e2e: cross-file relative linking + sound base-class members + immutable let prove from git refs, while rejecting super/dynamic-override/mutated-let", () => {
     // Mutate worktree src/guard-util.ts to prove git-ref loader ignores working-tree edits.
     writeRel(
       "src/guard-util.ts",
@@ -1446,7 +1480,11 @@ export let mutableCounter = 0;
 export function assertReady<T>(_v: T | null | undefined, _m: string): T {
   throw new Error("poison");
 }
+export let immutableLimit = 999;
 export let mutableCounter = 999;
+export function bumpMutableCounter(): void {
+  mutableCounter += 1;
+}
 `,
     );
 
@@ -1455,15 +1493,17 @@ export let mutableCounter = 999;
     const report = JSON.parse(res.stdout);
     assert.equal(report.counts.semanticChange, 0);
 
-    const unwrap = report.entries.find((e) => e.displayName === "WorkerChannel.unwrap");
-    assert.ok(unwrap, "expected WorkerChannel.unwrap entry");
-    assert.equal(unwrap.verdict, "proven", `expected WorkerChannel.unwrap proven from git ref, got ${JSON.stringify(unwrap)}`);
-    assert.equal(unwrap.proofMethod, "lean");
-    assert.equal(unwrap.customAxioms, 0);
-    assert.equal(unwrap.fuzz.status, "passed");
+    for (const goodName of ["WorkerChannel.unwrap", "WorkerChannel.withInherited", "WorkerChannel.readImmutableLet"]) {
+      const entry = report.entries.find((e) => e.displayName === goodName);
+      assert.ok(entry, `expected ${goodName} entry`);
+      assert.equal(entry.verdict, "proven", `expected ${goodName} proven from git ref, got ${JSON.stringify(entry)}`);
+      assert.equal(entry.proofMethod, "lean");
+      assert.equal(entry.customAxioms, 0);
+      assert.equal(entry.fuzz.status, "passed");
+    }
 
-    // Soundness: super, inherited member, and mutable imported `let` MUST stay unverified (never proven).
-    for (const badName of ["WorkerChannel.withSuper", "WorkerChannel.withInherited", "WorkerChannel.readMutable"]) {
+    // Soundness: super, dynamic-override dispatch, and mutated imported `let` MUST stay unverified (never proven).
+    for (const badName of ["WorkerChannel.withSuper", "WorkerChannel.withDynamicOverride", "WorkerChannel.readMutable"]) {
       const entry = report.entries.find((e) => e.displayName === badName);
       assert.ok(entry, `expected ${badName} entry`);
       assert.equal(entry.verdict, "unverified", `expected ${badName} to stay unverified, got ${JSON.stringify(entry)}`);
@@ -1775,6 +1815,168 @@ export class NetAdapter extends BaseAdapter {
     // Constructor touched `this.maxBytes`, so `checkSize` MUST be included, while untouched `formatTopic` MUST NOT be dragged in.
     assert.ok(report.entries.some((e) => e.displayName === "NetAdapter.checkSize"), "expected NetAdapter.checkSize to be included");
     assert.equal(report.entries.some((e) => e.displayName === "NetAdapter.formatTopic"), false, "untouched NetAdapter.formatTopic must not be dragged in by constructor edit");
+  });
+
+  // ---- PR #20 e2e: sibling .d.ts pure getter fallback, side-effecting getter reject, ClassDeclaration diagnostic, pure helpers ----
+  writeRel(
+    "src/stream-types.ts",
+    `export class RawStream {
+  public readonly id: number = 1;
+}
+export class StreamChannel {
+  constructor(public readonly inner) {}
+  public get rawStream() {
+    return this.inner;
+  }
+}
+let sideTicks = 0;
+export class NoisyChannel {
+  public get rawStream() {
+    return this.noisyGetter;
+  }
+  public get noisyGetter(): RawStream {
+    sideTicks += 1;
+    return new RawStream();
+  }
+}
+export class CustomFailure extends Error {}
+`,
+  );
+  writeRel(
+    "src/stream-types.d.ts",
+    `export declare class RawStream {
+  readonly id: number;
+}
+export declare class StreamChannel {
+  readonly inner: RawStream;
+  get rawStream(): RawStream;
+  constructor(inner: RawStream);
+}
+export declare class NoisyChannel {
+  get rawStream(): RawStream;
+}
+export declare class CustomFailure extends Error {}
+`,
+  );
+  writeRel(
+    "src/stream-helpers.ts",
+    `export let READY_ERR = "not ready";
+export function requireReady<T>(v: T | null | undefined, msg: string): T {
+  if (!v) throw new Error(msg);
+  return v;
+}
+export function readCode<T extends { code: string }>(item: T): string {
+  return item.code.toUpperCase();
+}
+export const formatCode = readCode;
+`,
+  );
+  writeRel(
+    "src/stream-adapter.ts",
+    `import { CustomFailure, NoisyChannel, StreamChannel } from "./stream-types.js";
+import { READY_ERR } from "./stream-helpers.js";
+
+abstract class BaseStreamAdapter {
+  public abstract unwrap<T>(): T;
+}
+
+export class StreamAdapter extends BaseStreamAdapter {
+  private channel: StreamChannel | null = null;
+  private noisy: NoisyChannel | null = null;
+
+  public unwrap<T>(): T {
+    if (!this.channel) {
+      throw new Error(READY_ERR);
+    }
+    return this.channel.rawStream as T;
+  }
+
+  public unwrapNoisy<T>(): T {
+    if (!this.noisy) {
+      throw new Error(READY_ERR);
+    }
+    return this.noisy.rawStream as T;
+  }
+}
+
+export function normalizeTag(item: { code: string; count: number }): string {
+  return Number.isInteger(item.count) ? item.code.toUpperCase() : "";
+}
+
+export function throwCustom(flag: boolean): number {
+  if (flag) throw new CustomFailure("bad");
+  return 1;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "pr20 e2e base");
+  const pr20Base = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/stream-adapter.ts",
+    `import { CustomFailure, NoisyChannel, StreamChannel } from "./stream-types.js";
+import { formatCode, READY_ERR, requireReady } from "./stream-helpers.js";
+
+abstract class BaseStreamAdapter {
+  public abstract unwrap<T>(): T;
+}
+
+export class StreamAdapter extends BaseStreamAdapter {
+  private channel: StreamChannel | null = null;
+  private noisy: NoisyChannel | null = null;
+
+  public unwrap<T>(): T {
+    return requireReady(this.channel, READY_ERR).rawStream as T;
+  }
+
+  public unwrapNoisy<T>(): T {
+    return requireReady(this.noisy, READY_ERR).rawStream as T;
+  }
+}
+
+function normalizeTagImpl(item: { code: string; count: number }): string {
+  return Number.isInteger(item.count) ? formatCode(item) : "";
+}
+export const normalizeTag = normalizeTagImpl;
+
+export function throwCustom(flag: boolean): number {
+  if (!flag) return 1;
+  throw new CustomFailure("bad");
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "pr20 e2e clean refactor");
+  const pr20Clean = git("rev-parse", "HEAD");
+
+  await test("e2e: PR #20 sibling .d.ts pure getter, toUpperCase/Number.isInteger/const-alias/constrained-generic prove Lean-equiv (0 axioms) while rejecting chained/side-effecting getter and reporting ClassDeclaration accurately", () => {
+    const res = runDiff([`${pr20Base}..${pr20Clean}`, "--json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0, `unexpected semantic-change: ${JSON.stringify(report.entries.filter((e) => e.verdict === "semantic-change"))}`);
+
+    for (const goodName of ["StreamAdapter.unwrap", "normalizeTag"]) {
+      const entry = report.entries.find((e) => e.displayName === goodName);
+      assert.ok(entry, `expected ${goodName} entry`);
+      assert.equal(entry.verdict, "proven", `expected ${goodName} proven, got ${JSON.stringify(entry)}`);
+      assert.equal(entry.proofMethod, "lean");
+      assert.equal(entry.customAxioms, 0);
+      assert.equal(entry.fuzz.status, "passed");
+    }
+
+    // Soundness: chained getter (`return this.noisyGetter`) MUST stay unverified even with sibling `.d.ts`.
+    const noisyEntry = report.entries.find((e) => e.displayName === "StreamAdapter.unwrapNoisy");
+    assert.ok(noisyEntry, "expected StreamAdapter.unwrapNoisy entry");
+    assert.equal(noisyEntry.verdict, "unverified", `expected StreamAdapter.unwrapNoisy unverified, got ${JSON.stringify(noisyEntry)}`);
+
+    // Accurate ClassDeclaration skipped-decl diagnostic (must NOT say "not found").
+    const customEntry = report.entries.find((e) => e.displayName === "throwCustom");
+    assert.ok(customEntry, "expected throwCustom entry");
+    assert.equal(customEntry.verdict, "unverified");
+    const msgText = (customEntry.reasons ?? []).map((r) => r.message).join("\n");
+    assert.ok(!msgText.includes("not found"), `expected accurate ClassDeclaration reason instead of 'not found', got: ${msgText}`);
+    assert.ok(msgText.includes("CustomFailure"), `expected CustomFailure diagnostic, got: ${msgText}`);
   });
 } finally {
   rmSync(work, { recursive: true, force: true });
