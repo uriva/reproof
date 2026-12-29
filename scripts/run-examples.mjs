@@ -4,7 +4,7 @@
 // Usage: npm run test:examples [-- --jobs <N>]   (or REPROOF_JOBS=<N>)
 //        Requires node, npm, and Lean via elan.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import os from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -249,14 +249,38 @@ const cases = [
   { dir: "196-record-unknown-shorthand-rename-refute", entry: "makeBlock", expect: 2 },
   { dir: "197-filter-lying-predicate-option-reject", entry: "totalLengths", expect: 1 },
   { dir: "198-imported-helper-transitive-hash-reject", entry: "tagAll", expect: 1 },
+  { dir: "199-dts-world-abstract-equiv", entry: "formatRangeTag", expect: 0, mockPkg: "mock-ver-lib" },
+  { dir: "200-dts-world-except-throw-equiv", entry: "requireNormalized", expect: 0, mockPkg: "mock-ver-lib" },
+  { dir: "201-dts-nonprim-mutation-reject", entry: "readAfterTouch", expect: 1, mockPkg: "mock-ver-lib" },
+  { dir: "202-dts-loop-helper-mutation-reject", entry: "sumTouches", expect: 1, mockPkg: "mock-ver-lib" },
+  { dir: "203-dts-try-catch-reject", entry: "safeNormalize", expect: 1, mockPkg: "mock-ver-lib" },
+  { dir: "204-enum-string-numeric-union-equiv", entry: "summarizePatch", expect: 0 },
+  { dir: "205-enum-mixed-reject", entry: "labelCode", expect: 1 },
+  { dir: "206-array-isarray-and-hasown-equiv", entry: "inspectEntry", expect: 0 },
+  { dir: "207-hasown-null-key-reject", entry: "hasEntry", expect: 1 },
+  { dir: "208-unknown-null-undef-and-switch-equiv", entry: "normalizeChoice", expect: 0 },
+  { dir: "209-unknown-null-vs-undef-reject", entry: "isNullOnly", expect: 1 },
+  { dir: "210-unchecked-cast-isarray-reject", entry: "checkCastArray", expect: 1 },
+  { dir: "211-bare-return-null-only-reject", entry: "maybeText", expect: 1 },
+  { dir: "212-dts-reorder-calls-refute", entry: "normalizePair", expect: 3, mockPkg: "mock-ver-lib" },
+  { dir: "213-hasown-vs-undef-check-reject", entry: "hasKey", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
 const useBuiltCli = existsSync(distCli);
 
 function runCase(c) {
-  const before = join("examples", c.dir, "before.ts");
-  const after = join("examples", c.dir, "after.ts");
+  let before = join("examples", c.dir, "before.ts");
+  let after = join("examples", c.dir, "after.ts");
+  if (c.mockPkg) {
+    const stageDir = join(repoRoot, "generated", "dts-fixtures", c.dir);
+    rmSync(stageDir, { recursive: true, force: true });
+    mkdirSync(join(stageDir, "node_modules"), { recursive: true });
+    cpSync(join(repoRoot, "examples", c.dir), stageDir, { recursive: true });
+    cpSync(join(repoRoot, "examples", "fixtures", c.mockPkg), join(stageDir, "node_modules", c.mockPkg), { recursive: true });
+    before = join("generated", "dts-fixtures", c.dir, "before.ts");
+    after = join("generated", "dts-fixtures", c.dir, "after.ts");
+  }
   const cliArgs = [
     before,
     after,
