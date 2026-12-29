@@ -2,11 +2,12 @@
 // and mutable stateful classes) into plain module-scope TypeScript functions and
 // state records so reproof can prove class-elimination refactors (e.g. class ->
 // module-scope functions / state transitions) directly in Lean.
-import { dirname, resolve } from "node:path";
+import { dirname, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import {
   collectModuleTypes,
   CrossFileTypeLoader,
+  isRelativeSpecifier,
   type ModuleTypeEnv,
   type VirtualFileReader,
 } from "./resolve-types.js";
@@ -28,6 +29,7 @@ interface FieldInfo {
   sf: ts.SourceFile;
   definingDepth: number;
   baseTypeParamNames?: ReadonlySet<string>;
+  baseTypeSubst?: ReadonlyMap<string, { node: ts.TypeNode; sf: ts.SourceFile }>;
 }
 
 interface MethodInfo {
@@ -47,6 +49,8 @@ interface MethodInfo {
   sf: ts.SourceFile;
   definingDepth: number;
   baseTypeParamNames?: ReadonlySet<string>;
+  baseTypeSubst?: ReadonlyMap<string, { node: ts.TypeNode; sf: ts.SourceFile }>;
+  extraNodeRewrites?: ReadonlyMap<ts.Node, string>;
 }
 
 interface ClassInfo {
@@ -181,7 +185,11 @@ function rewriteMethodBody(
   const ctorFieldArgs = cls.fields.map((f) => fieldVar(f.name)).join(", ");
   let tmpCounter = 0;
 
+  const extraRewrites = method.extraNodeRewrites;
+
   const rewriteExpr = (node: ts.Node): string => {
+    const directRewrite = extraRewrites?.get(node);
+    if (directRewrite !== undefined) return directRewrite;
     // ClassName.staticMethod(args) or this.staticMethod(args) inside static method
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
       const recv = node.expression.expression;
@@ -243,22 +251,25 @@ function rewriteMethodBody(
       if (!stmt.expression) return "return;";
       return `return ${rewriteExpr(stmt.expression)};`;
     }
-    // Statement-level call to another mutating void method: `this.other(a);`
-    if (
-      cls.isStateful &&
-      ts.isExpressionStatement(stmt) &&
-      ts.isCallExpression(stmt.expression) &&
-      ts.isPropertyAccessExpression(stmt.expression.expression) &&
-      stmt.expression.expression.expression.kind === ts.SyntaxKind.ThisKeyword
-    ) {
-      const mName = stmt.expression.expression.name.text;
-      const target = cls.methods.get(mName);
-      if (target && target.mutates && target.isVoid) {
-        const argList = stmt.expression.arguments.map((a) => rewriteExpr(a)).join(", ");
-        const allArgs = argList ? `${statePackExpr}, ${argList}` : statePackExpr;
-        const tmp = `__st${++tmpCounter}`;
-        const assigns = cls.fields.map((f) => `${fieldVar(f.name)} = ${tmp}.${f.name};`).join(" ");
-        return `{ const ${tmp} = ${cls.name}__${mName}(${allArgs}); ${assigns} }`;
+    // Statement-level call to another mutating void method: `this.other(a);` or `await this.other(a);`
+    if (cls.isStateful && ts.isExpressionStatement(stmt)) {
+      const awaited = ts.isAwaitExpression(stmt.expression);
+      const callExpr = awaited ? stmt.expression.expression : stmt.expression;
+      if (
+        ts.isCallExpression(callExpr) &&
+        ts.isPropertyAccessExpression(callExpr.expression) &&
+        callExpr.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        const mName = memberNameText(callExpr.expression.name);
+        const target = mName ? cls.methods.get(mName) : undefined;
+        if (target && mName && target.mutates && target.isVoid) {
+          const argList = callExpr.arguments.map((a) => rewriteExpr(a)).join(", ");
+          const allArgs = argList ? `${statePackExpr}, ${argList}` : statePackExpr;
+          const tmp = `__st${++tmpCounter}`;
+          const assigns = cls.fields.map((f) => `${fieldVar(f.name)} = ${tmp}.${f.name};`).join(" ");
+          const awaitKw = awaited ? "await " : "";
+          return `{ const ${tmp} = ${awaitKw}${cls.name}__${mName}(${allArgs}); ${assigns} }`;
+        }
       }
     }
     if (ts.isBlock(stmt)) {
@@ -279,6 +290,11 @@ function rewriteMethodBody(
     const raw = sf.text.slice(start, end);
     const replacements: { from: number; to: number; text: string }[] = [];
     const visit = (child: ts.Node): void => {
+      const directRewrite = extraRewrites?.get(child);
+      if (directRewrite !== undefined) {
+        replacements.push({ from: child.getStart(sf) - start, to: child.getEnd() - start, text: directRewrite });
+        return;
+      }
       if (ts.isCallExpression(child) && ts.isPropertyAccessExpression(child.expression)) {
         const recv = child.expression.expression;
         const mName = memberNameText(child.expression.name);
@@ -649,12 +665,6 @@ export function desugarClasses(
   const rootDir = dirname(resolve(fileName));
   const rootTypeEnv = collectModuleTypes(sf, rootDir);
   const typeLoader = new CrossFileTypeLoader([rootDir, ...(opts?.resolveDirs ?? [])], opts?.readFile);
-  const rootScopeTypes = new Set<string>([
-    ...rootTypeEnv.typeAliases.keys(),
-    ...rootTypeEnv.interfaces.keys(),
-    ...rootTypeEnv.classes.keys(),
-    ...rootTypeEnv.importedFrom.keys(),
-  ]);
   const BUILTIN_TYPE_NAMES = new Set([
     "Array", "ReadonlyArray", "Record", "Partial", "Required", "Readonly", "Pick", "Omit",
     "NonNullable", "Exclude", "Extract", "ReturnType", "Parameters", "Awaited", "InstanceType",
@@ -667,8 +677,669 @@ export function desugarClasses(
     "SyntaxError", "Promise", "BigInt", "undefined", "NaN", "Infinity", "isNaN", "isFinite",
     "Map", "Set", "WeakMap", "WeakSet", "Symbol", "JSON", "RegExp", "Date", "Buffer", "Uint8Array",
     "ArrayBuffer", "URL", "isPromise",
+    "clearTimeout", "setTimeout", "clearInterval", "setInterval",
+    "process", "console", "queueMicrotask",
   ]);
   const isDeclFilePath = (p: string): boolean => /\.d\.[cm]?ts$/i.test(p);
+
+  const hasNewOfClass = (root: ts.Node, className: string): boolean => {
+    let found = false;
+    const walk = (n: ts.Node): void => {
+      if (found) return;
+      if (ts.isNewExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === className) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(root);
+    return found;
+  };
+
+  type BaseBinding =
+    | { kind: "import"; importKind: "named" | "default" | "namespace"; spec: string; exportedName?: string; isTypeOnly: boolean }
+    | { kind: "exported-type"; exportedName: string }
+    | { kind: "exported-value"; exportedName: string; isDefault?: boolean }
+    | { kind: "pure-local-const"; initText: string }
+    | { kind: "mutable-binding" }
+    | { kind: "non-exported" };
+
+  interface SynthesizedBaseDecl {
+    alias: string;
+    kind: "import" | "const";
+    importKind?: "named" | "default" | "namespace";
+    spec?: string;
+    exportedName?: string;
+    isTypeOnly?: boolean;
+    initText?: string;
+  }
+
+  const baseBindingsCache = new Map<string, Map<string, BaseBinding>>();
+  const baseAliasByKey = new Map<string, SynthesizedBaseDecl>();
+  const synthesizedBaseDecls: SynthesizedBaseDecl[] = [];
+  const usedBaseAliases = new Set<string>();
+  let baseAliasCounter = 0;
+
+  const isPurePrimitiveConstExpr = (expr: ts.Expression): boolean => {
+    if (
+      ts.isNumericLiteral(expr) ||
+      ts.isStringLiteral(expr) ||
+      ts.isNoSubstitutionTemplateLiteral(expr) ||
+      ts.isBigIntLiteral(expr)
+    ) {
+      return true;
+    }
+    if (ts.isRegularExpressionLiteral(expr)) {
+      // Reject stateful regex flags (`/g`, `/y`) because `lastIndex` mutates across calls.
+      const lastSlash = expr.text.lastIndexOf("/");
+      const flags = lastSlash >= 0 ? expr.text.slice(lastSlash + 1) : "";
+      return !flags.includes("g") && !flags.includes("y");
+    }
+    if (
+      expr.kind === ts.SyntaxKind.TrueKeyword ||
+      expr.kind === ts.SyntaxKind.FalseKeyword ||
+      expr.kind === ts.SyntaxKind.NullKeyword ||
+      (ts.isIdentifier(expr) && expr.text === "undefined")
+    ) {
+      return true;
+    }
+    if (ts.isParenthesizedExpression(expr)) return isPurePrimitiveConstExpr(expr.expression);
+    if (ts.isPrefixUnaryExpression(expr)) {
+      return (
+        (expr.operator === ts.SyntaxKind.MinusToken ||
+          expr.operator === ts.SyntaxKind.PlusToken ||
+          expr.operator === ts.SyntaxKind.TildeToken ||
+          expr.operator === ts.SyntaxKind.ExclamationToken) &&
+        isPurePrimitiveConstExpr(expr.operand)
+      );
+    }
+    if (ts.isBinaryExpression(expr)) {
+      const op = expr.operatorToken.kind;
+      const pureOp =
+        op === ts.SyntaxKind.PlusToken ||
+        op === ts.SyntaxKind.MinusToken ||
+        op === ts.SyntaxKind.AsteriskToken ||
+        op === ts.SyntaxKind.SlashToken ||
+        op === ts.SyntaxKind.PercentToken ||
+        op === ts.SyntaxKind.AsteriskAsteriskToken ||
+        op === ts.SyntaxKind.LessThanLessThanToken ||
+        op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+        op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken ||
+        op === ts.SyntaxKind.BarToken ||
+        op === ts.SyntaxKind.AmpersandToken ||
+        op === ts.SyntaxKind.CaretToken;
+      return pureOp && isPurePrimitiveConstExpr(expr.left) && isPurePrimitiveConstExpr(expr.right);
+    }
+    return false;
+  };
+
+  const isPureConstSetInit = (expr: ts.Expression): boolean => {
+    if (!ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression) || expr.expression.text !== "Set") {
+      return false;
+    }
+    const args = expr.arguments ?? [];
+    if (args.length === 0) return true;
+    if (args.length !== 1 || !ts.isArrayLiteralExpression(args[0]!)) return false;
+    return args[0]!.elements.every((el) => !ts.isSpreadElement(el) && isPurePrimitiveConstExpr(el));
+  };
+
+  const isReadOnlySetUsageInFile = (name: string, declIdent: ts.Identifier, baseSf: ts.SourceFile): boolean => {
+    let ok = true;
+    const walk = (n: ts.Node): void => {
+      if (!ok) return;
+      if (ts.isIdentifier(n) && n !== declIdent && n.text === name) {
+        const p = n.parent;
+        if (!p) { ok = false; return; }
+        // Ignore non-reference property/decl positions.
+        if (
+          (ts.isPropertyAccessExpression(p) && p.name === n) ||
+          (ts.isPropertyAssignment(p) && p.name === n) ||
+          (ts.isPropertyDeclaration(p) && p.name === n) ||
+          (ts.isMethodDeclaration(p) && p.name === n) ||
+          (ts.isVariableDeclaration(p) && p.name === n) ||
+          (ts.isParameter(p) && p.name === n)
+        ) {
+          return;
+        }
+        if (ts.isPropertyAccessExpression(p) && p.expression === n) {
+          const prop = p.name.text;
+          if (prop === "has" && p.parent && ts.isCallExpression(p.parent) && p.parent.expression === p) return;
+          if (
+            prop === "size" &&
+            !(p.parent && ts.isBinaryExpression(p.parent) && p.parent.left === p) &&
+            !(p.parent && (ts.isPrefixUnaryExpression(p.parent) || ts.isPostfixUnaryExpression(p.parent)))
+          ) {
+            return;
+          }
+        }
+        ok = false;
+        return;
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(baseSf);
+    return ok;
+  };
+
+  const getBaseBindings = (baseSf: ts.SourceFile): Map<string, BaseBinding> => {
+    const cached = baseBindingsCache.get(baseSf.fileName);
+    if (cached) return cached;
+    const map = new Map<string, BaseBinding>();
+    for (const s of baseSf.statements) {
+      if (ts.isImportDeclaration(s)) {
+        const spec = ts.isStringLiteral(s.moduleSpecifier) ? s.moduleSpecifier.text : "";
+        const clause = s.importClause;
+        if (!spec || !clause) continue;
+        if (clause.name) {
+          map.set(clause.name.text, {
+            kind: "import",
+            importKind: "default",
+            spec,
+            isTypeOnly: Boolean(clause.isTypeOnly),
+          });
+        }
+        if (clause.namedBindings) {
+          if (ts.isNamespaceImport(clause.namedBindings)) {
+            map.set(clause.namedBindings.name.text, {
+              kind: "import",
+              importKind: "namespace",
+              spec,
+              isTypeOnly: Boolean(clause.isTypeOnly),
+            });
+          } else if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              const local = el.name.text;
+              const exportedName = el.propertyName ? el.propertyName.text : local;
+              map.set(local, {
+                kind: "import",
+                importKind: "named",
+                spec,
+                exportedName,
+                isTypeOnly: Boolean(clause.isTypeOnly || el.isTypeOnly),
+              });
+            }
+          }
+        }
+      } else if (ts.isVariableStatement(s)) {
+        const isExp = hasModifier(s, ts.SyntaxKind.ExportKeyword);
+        const isConst = Boolean(s.declarationList.flags & ts.NodeFlags.Const);
+        for (const decl of s.declarationList.declarations) {
+          const names = new Set<string>();
+          collectBoundNames(decl.name, names);
+          if (!isConst) {
+            for (const n of names) map.set(n, { kind: "mutable-binding" });
+          } else if (isExp && ts.isIdentifier(decl.name)) {
+            map.set(decl.name.text, { kind: "exported-value", exportedName: decl.name.text });
+          } else if (
+            ts.isIdentifier(decl.name) &&
+            decl.initializer &&
+            (isPurePrimitiveConstExpr(decl.initializer) ||
+              (isPureConstSetInit(decl.initializer) && isReadOnlySetUsageInFile(decl.name.text, decl.name, baseSf)))
+          ) {
+            map.set(decl.name.text, { kind: "pure-local-const", initText: decl.initializer.getText(baseSf) });
+          } else {
+            for (const n of names) map.set(n, { kind: "non-exported" });
+          }
+        }
+      } else if (
+        (ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s) || ts.isEnumDeclaration(s)) &&
+        s.name
+      ) {
+        if (hasModifier(s, ts.SyntaxKind.ExportKeyword)) {
+          map.set(s.name.text, {
+            kind: "exported-value",
+            exportedName: s.name.text,
+            isDefault: hasModifier(s, ts.SyntaxKind.DefaultKeyword),
+          });
+        } else {
+          map.set(s.name.text, { kind: "non-exported" });
+        }
+      } else if (ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)) {
+        if (hasModifier(s, ts.SyntaxKind.ExportKeyword)) {
+          map.set(s.name.text, { kind: "exported-type", exportedName: s.name.text });
+        } else {
+          map.set(s.name.text, { kind: "non-exported" });
+        }
+      }
+    }
+    baseBindingsCache.set(baseSf.fileName, map);
+    return map;
+  };
+
+  const reResolveModuleSpec = (fromDir: string, spec: string): string => {
+    if (!isRelativeSpecifier(spec)) return spec;
+    const absTarget = resolve(fromDir, spec);
+    let rel = relative(rootDir, absTarget).split(sep).join("/");
+    if (!rel.startsWith(".")) rel = `./${rel}`;
+    return rel;
+  };
+
+  const specToBaseFile = (baseFilePath: string): string => {
+    const absBase = resolve(baseFilePath).replace(/\.[cm]?tsx?$/i, "");
+    let rel = relative(rootDir, absBase).split(sep).join("/");
+    if (!rel.startsWith(".")) rel = `./${rel}`;
+    return rel;
+  };
+
+  const freshBaseAlias = (origName: string): string => {
+    for (;;) {
+      const cand = `__reproof_base_${++baseAliasCounter}_${origName}`;
+      if (!usedBaseAliases.has(cand) && !sf.text.includes(cand)) {
+        usedBaseAliases.add(cand);
+        return cand;
+      }
+    }
+  };
+
+  const resolveBaseSymbol = (
+    baseSf: ts.SourceFile,
+    origName: string,
+    usage: "value" | "type",
+    failNode: ts.Node,
+    ownerLabel: string,
+  ): string => {
+    const binding = getBaseBindings(baseSf).get(origName);
+    if (!binding) {
+      fail(
+        failNode,
+        usage === "value"
+          ? `inherited ${ownerLabel} from '${baseSf.fileName}' references non-local symbol '${origName}'`
+          : `inherited ${ownerLabel} from '${baseSf.fileName}' references type '${origName}' not in scope`,
+      );
+    }
+    if (binding.kind === "mutable-binding") {
+      fail(
+        failNode,
+        `inherited ${ownerLabel} from '${baseSf.fileName}' references mutable base-module binding '${origName}'`,
+      );
+    }
+    if (binding.kind === "non-exported") {
+      fail(
+        failNode,
+        `inherited ${ownerLabel} from '${baseSf.fileName}' references non-exported base-module symbol '${origName}'`,
+      );
+    }
+    if (usage === "value") {
+      if (binding.kind === "exported-type" || (binding.kind === "import" && binding.isTypeOnly)) {
+        fail(
+          failNode,
+          `inherited ${ownerLabel} from '${baseSf.fileName}' references type-only symbol '${origName}' in value position`,
+        );
+      }
+    } else if (binding.kind === "pure-local-const") {
+      fail(
+        failNode,
+        `inherited ${ownerLabel} from '${baseSf.fileName}' references value-only constant '${origName}' in type position`,
+      );
+    }
+    const key = `${baseSf.fileName}::${origName}`;
+    const existing = baseAliasByKey.get(key);
+    if (existing) {
+      if (usage === "value" && existing.isTypeOnly) existing.isTypeOnly = false;
+      return existing.alias;
+    }
+    const alias = freshBaseAlias(origName);
+    let synth: SynthesizedBaseDecl;
+    if (binding.kind === "import") {
+      synth = {
+        alias,
+        kind: "import",
+        importKind: binding.importKind,
+        spec: reResolveModuleSpec(dirname(resolve(baseSf.fileName)), binding.spec),
+        exportedName: binding.exportedName,
+        isTypeOnly: usage === "type" || binding.isTypeOnly,
+      };
+    } else if (binding.kind === "exported-type" || binding.kind === "exported-value") {
+      synth = {
+        alias,
+        kind: "import",
+        importKind: binding.kind === "exported-value" && binding.isDefault ? "default" : "named",
+        spec: specToBaseFile(baseSf.fileName),
+        exportedName: binding.exportedName,
+        isTypeOnly: usage === "type" || binding.kind === "exported-type",
+      };
+    } else {
+      synth = {
+        alias,
+        kind: "const",
+        initText: binding.initText,
+      };
+    }
+    baseAliasByKey.set(key, synth);
+    synthesizedBaseDecls.push(synth);
+    return alias;
+  };
+
+  const applySpanReplacements = (
+    raw: string,
+    reps: Array<{ from: number; to: number; text: string }>,
+  ): string => {
+    if (reps.length === 0) return raw;
+    reps.sort((a, b) => a.from - b.from);
+    let out = "";
+    let cursor = 0;
+    for (const r of reps) {
+      if (r.from < cursor) continue;
+      out += raw.slice(cursor, r.from) + r.text;
+      cursor = r.to;
+    }
+    return out + raw.slice(cursor);
+  };
+
+  const needsTypeParens = (node: ts.TypeNode): boolean =>
+    ts.isUnionTypeNode(node) ||
+    ts.isIntersectionTypeNode(node) ||
+    ts.isFunctionTypeNode(node) ||
+    ts.isConstructorTypeNode(node) ||
+    ts.isConditionalTypeNode(node);
+
+  const rewriteTypeNodeWithBase = (
+    typeNode: ts.Node,
+    ownerSf: ts.SourceFile,
+    allowedTypeParams: ReadonlySet<string>,
+    baseTypeSubst: ReadonlyMap<string, { node: ts.TypeNode; sf: ts.SourceFile }> | undefined,
+    failNode: ts.Node,
+    ownerLabel: string,
+  ): string => {
+    const ownerBaseBindings = ownerSf !== sf ? getBaseBindings(ownerSf) : undefined;
+    const start = typeNode.getStart(ownerSf);
+    const raw = ownerSf.text.slice(start, typeNode.getEnd());
+    const reps: Array<{ from: number; to: number; text: string }> = [];
+    const walk = (n: ts.Node, typeBound: ReadonlySet<string>): void => {
+      if (ts.isFunctionTypeNode(n) || ts.isConstructorTypeNode(n) || ts.isMethodSignature(n)) {
+        const nextBound = n.typeParameters?.length
+          ? new Set([...typeBound, ...n.typeParameters.map((tp) => tp.name.text)])
+          : typeBound;
+        ts.forEachChild(n, (c) => walk(c, nextBound));
+        return;
+      }
+      if (ts.isMappedTypeNode(n)) {
+        const nextBound = new Set([...typeBound, n.typeParameter.name.text]);
+        ts.forEachChild(n, (c) => walk(c, nextBound));
+        return;
+      }
+      if (ts.isConditionalTypeNode(n)) {
+        const inferred = new Set<string>(typeBound);
+        const scanInfer = (x: ts.Node): void => {
+          if (ts.isInferTypeNode(x)) inferred.add(x.typeParameter.name.text);
+          ts.forEachChild(x, scanInfer);
+        };
+        scanInfer(n.extendsType);
+        walk(n.checkType, typeBound);
+        walk(n.extendsType, typeBound);
+        walk(n.trueType, inferred);
+        walk(n.falseType, typeBound);
+        return;
+      }
+      if (ts.isTypeReferenceNode(n)) {
+        let base: ts.EntityName = n.typeName;
+        while (ts.isQualifiedName(base)) base = base.left;
+        const tName = base.text;
+        if (!typeBound.has(tName)) {
+          const subst = baseTypeSubst?.get(tName);
+          if (subst) {
+            const rawSubst = rewriteTypeNodeWithBase(
+              subst.node,
+              subst.sf,
+              new Set(),
+              undefined,
+              failNode,
+              ownerLabel,
+            );
+            const substText = needsTypeParens(subst.node) ? `(${rawSubst})` : rawSubst;
+            reps.push({ from: base.getStart(ownerSf) - start, to: base.getEnd() - start, text: substText });
+          } else if (ownerSf !== sf && (!BUILTIN_TYPE_NAMES.has(tName) || ownerBaseBindings?.has(tName))) {
+            const alias = resolveBaseSymbol(ownerSf, tName, "type", failNode, ownerLabel);
+            reps.push({ from: base.getStart(ownerSf) - start, to: base.getEnd() - start, text: alias });
+          }
+        }
+        if (n.typeArguments) {
+          for (const arg of n.typeArguments) walk(arg, typeBound);
+        }
+        return;
+      }
+      if (ts.isTypeQueryNode(n) && ownerSf !== sf) {
+        let base: ts.EntityName = n.exprName;
+        while (ts.isQualifiedName(base)) base = base.left;
+        const vName = base.text;
+        if (!BUILTIN_VALUE_NAMES.has(vName) || ownerBaseBindings?.has(vName)) {
+          const alias = resolveBaseSymbol(ownerSf, vName, "value", failNode, ownerLabel);
+          reps.push({ from: base.getStart(ownerSf) - start, to: base.getEnd() - start, text: alias });
+        }
+        return;
+      }
+      ts.forEachChild(n, (c) => walk(c, typeBound));
+    };
+    walk(typeNode, allowedTypeParams);
+    return applySpanReplacements(raw, reps);
+  };
+
+  const collectCrossFileExprRewrites = (
+    root: ts.Node,
+    ownerSf: ts.SourceFile,
+    initialBound: ReadonlySet<string>,
+    initialTypeBound: ReadonlySet<string>,
+    baseTypeSubst: ReadonlyMap<string, { node: ts.TypeNode; sf: ts.SourceFile }> | undefined,
+    failNode: ts.Node,
+    ownerLabel: string,
+    outMap: Map<ts.Node, string>,
+  ): void => {
+    const rewriteCrossFile = ownerSf !== sf;
+    const ownerBaseBindings = rewriteCrossFile ? getBaseBindings(ownerSf) : undefined;
+    const isNonRefIdent = (n: ts.Identifier): boolean => {
+      const p = n.parent;
+      if (!p) return false;
+      if (ts.isPropertyAccessExpression(p) && p.name === n) return true;
+      if (ts.isPropertyAssignment(p) && p.name === n) return true;
+      if (ts.isPropertySignature(p) && p.name === n) return true;
+      if (ts.isMethodSignature(p) && p.name === n) return true;
+      if (ts.isMethodDeclaration(p) && p.name === n) return true;
+      if (ts.isGetAccessorDeclaration(p) && p.name === n) return true;
+      if (ts.isSetAccessorDeclaration(p) && p.name === n) return true;
+      if (ts.isPropertyDeclaration(p) && p.name === n) return true;
+      if (ts.isVariableDeclaration(p) && p.name === n) return true;
+      if (ts.isParameter(p) && p.name === n) return true;
+      if ((ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p)) && p.name === n) return true;
+      if ((ts.isClassDeclaration(p) || ts.isClassExpression(p)) && p.name === n) return true;
+      if ((ts.isInterfaceDeclaration(p) || ts.isTypeAliasDeclaration(p)) && p.name === n) return true;
+      if ((ts.isEnumDeclaration(p) || ts.isEnumMember(p)) && p.name === n) return true;
+      if ((ts.isTypeParameterDeclaration(p) || ts.isModuleDeclaration(p)) && p.name === n) return true;
+      if (ts.isBindingElement(p) && (p.propertyName === n || p.name === n)) return true;
+      if (ts.isLabeledStatement(p) && p.label === n) return true;
+      if ((ts.isBreakStatement(p) || ts.isContinueStatement(p)) && p.label === n) return true;
+      return false;
+    };
+
+    const collectBlockBound = (
+      stmts: readonly ts.Statement[],
+      valOut: Set<string>,
+      typeOut: Set<string>,
+    ): void => {
+      for (const s of stmts) {
+        if (ts.isVariableStatement(s)) {
+          for (const d of s.declarationList.declarations) collectBoundNames(d.name, valOut);
+        } else if (ts.isFunctionDeclaration(s) && s.name) {
+          valOut.add(s.name.text);
+        } else if (ts.isClassDeclaration(s) && s.name) {
+          valOut.add(s.name.text);
+          typeOut.add(s.name.text);
+        } else if (ts.isEnumDeclaration(s)) {
+          valOut.add(s.name.text);
+          typeOut.add(s.name.text);
+        } else if (ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)) {
+          typeOut.add(s.name.text);
+        }
+      }
+    };
+
+    const collectHoistedVars = (fnBody: ts.Node, out: Set<string>): void => {
+      const scan = (n: ts.Node): void => {
+        if (n !== fnBody && ts.isFunctionLike(n)) return;
+        if (ts.isVariableStatement(n) && !(n.declarationList.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const))) {
+          for (const d of n.declarationList.declarations) collectBoundNames(d.name, out);
+        }
+        ts.forEachChild(n, scan);
+      };
+      scan(fnBody);
+    };
+
+    const walkType = (n: ts.Node, typeBound: ReadonlySet<string>): void => {
+      if (ts.isFunctionTypeNode(n) || ts.isConstructorTypeNode(n) || ts.isMethodSignature(n)) {
+        const nextBound = n.typeParameters?.length
+          ? new Set([...typeBound, ...n.typeParameters.map((tp) => tp.name.text)])
+          : typeBound;
+        ts.forEachChild(n, (c) => walkType(c, nextBound));
+        return;
+      }
+      if (ts.isMappedTypeNode(n)) {
+        const nextBound = new Set([...typeBound, n.typeParameter.name.text]);
+        ts.forEachChild(n, (c) => walkType(c, nextBound));
+        return;
+      }
+      if (ts.isConditionalTypeNode(n)) {
+        const inferred = new Set<string>(typeBound);
+        const scanInfer = (x: ts.Node): void => {
+          if (ts.isInferTypeNode(x)) inferred.add(x.typeParameter.name.text);
+          ts.forEachChild(x, scanInfer);
+        };
+        scanInfer(n.extendsType);
+        walkType(n.checkType, typeBound);
+        walkType(n.extendsType, typeBound);
+        walkType(n.trueType, inferred);
+        walkType(n.falseType, typeBound);
+        return;
+      }
+      if (ts.isTypeReferenceNode(n)) {
+        let base: ts.EntityName = n.typeName;
+        while (ts.isQualifiedName(base)) base = base.left;
+        const tName = base.text;
+        if (!typeBound.has(tName)) {
+          const subst = baseTypeSubst?.get(tName);
+          if (subst) {
+            const rawSubst = rewriteTypeNodeWithBase(
+              subst.node,
+              subst.sf,
+              new Set(),
+              undefined,
+              failNode,
+              ownerLabel,
+            );
+            outMap.set(base, needsTypeParens(subst.node) ? `(${rawSubst})` : rawSubst);
+          } else if (rewriteCrossFile && (!BUILTIN_TYPE_NAMES.has(tName) || ownerBaseBindings?.has(tName))) {
+            const alias = resolveBaseSymbol(ownerSf, tName, "type", failNode, ownerLabel);
+            outMap.set(base, alias);
+          }
+        }
+        if (n.typeArguments) {
+          for (const arg of n.typeArguments) walkType(arg, typeBound);
+        }
+        return;
+      }
+      if (ts.isTypeQueryNode(n) && rewriteCrossFile) {
+        let base: ts.EntityName = n.exprName;
+        while (ts.isQualifiedName(base)) base = base.left;
+        const vName = base.text;
+        if (!BUILTIN_VALUE_NAMES.has(vName) || ownerBaseBindings?.has(vName)) {
+          const alias = resolveBaseSymbol(ownerSf, vName, "value", failNode, ownerLabel);
+          outMap.set(base, alias);
+        }
+        return;
+      }
+      ts.forEachChild(n, (c) => walkType(c, typeBound));
+    };
+
+    const walk = (n: ts.Node, bound: ReadonlySet<string>, typeBound: ReadonlySet<string>): void => {
+      if (ts.isTypeNode(n)) {
+        walkType(n, typeBound);
+        return;
+      }
+      if (rewriteCrossFile && ts.isShorthandPropertyAssignment(n)) {
+        const id = n.name.text;
+        if (!bound.has(id) && (!BUILTIN_VALUE_NAMES.has(id) || ownerBaseBindings?.has(id))) {
+          const alias = resolveBaseSymbol(ownerSf, id, "value", failNode, ownerLabel);
+          outMap.set(n, `${id}: ${alias}`);
+        }
+        if (n.objectAssignmentInitializer) walk(n.objectAssignmentInitializer, bound, typeBound);
+        return;
+      }
+      if (rewriteCrossFile && ts.isIdentifier(n)) {
+        if (!bound.has(n.text) && (!BUILTIN_VALUE_NAMES.has(n.text) || ownerBaseBindings?.has(n.text)) && !isNonRefIdent(n)) {
+          const alias = resolveBaseSymbol(ownerSf, n.text, "value", failNode, ownerLabel);
+          outMap.set(n, alias);
+        }
+        return;
+      }
+      if (ts.isBlock(n)) {
+        const next = new Set(bound);
+        const nextTypes = new Set(typeBound);
+        collectBlockBound(n.statements, next, nextTypes);
+        for (const s of n.statements) walk(s, next, nextTypes);
+        return;
+      }
+      if (ts.isCaseBlock(n)) {
+        const next = new Set(bound);
+        const nextTypes = new Set(typeBound);
+        for (const clause of n.clauses) collectBlockBound(clause.statements, next, nextTypes);
+        ts.forEachChild(n, (c) => walk(c, next, nextTypes));
+        return;
+      }
+      if (ts.isForStatement(n) || ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+        const next = new Set(bound);
+        if (n.initializer && ts.isVariableDeclarationList(n.initializer)) {
+          for (const d of n.initializer.declarations) collectBoundNames(d.name, next);
+        }
+        ts.forEachChild(n, (c) => walk(c, next, typeBound));
+        return;
+      }
+      if (ts.isCatchClause(n)) {
+        const next = new Set(bound);
+        if (n.variableDeclaration) collectBoundNames(n.variableDeclaration.name, next);
+        ts.forEachChild(n, (c) => walk(c, next, typeBound));
+        return;
+      }
+      if (ts.isFunctionLike(n)) {
+        const next = new Set(bound);
+        const nextTypeBound = n.typeParameters?.length
+          ? new Set([...typeBound, ...n.typeParameters.map((tp) => tp.name.text)])
+          : typeBound;
+        if (
+          (ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) &&
+          n.name &&
+          ts.isIdentifier(n.name)
+        ) {
+          next.add(n.name.text);
+        }
+        for (const p of n.parameters) collectBoundNames(p.name, next);
+        if ("body" in n && n.body) collectHoistedVars(n.body, next);
+        ts.forEachChild(n, (c) => walk(c, next, nextTypeBound));
+        return;
+      }
+      ts.forEachChild(n, (c) => walk(c, bound, typeBound));
+    };
+
+    const startBound = new Set(initialBound);
+    collectHoistedVars(root, startBound);
+    walk(root, startBound, initialTypeBound);
+  };
+
+  const referencesTypeParam = (root: ts.Node, forbidden: ReadonlySet<string>, shadowed: ReadonlySet<string>): ts.Node | undefined => {
+    if (forbidden.size === 0) return undefined;
+    let hit: ts.Node | undefined;
+    const walk = (n: ts.Node): void => {
+      if (hit) return;
+      if (ts.isTypeReferenceNode(n)) {
+        let base: ts.EntityName = n.typeName;
+        while (ts.isQualifiedName(base)) base = base.left;
+        if (forbidden.has(base.text) && !shadowed.has(base.text)) {
+          hit = n;
+          return;
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(root);
+    return hit;
+  };
 
   const resolveBaseClassDecl = (
     baseName: string,
@@ -699,102 +1370,69 @@ export function desugarClasses(
 
   const resolveSuperclassChain = (
     clsStmt: ts.ClassDeclaration,
-  ): Array<{ cls: ts.ClassDeclaration; env: ModuleTypeEnv; depth: number }> => {
-    const chain: Array<{ cls: ts.ClassDeclaration; env: ModuleTypeEnv; depth: number }> = [];
+    subclassTypeParamNames: ReadonlySet<string>,
+  ): Array<{
+    cls: ts.ClassDeclaration;
+    env: ModuleTypeEnv;
+    depth: number;
+    unboundTypeParams: Set<string>;
+    typeSubst: Map<string, { node: ts.TypeNode; sf: ts.SourceFile }>;
+  }> => {
+    const chain: Array<{
+      cls: ts.ClassDeclaration;
+      env: ModuleTypeEnv;
+      depth: number;
+      unboundTypeParams: Set<string>;
+      typeSubst: Map<string, { node: ts.TypeNode; sf: ts.SourceFile }>;
+    }> = [];
     const visited = new Set<string>([`${rootTypeEnv.sf.fileName}:${clsStmt.name?.text ?? ""}`]);
     let curCls: ts.ClassDeclaration = clsStmt;
     let curEnv: ModuleTypeEnv = rootTypeEnv;
+    let curUnboundTps: ReadonlySet<string> = subclassTypeParamNames;
+    let curTypeSubst: ReadonlyMap<string, { node: ts.TypeNode; sf: ts.SourceFile }> = new Map();
     for (let depth = 1; depth <= 16; depth++) {
       const extClause = curCls.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
       if (!extClause || extClause.types.length !== 1) break;
-      const expr = extClause.types[0]!.expression;
+      const heritageType = extClause.types[0]!;
+      const expr = heritageType.expression;
       if (!ts.isIdentifier(expr)) break;
       const hit = resolveBaseClassDecl(expr.text, curEnv, visited);
       if (!hit) break;
-      chain.push({ cls: hit.cls, env: hit.env, depth });
+      const baseTps = hit.cls.typeParameters ?? [];
+      const passedArgs = heritageType.typeArguments ?? [];
+      const unboundTypeParams = new Set<string>();
+      const typeSubst = new Map<string, { node: ts.TypeNode; sf: ts.SourceFile }>();
+      for (let i = 0; i < baseTps.length; i++) {
+        const tp = baseTps[i]!;
+        const arg = passedArgs[i];
+        if (arg) {
+          if (curUnboundTps.size > 0 && referencesTypeParam(arg, curUnboundTps, new Set())) {
+            unboundTypeParams.add(tp.name.text);
+          } else if (ts.isTypeReferenceNode(arg) && ts.isIdentifier(arg.typeName) && curTypeSubst.has(arg.typeName.text) && !arg.typeArguments?.length) {
+            typeSubst.set(tp.name.text, curTypeSubst.get(arg.typeName.text)!);
+          } else if (curTypeSubst.size > 0 && referencesTypeParam(arg, new Set(curTypeSubst.keys()), new Set())) {
+            unboundTypeParams.add(tp.name.text);
+          } else {
+            typeSubst.set(tp.name.text, { node: arg, sf: curEnv.sf });
+          }
+        } else if (tp.default) {
+          const unresolved = new Set([...unboundTypeParams, ...baseTps.slice(i).map((x) => x.name.text)]);
+          if (referencesTypeParam(tp.default, unresolved, new Set())) {
+            unboundTypeParams.add(tp.name.text);
+          } else {
+            typeSubst.set(tp.name.text, { node: tp.default, sf: hit.env.sf });
+          }
+        } else {
+          unboundTypeParams.add(tp.name.text);
+        }
+      }
+      chain.push({ cls: hit.cls, env: hit.env, depth, unboundTypeParams, typeSubst });
       curCls = hit.cls;
       curEnv = hit.env;
+      curUnboundTps = unboundTypeParams;
+      curTypeSubst = typeSubst;
     }
     return chain;
-  };
-
-  const findCrossFileFreeValueIdent = (m: MethodInfo): string | undefined => {
-    const bound = new Set<string>();
-    const addBinding = (b: ts.BindingName): void => {
-      if (ts.isIdentifier(b)) bound.add(b.text);
-      else if (ts.isObjectBindingPattern(b)) {
-        for (const el of b.elements) addBinding(el.name);
-      } else if (ts.isArrayBindingPattern(b)) {
-        for (const el of b.elements) if (ts.isBindingElement(el)) addBinding(el.name);
-      }
-    };
-    for (const p of m.paramNodes) addBinding(p.name);
-    const collectLocals = (n: ts.Node): void => {
-      if (ts.isVariableDeclaration(n)) addBinding(n.name);
-      else if (ts.isParameter(n)) addBinding(n.name);
-      else if (ts.isFunctionDeclaration(n) && n.name) bound.add(n.name.text);
-      else if (ts.isCatchClause(n) && n.variableDeclaration) addBinding(n.variableDeclaration.name);
-      ts.forEachChild(n, collectLocals);
-    };
-    collectLocals(m.body);
-    let free: string | undefined;
-    const walk = (n: ts.Node): void => {
-      if (free) return;
-      if (ts.isTypeNode(n)) return;
-      if (ts.isIdentifier(n)) {
-        const p = n.parent;
-        if (
-          p &&
-          ((ts.isPropertyAccessExpression(p) && p.name === n) ||
-            (ts.isPropertyAssignment(p) && p.name === n) ||
-            (ts.isMethodDeclaration(p) && p.name === n) ||
-            (ts.isPropertyDeclaration(p) && p.name === n) ||
-            (ts.isLabeledStatement(p) && p.label === n) ||
-            (ts.isBreakOrContinueStatement(p) && p.label === n))
-        ) {
-          return;
-        }
-        if (!bound.has(n.text) && !BUILTIN_VALUE_NAMES.has(n.text)) {
-          free = n.text;
-          return;
-        }
-      }
-      ts.forEachChild(n, walk);
-    };
-    walk(m.body);
-    return free;
-  };
-
-  const findMissingTypeRef = (
-    root: ts.Node | undefined,
-    allowedTypeParams: ReadonlySet<string>,
-    ownerEnv?: ModuleTypeEnv,
-  ): string | undefined => {
-    if (!root) return undefined;
-    let missing: string | undefined;
-    const isLocallyDeclaredIn = (env: ModuleTypeEnv, name: string): boolean =>
-      env.typeAliases.has(name) || env.interfaces.has(name) || env.classes.has(name);
-    const walk = (n: ts.Node): void => {
-      if (missing) return;
-      if (ts.isTypeReferenceNode(n)) {
-        let base: ts.EntityName = n.typeName;
-        while (ts.isQualifiedName(base)) base = base.left;
-        const tName = base.text;
-        if (!allowedTypeParams.has(tName) && !BUILTIN_TYPE_NAMES.has(tName)) {
-          if (!rootScopeTypes.has(tName)) {
-            missing = tName;
-            return;
-          }
-          if (ownerEnv && ownerEnv !== rootTypeEnv && isLocallyDeclaredIn(ownerEnv, tName) && isLocallyDeclaredIn(rootTypeEnv, tName)) {
-            missing = tName;
-            return;
-          }
-        }
-      }
-      ts.forEachChild(n, walk);
-    };
-    walk(root);
-    return missing;
   };
 
   const classes = new Map<string, ClassInfo>();
@@ -893,25 +1531,6 @@ export function desugarClasses(
       text: `<${tps.map((tp) => tp.getText(sf)).join(", ")}>`,
       names: new Set(tps.map((tp) => tp.name.text)),
     };
-  };
-
-  const referencesTypeParam = (root: ts.Node, forbidden: ReadonlySet<string>, shadowed: ReadonlySet<string>): ts.Node | undefined => {
-    if (forbidden.size === 0) return undefined;
-    let hit: ts.Node | undefined;
-    const walk = (n: ts.Node): void => {
-      if (hit) return;
-      if (ts.isTypeReferenceNode(n)) {
-        let base: ts.EntityName = n.typeName;
-        while (ts.isQualifiedName(base)) base = base.left;
-        if (forbidden.has(base.text) && !shadowed.has(base.text)) {
-          hit = n;
-          return;
-        }
-      }
-      ts.forEachChild(n, walk);
-    };
-    walk(root);
-    return hit;
   };
 
   for (const stmt of sf.statements) {
@@ -1114,36 +1733,56 @@ export function desugarClasses(
       }
     }
 
-    if (isolatedMode) {
-      // Sound isolated method desugaring for `class extends` / generic classes:
-      // resolves single-level or finite-chain non-overridden base-class fields,
-      // methods, and getters when the base class is resolvable (same-file or
-      // cross-file), while strictly rejecting `super`, dynamic dispatch into
-      // overridden subclass members, unresolvable external bases, escaping
-      // `this`, cross-file free symbol capture, and class-level type params.
+    const directTarget =
+      !isolatedMode && entryName.startsWith(`${clsName}__`) && !hasNewOfClass(sf, clsName)
+        ? entryName.slice(clsName.length + 2)
+        : undefined;
+    const useDirectProjection =
+      Boolean(directTarget) &&
+      (methods.has(directTarget!) || getters.has(directTarget!) || staticMethods.has(directTarget!));
+
+    if (isolatedMode || useDirectProjection) {
+      // Sound isolated/projected method desugaring:
+      // - For `class extends` / generic classes: resolves single-level or finite-chain
+      //   non-overridden base-class fields, methods, and getters (propagating base-file
+      //   value & type imports hygienically while strictly rejecting `super`, dynamic
+      //   dispatch into overridden subclass members, unresolvable external bases, mutable
+      //   base `let`/`var` bindings, escaping `this`, and uninstantiated class type params).
+      // - For non-`extends` directly-targeted `Cls__method` (when `new Cls(...)` is absent):
+      //   projects `__self` down to only fields transitively touched along the `this.*`
+      //   call graph while preserving field names in `__self` and rejecting escaping `this`.
+      const projectionTarget = isolatedMode ? isolatedTarget! : directTarget!;
+
       const ownFieldMap = new Map(allProps.map((f) => [f.name, f]));
       const memberMinDepth = new Map<string, number>();
       const setterNames = new Set<string>();
-      const sfToEnv = new Map<ts.SourceFile, ModuleTypeEnv>([[sf, rootTypeEnv]]);
+      const callableOrAccessorNames = new Set<string>();
       for (const f of allProps) memberMinDepth.set(f.name, 0);
-      for (const mName of methods.keys()) memberMinDepth.set(mName, 0);
-      for (const gName of getters.keys()) memberMinDepth.set(gName, 0);
+      for (const mName of methods.keys()) {
+        memberMinDepth.set(mName, 0);
+        callableOrAccessorNames.add(mName);
+      }
+      for (const gName of getters.keys()) {
+        memberMinDepth.set(gName, 0);
+        callableOrAccessorNames.add(gName);
+      }
       for (const member of stmt.members) {
         if (ts.isSetAccessorDeclaration(member) && !hasModifier(member, ts.SyntaxKind.StaticKeyword)) {
           const sName = memberNameText(member.name);
           if (sName) {
             setterNames.add(sName);
+            callableOrAccessorNames.add(sName);
             if (!memberMinDepth.has(sName)) memberMinDepth.set(sName, 0);
           }
         }
       }
 
       if (hasExtends) {
-        const superChain = resolveSuperclassChain(stmt);
-        for (const { cls: baseCls, env: baseEnv, depth } of superChain) {
+        const superChain = resolveSuperclassChain(stmt, classTypeParamNames);
+        for (const { cls: baseCls, env: baseEnv, depth, unboundTypeParams, typeSubst } of superChain) {
           const baseSf = baseEnv.sf;
-          sfToEnv.set(baseSf, baseEnv);
-          const baseTpNames = new Set((baseCls.typeParameters ?? []).map((tp) => tp.name.text));
+          const baseTpNames = unboundTypeParams.size > 0 ? unboundTypeParams : undefined;
+          const baseSubst = typeSubst.size > 0 ? typeSubst : undefined;
           const baseTypeParamsOf = (
             tps: ts.NodeArray<ts.TypeParameterDeclaration> | undefined,
           ): { text: string; names: Set<string> } => {
@@ -1170,7 +1809,8 @@ export function desugarClasses(
                   node: p,
                   sf: baseSf,
                   definingDepth: depth,
-                  baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+                  baseTypeParamNames: baseTpNames,
+                  baseTypeSubst: baseSubst,
                 };
                 allProps.push(field);
                 ownFieldMap.set(pName, field);
@@ -1184,6 +1824,7 @@ export function desugarClasses(
               if (!propName || memberMinDepth.has(propName)) continue;
               memberMinDepth.set(propName, depth);
               if (member.initializer && ts.isArrowFunction(member.initializer)) {
+                callableOrAccessorNames.add(propName);
                 const arrow = member.initializer;
                 const isVoid = arrow.type?.kind === ts.SyntaxKind.VoidKeyword;
                 const tp = baseTypeParamsOf(arrow.typeParameters);
@@ -1203,7 +1844,8 @@ export function desugarClasses(
                   node: member,
                   sf: baseSf,
                   definingDepth: depth,
-                  baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+                  baseTypeParamNames: baseTpNames,
+                  baseTypeSubst: baseSubst,
                 });
                 continue;
               }
@@ -1223,7 +1865,8 @@ export function desugarClasses(
                 node: member,
                 sf: baseSf,
                 definingDepth: depth,
-                baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+                baseTypeParamNames: baseTpNames,
+                baseTypeSubst: baseSubst,
               };
               allProps.push(field);
               ownFieldMap.set(propName, field);
@@ -1235,6 +1878,7 @@ export function desugarClasses(
               if (isStatic) {
                 if (staticMethods.has(mName)) continue;
               } else {
+                callableOrAccessorNames.add(mName);
                 if (memberMinDepth.has(mName)) continue;
                 memberMinDepth.set(mName, depth);
               }
@@ -1258,7 +1902,8 @@ export function desugarClasses(
                 node: member,
                 sf: baseSf,
                 definingDepth: depth,
-                baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+                baseTypeParamNames: baseTpNames,
+                baseTypeSubst: baseSubst,
               };
               if (isStatic) staticMethods.set(mName, info);
               else methods.set(mName, info);
@@ -1267,12 +1912,15 @@ export function desugarClasses(
               const sName = memberNameText(member.name);
               if (sName) {
                 setterNames.add(sName);
+                callableOrAccessorNames.add(sName);
                 if (!memberMinDepth.has(sName)) memberMinDepth.set(sName, depth);
               }
             } else if (ts.isGetAccessorDeclaration(member)) {
               if (hasModifier(member, ts.SyntaxKind.StaticKeyword) || ts.isPrivateIdentifier(member.name)) continue;
               const gName = memberNameText(member.name);
-              if (!gName || !member.body || memberMinDepth.has(gName)) continue;
+              if (!gName || !member.body) continue;
+              callableOrAccessorNames.add(gName);
+              if (memberMinDepth.has(gName)) continue;
               memberMinDepth.set(gName, depth);
               getters.set(gName, {
                 name: gName,
@@ -1290,7 +1938,8 @@ export function desugarClasses(
                 node: member,
                 sf: baseSf,
                 definingDepth: depth,
-                baseTypeParamNames: baseTpNames.size > 0 ? baseTpNames : undefined,
+                baseTypeParamNames: baseTpNames,
+                baseTypeSubst: baseSubst,
               });
             }
           }
@@ -1299,16 +1948,16 @@ export function desugarClasses(
 
       type MemberRef = { kind: "method" | "getter" | "static"; name: string };
       const startRef: MemberRef | undefined =
-        methods.has(isolatedTarget!)
-          ? { kind: "method", name: isolatedTarget! }
-          : getters.has(isolatedTarget!)
-            ? { kind: "getter", name: isolatedTarget! }
-            : staticMethods.has(isolatedTarget!)
-              ? { kind: "static", name: isolatedTarget! }
+        methods.has(projectionTarget)
+          ? { kind: "method", name: projectionTarget }
+          : getters.has(projectionTarget)
+            ? { kind: "getter", name: projectionTarget }
+            : staticMethods.has(projectionTarget)
+              ? { kind: "static", name: projectionTarget }
               : undefined;
       if (!startRef) {
         if (hasClassTypeParams) fail(stmt, "generic classes are not supported in the reproof subset");
-        fail(stmt, `method '${isolatedTarget}' is not declared directly on subclass '${clsName}'`);
+        fail(stmt, `method '${projectionTarget}' is not declared directly on subclass '${clsName}'`);
       }
 
       const reachableMethods = new Map<string, MethodInfo>();
@@ -1344,37 +1993,80 @@ export function desugarClasses(
             fail(stmt, `inherited member '${m.name}' on subclass '${clsName}' references generic base-class type parameter`);
           }
         }
-        if (m.sf !== sf) {
-          const ownerEnv = sfToEnv.get(m.sf);
-          const freeId = findCrossFileFreeValueIdent(m);
-          if (freeId) {
-            fail(
-              stmt,
-              `inherited member '${m.name}' from '${m.sf.fileName}' references non-local symbol '${freeId}'`,
-            );
+        if (m.sf !== sf || m.baseTypeSubst?.size) {
+          const ownerLabel = `member '${m.name}'`;
+          // Rewrite method type parameters (constraints / defaults).
+          const tpNodes =
+            ts.isMethodDeclaration(m.node)
+              ? m.node.typeParameters
+              : ts.isPropertyDeclaration(m.node) && m.node.initializer && ts.isArrowFunction(m.node.initializer)
+                ? m.node.initializer.typeParameters
+                : undefined;
+          if (tpNodes && tpNodes.length > 0) {
+            m.typeParamsText = `<${tpNodes
+              .map((tp) => rewriteTypeNodeWithBase(tp, m.sf, m.typeParamNames, m.baseTypeSubst, stmt, ownerLabel))
+              .join(", ")}>`;
           }
-          for (const p of m.paramNodes) {
-            const missingT = findMissingTypeRef(p.type, m.typeParamNames, ownerEnv);
-            if (missingT) {
-              fail(
-                stmt,
-                `inherited member '${m.name}' from '${m.sf.fileName}' references type '${missingT}' not in scope`,
-              );
+          // Rewrite parameter types and default value initializers.
+          if (m.paramNodes.length > 0) {
+            const paramBound = new Set<string>();
+            const rewrittenParams: string[] = [];
+            for (const p of m.paramNodes) {
+              const pStart = p.getStart(m.sf);
+              const pRaw = m.sf.text.slice(pStart, p.getEnd());
+              const pReps: Array<{ from: number; to: number; text: string }> = [];
+              if (p.type) {
+                const newType = rewriteTypeNodeWithBase(p.type, m.sf, m.typeParamNames, m.baseTypeSubst, stmt, ownerLabel);
+                if (newType !== p.type.getText(m.sf)) {
+                  pReps.push({ from: p.type.getStart(m.sf) - pStart, to: p.type.getEnd() - pStart, text: newType });
+                }
+              }
+              if (p.initializer && m.sf !== sf) {
+                const initMap = new Map<ts.Node, string>();
+                collectCrossFileExprRewrites(
+                  p.initializer,
+                  m.sf,
+                  paramBound,
+                  m.typeParamNames,
+                  m.baseTypeSubst,
+                  stmt,
+                  ownerLabel,
+                  initMap,
+                );
+                for (const [node, text] of initMap) {
+                  pReps.push({ from: node.getStart(m.sf) - pStart, to: node.getEnd() - pStart, text });
+                }
+              }
+              rewrittenParams.push(applySpanReplacements(pRaw, pReps));
+              collectBoundNames(p.name, paramBound);
             }
+            m.paramsText = rewrittenParams.join(", ");
           }
+          // Rewrite return type annotation.
           const retTypeNode =
             ts.isMethodDeclaration(m.node) || ts.isGetAccessorDeclaration(m.node)
               ? m.node.type
               : ts.isPropertyDeclaration(m.node) && m.node.initializer && ts.isArrowFunction(m.node.initializer)
                 ? m.node.initializer.type
                 : undefined;
-          const missingRet = findMissingTypeRef(retTypeNode, m.typeParamNames, ownerEnv);
-          if (missingRet) {
-            fail(
-              stmt,
-              `inherited member '${m.name}' from '${m.sf.fileName}' references type '${missingRet}' not in scope`,
-            );
+          if (retTypeNode) {
+            m.returnTypeText = rewriteTypeNodeWithBase(retTypeNode, m.sf, m.typeParamNames, m.baseTypeSubst, stmt, ownerLabel);
           }
+          // Rewrite free value identifiers and type references in the method/getter body.
+          const paramBound = new Set<string>();
+          for (const p of m.paramNodes) collectBoundNames(p.name, paramBound);
+          const bodyRewrites = new Map<ts.Node, string>();
+          collectCrossFileExprRewrites(
+            m.body,
+            m.sf,
+            paramBound,
+            m.typeParamNames,
+            m.baseTypeSubst,
+            stmt,
+            ownerLabel,
+            bodyRewrites,
+          );
+          if (bodyRewrites.size > 0) m.extraNodeRewrites = bodyRewrites;
         }
 
         const isMutatedTarget = (node: ts.Node): boolean => {
@@ -1406,33 +2098,47 @@ export function desugarClasses(
           if (n.kind === ts.SyntaxKind.SuperKeyword) {
             fail(errNode, "class 'extends' inheritance with 'super' is not supported in the reproof subset");
           }
-          if (n !== m.node && (ts.isFunctionExpression(n) || ts.isFunctionDeclaration(n))) {
+          if (
+            n !== m.node &&
+            (ts.isFunctionExpression(n) ||
+              ts.isFunctionDeclaration(n) ||
+              ts.isMethodDeclaration(n) ||
+              ts.isGetAccessorDeclaration(n) ||
+              ts.isSetAccessorDeclaration(n) ||
+              ts.isConstructorDeclaration(n))
+          ) {
             ts.forEachChild(n, (c) => inspect(c, true));
             return;
           }
           if (inNestedFn && n.kind === ts.SyntaxKind.ThisKeyword) {
-            fail(errNode, `method '${m.name}' on subclass '${clsName}' uses dynamic 'this' inside a nested function`);
+            fail(errNode, `method '${m.name}' on class '${clsName}' uses dynamic 'this' inside a nested function`);
           }
           if (ts.isPropertyAccessExpression(n) && n.expression.kind === ts.SyntaxKind.ThisKeyword) {
+            if (inNestedFn) {
+              fail(errNode, `method '${m.name}' on class '${clsName}' uses dynamic 'this' inside a nested function`);
+            }
             if (n.questionDotToken) {
-              fail(errNode, `method '${m.name}' on subclass '${clsName}' uses optional chaining on 'this'`);
+              fail(errNode, `method '${m.name}' on class '${clsName}' uses optional chaining on 'this'`);
             }
             const prop = memberNameText(n.name);
             if (!prop) {
-              fail(errNode, `method '${m.name}' on subclass '${clsName}' accesses computed member on 'this'`);
+              fail(errNode, `method '${m.name}' on class '${clsName}' accesses computed member on 'this'`);
             }
             if (ref.kind === "static") {
               if (staticMethods.has(prop)) {
                 refQueue.push({ kind: "static", name: prop });
                 return;
               }
-              fail(errNode, `static method '${m.name}' on subclass '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
+              fail(errNode, `static method '${m.name}' on class '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
             }
             // Soundness guard: reject dynamic dispatch where an inherited base method/getter
-            // accesses a member that is overridden or redeclared by a nearer subclass.
+            // accesses a method/getter/setter that is overridden or redeclared by a nearer subclass.
+            // Plain data-field redeclaration (`ownFieldMap` with no method/getter/setter anywhere
+            // in the chain) still refers to the single own property slot `__self.<prop>`.
             if (m.definingDepth > 0) {
               const targetDepth = memberMinDepth.get(prop);
-              if (targetDepth !== undefined && targetDepth < m.definingDepth) {
+              const isPlainDataFieldOnly = ownFieldMap.has(prop) && !callableOrAccessorNames.has(prop);
+              if (targetDepth !== undefined && targetDepth < m.definingDepth && !isPlainDataFieldOnly) {
                 fail(
                   errNode,
                   `inherited method '${m.name}' on subclass '${clsName}' dispatches dynamically to overridden member 'this.${prop}'`,
@@ -1440,7 +2146,7 @@ export function desugarClasses(
               }
             }
             if (setterNames.has(prop) && isMutatedTarget(n)) {
-              fail(errNode, `method '${m.name}' on subclass '${clsName}' assigns to setter 'this.${prop}'`);
+              fail(errNode, `method '${m.name}' on class '${clsName}' assigns to setter 'this.${prop}'`);
             }
             if (ownFieldMap.has(prop)) {
               usedFieldNames.add(prop);
@@ -1448,22 +2154,25 @@ export function desugarClasses(
             }
             if (methods.has(prop)) {
               if (isMutatedTarget(n)) {
-                fail(errNode, `method '${m.name}' on subclass '${clsName}' mutates method 'this.${prop}'`);
+                fail(errNode, `method '${m.name}' on class '${clsName}' mutates method 'this.${prop}'`);
+              }
+              if (!(n.parent && ts.isCallExpression(n.parent) && n.parent.expression === n)) {
+                fail(errNode, `method '${m.name}' on class '${clsName}' references unbound method 'this.${prop}'`);
               }
               refQueue.push({ kind: "method", name: prop });
               return;
             }
             if (getters.has(prop)) {
               if (isMutatedTarget(n)) {
-                fail(errNode, `method '${m.name}' on subclass '${clsName}' assigns to setter/getter 'this.${prop}'`);
+                fail(errNode, `method '${m.name}' on class '${clsName}' assigns to setter/getter 'this.${prop}'`);
               }
               refQueue.push({ kind: "getter", name: prop });
               return;
             }
-            fail(errNode, `method '${m.name}' on subclass '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
+            fail(errNode, `method '${m.name}' on class '${clsName}' accesses inherited or undeclared member 'this.${prop}'`);
           }
           if (n.kind === ts.SyntaxKind.ThisKeyword) {
-            fail(errNode, `method '${m.name}' on subclass '${clsName}' uses escaping or dynamically-indexed 'this'`);
+            fail(errNode, `method '${m.name}' on class '${clsName}' uses escaping or dynamically-indexed 'this'`);
           }
           if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === clsName) {
             const prop = memberNameText(n.name);
@@ -1488,13 +2197,21 @@ export function desugarClasses(
             fail(stmt, `inherited field '${f.name}' on subclass '${clsName}' references generic base-class type parameter`);
           }
         }
-        if (f.sf !== sf) {
-          const missingT = findMissingTypeRef(f.typeNode, new Set(), sfToEnv.get(f.sf));
-          if (missingT) {
-            fail(
-              stmt,
-              `inherited field '${f.name}' from '${f.sf.fileName}' references type '${missingT}' not in scope`,
-            );
+        if (f.sf !== sf || f.baseTypeSubst?.size) {
+          const ownerLabel = `field '${f.name}'`;
+          if (f.typeNode) {
+            f.typeText = rewriteTypeNodeWithBase(f.typeNode, f.sf, new Set(), f.baseTypeSubst, stmt, ownerLabel);
+          } else if (f.sf !== sf) {
+            const isArr = f.typeText.endsWith("[]");
+            const baseIdent = isArr ? f.typeText.slice(0, -2) : f.typeText;
+            const PRIMITIVES = new Set(["string", "number", "bigint", "boolean", "unknown", "any", "void", "never"]);
+            if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(baseIdent) && !PRIMITIVES.has(baseIdent) && !BUILTIN_TYPE_NAMES.has(baseIdent)) {
+              const subst = f.baseTypeSubst?.get(baseIdent);
+              const rewritten = subst
+                ? rewriteTypeNodeWithBase(subst.node, subst.sf, new Set(), undefined, stmt, ownerLabel)
+                : resolveBaseSymbol(f.sf, baseIdent, "type", stmt, ownerLabel);
+              f.typeText = isArr ? `${rewritten}[]` : rewritten;
+            }
           }
         }
       }
@@ -1519,6 +2236,8 @@ export function desugarClasses(
         }
       }
 
+      const emitAsStateful = usedFields.length > 0;
+
       classes.set(clsName, {
         name: clsName,
         node: stmt,
@@ -1531,8 +2250,8 @@ export function desugarClasses(
         staticMethods: reachableStatics,
         getters: reachableGetters,
         callGraph,
-        isStateful: usedFields.length > 0,
-        isolatedStateName: usedFields.length > 0 ? `${clsName}__${isolatedTarget!}__State` : "",
+        isStateful: emitAsStateful,
+        isolatedStateName: emitAsStateful ? `${clsName}__${projectionTarget}__State` : "",
       });
       continue;
     }
@@ -1583,6 +2302,25 @@ export function desugarClasses(
   }
 
   const outParts: string[] = [];
+  if (synthesizedBaseDecls.length > 0) {
+    const synthLines: string[] = [];
+    for (const d of synthesizedBaseDecls) {
+      if (d.kind === "const") {
+        synthLines.push(`const ${d.alias} = ${d.initText};`);
+      } else {
+        const typeKw = d.isTypeOnly ? "type " : "";
+        const specStr = JSON.stringify(d.spec);
+        if (d.importKind === "default") {
+          synthLines.push(`import ${typeKw}${d.alias} from ${specStr};`);
+        } else if (d.importKind === "namespace") {
+          synthLines.push(`import ${typeKw}* as ${d.alias} from ${specStr};`);
+        } else {
+          synthLines.push(`import ${typeKw}{ ${d.exportedName} as ${d.alias} } from ${specStr};`);
+        }
+      }
+    }
+    outParts.push(synthLines.join("\n"));
+  }
   for (const stmt of sf.statements) {
     if (ts.isClassDeclaration(stmt)) {
       if (!stmt.name || !classes.has(stmt.name.text)) continue;
@@ -1594,7 +2332,7 @@ export function desugarClasses(
         f.isOptional && !/\bundefined\b/.test(f.typeText) ? `${f.typeText} | undefined` : f.typeText;
       const stateTypeName = cls.isolatedStateName !== undefined ? cls.isolatedStateName : `${cls.name}__State`;
       if (cls.isolatedStateName !== undefined) {
-        if (cls.fields.length > 0) {
+        if (cls.isStateful && cls.fields.length > 0) {
           lines.push(`interface ${stateTypeName} { ${cls.fields.map((f) => `${f.name}${f.isOptional ? "?" : ""}: ${f.typeText};`).join(" ")} }`);
         }
       } else if (cls.fields.length > 0) {
@@ -1654,32 +2392,6 @@ export function desugarClasses(
         const asyncKw = m.isAsync ? "async " : "";
         const body = rewriteMethodBody(m.body, m.sf, cls, m);
         if (cls.isStateful) {
-          // For a directly-targeted non-mutating leaf method on a stateful class, project
-          // `__self` down to only the fields this method reads so unrelated class-wide
-          // field refactors do not trigger false signature refutations.
-          const isDirectNonMutatingLeaf =
-            cls.isolatedStateName === undefined &&
-            entryName === `${cls.name}__${m.name}` &&
-            !m.mutates &&
-            (cls.callGraph.get(m.name)?.size ?? 0) === 0 &&
-            !/\b__self\b/.test(body) &&
-            ![...cls.getters.keys()].some((g) => new RegExp(`\\b${cls.name}__${g}\\b`).test(body));
-          if (isDirectNonMutatingLeaf) {
-            const usedFields = cls.fields.filter((f) => new RegExp(`\\b${fieldVar(f.name)}\\b`).test(body));
-            if (usedFields.length < cls.fields.length) {
-              const retAnn = m.returnTypeText ? `: ${m.returnTypeText}` : "";
-              if (usedFields.length > 0) {
-                const leafState = `${cls.name}__${m.name}__State`;
-                lines.push(`interface ${leafState} { ${usedFields.map((f) => `${f.name}: ${f.typeText};`).join(" ")} }`);
-                const sigParams = m.paramsText ? `__self: ${leafState}, ${m.paramsText}` : `__self: ${leafState}`;
-                const unpack = usedFields.map((f) => `  const ${fieldVar(f.name)}: ${f.typeText} = __self.${f.name};`).join("\n");
-                lines.push(`${asyncKw}function ${cls.name}__${m.name}${m.typeParamsText}(${sigParams})${retAnn} {\n${unpack}\n${body}\n}`);
-              } else {
-                lines.push(`${asyncKw}function ${cls.name}__${m.name}${m.typeParamsText}(${m.paramsText})${retAnn} {\n${body}\n}`);
-              }
-              continue;
-            }
-          }
           const sigParams = m.paramsText ? `__self: ${stateTypeName}, ${m.paramsText}` : `__self: ${stateTypeName}`;
           const kw = m.mutates ? "let" : "const";
           const unpack = cls.fields.map((f) => `  ${kw} ${fieldVar(f.name)}: ${fieldTypeText(f)} = __self.${f.name};`).join("\n");
