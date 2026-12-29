@@ -70,12 +70,16 @@ interface FnSignatureHints {
 }
 
 function isPromiseLike(x: unknown): x is Promise<unknown> {
-  return (
-    x != null &&
-    typeof (x as { then?: unknown }).then === "function" &&
-    typeof (x as { catch?: unknown }).catch === "function" &&
-    typeof (x as { finally?: unknown }).finally === "function"
-  );
+  if (x == null || (typeof x !== "object" && typeof x !== "function")) return false;
+  try {
+    return (
+      typeof (x as { then?: unknown }).then === "function" &&
+      typeof (x as { catch?: unknown }).catch === "function" &&
+      typeof (x as { finally?: unknown }).finally === "function"
+    );
+  } catch {
+    return false;
+  }
 }
 
 function maybeDesugarForEntry(
@@ -811,6 +815,31 @@ function buildReturnedFnProbes(arity: number): ClosureProbe[] {
   ];
 }
 
+type PropReadOutcome =
+  | { ok: true; value: unknown }
+  | { ok: false; errorName: string; errorMessage: string; isPrimitiveError: boolean };
+
+function readPropSafe(obj: unknown, key: string | number): PropReadOutcome {
+  try {
+    return { ok: true, value: (obj as Record<string | number, unknown>)[key] };
+  } catch (e: unknown) {
+    return { ok: false, ...classifyThrown(e) };
+  }
+}
+
+function formatThrownInfo(info: { errorName: string; errorMessage: string; isPrimitiveError: boolean }): string {
+  return info.isPrimitiveError ? `threw ${info.errorMessage}` : `threw ${info.errorName}: ${info.errorMessage}`;
+}
+
+function comparePropReadError(
+  a: Extract<PropReadOutcome, { ok: false }>,
+  b: Extract<PropReadOutcome, { ok: false }>,
+): boolean {
+  if (a.errorName !== b.errorName) return false;
+  if (a.isPrimitiveError || b.isPrimitiveError) return a.errorMessage === b.errorMessage;
+  return true;
+}
+
 async function compareValuesAsync(
   ctxA: vm.Context,
   ctxB: vm.Context,
@@ -871,28 +900,78 @@ async function compareValuesAsync(
     for (let i = 0; i < a.length; i++) {
       if ((i in a) !== (i in b)) return { equal: false };
       if (i in a) {
-        const cmp = await compareValuesAsync(ctxA, ctxB, a[i], b[i], timeoutMs, budget, depth + 1, fnDepth);
+        const ra = readPropSafe(a, i);
+        const rb = readPropSafe(b, i);
+        if (!ra.ok || !rb.ok) {
+          if (!ra.ok && !rb.ok) {
+            if (!comparePropReadError(ra, rb)) {
+              return { equal: false, detailLabel: `[${i}]`, before: formatThrownInfo(ra), after: formatThrownInfo(rb) };
+            }
+            continue;
+          }
+          return {
+            equal: false,
+            detailLabel: `[${i}]`,
+            before: ra.ok ? formatVal(ra.value) : formatThrownInfo(ra),
+            after: rb.ok ? formatVal(rb.value) : formatThrownInfo(rb),
+          };
+        }
+        const cmp = await compareValuesAsync(ctxA, ctxB, ra.value, rb.value, timeoutMs, budget, depth + 1, fnDepth);
         if (!cmp.equal) return cmp;
       }
     }
     return { equal: true };
   }
-  // Compare plain thenables or plain objects by own enumerable keys
-  const ka = Object.keys(a as Record<string, unknown>);
-  const kb = Object.keys(b as Record<string, unknown>);
+  // Compare plain thenables or plain objects by own enumerable keys (handling throwing getters safely)
+  let ka: string[];
+  let kb: string[];
+  let kaErr: ReturnType<typeof classifyThrown> | undefined;
+  let kbErr: ReturnType<typeof classifyThrown> | undefined;
+  try {
+    ka = Object.keys(a as Record<string, unknown>);
+  } catch (e: unknown) {
+    ka = [];
+    kaErr = classifyThrown(e);
+  }
+  try {
+    kb = Object.keys(b as Record<string, unknown>);
+  } catch (e: unknown) {
+    kb = [];
+    kbErr = classifyThrown(e);
+  }
+  if (kaErr || kbErr) {
+    if (kaErr && kbErr) {
+      return comparePropReadError({ ok: false, ...kaErr }, { ok: false, ...kbErr })
+        ? { equal: true }
+        : { equal: false, detailLabel: "Object.keys()", before: formatThrownInfo(kaErr), after: formatThrownInfo(kbErr) };
+    }
+    return {
+      equal: false,
+      detailLabel: "Object.keys()",
+      before: kaErr ? formatThrownInfo(kaErr) : formatVal(a),
+      after: kbErr ? formatThrownInfo(kbErr) : formatVal(b),
+    };
+  }
   if (ka.length !== kb.length) return { equal: false };
   for (const k of ka) {
     if (!(k in (b as Record<string, unknown>))) return { equal: false };
-    const cmp = await compareValuesAsync(
-      ctxA,
-      ctxB,
-      (a as Record<string, unknown>)[k],
-      (b as Record<string, unknown>)[k],
-      timeoutMs,
-      budget,
-      depth + 1,
-      fnDepth,
-    );
+    const ra = readPropSafe(a, k);
+    const rb = readPropSafe(b, k);
+    if (!ra.ok || !rb.ok) {
+      if (!ra.ok && !rb.ok) {
+        if (!comparePropReadError(ra, rb)) {
+          return { equal: false, detailLabel: `.${k}`, before: formatThrownInfo(ra), after: formatThrownInfo(rb) };
+        }
+        continue;
+      }
+      return {
+        equal: false,
+        detailLabel: `.${k}`,
+        before: ra.ok ? formatVal(ra.value) : formatThrownInfo(ra),
+        after: rb.ok ? formatVal(rb.value) : formatThrownInfo(rb),
+      };
+    }
+    const cmp = await compareValuesAsync(ctxA, ctxB, ra.value, rb.value, timeoutMs, budget, depth + 1, fnDepth);
     if (!cmp.equal) return cmp;
   }
   return { equal: true };
@@ -936,22 +1015,38 @@ function formatVal(v: unknown, depth = 0): string {
   if (Array.isArray(v)) {
     const items: string[] = [];
     for (let i = 0; i < Math.min(v.length, 12); i++) {
-      items.push(i in v ? formatVal(v[i], depth + 1) : "<empty>");
+      if (i in v) {
+        const r = readPropSafe(v, i);
+        items.push(r.ok ? formatVal(r.value, depth + 1) : `<${formatThrownInfo(r)}>`);
+      } else {
+        items.push("<empty>");
+      }
     }
     if (v.length > 12) items.push(`…(+${v.length - 12})`);
     return `[${items.join(", ")}]`;
   }
   if (v !== null && typeof v === "object") {
     try {
-      const entries = Object.entries(v as Record<string, unknown>).slice(0, 12);
-      const parts = entries.map(([k, val]) => `${k}: ${formatVal(val, depth + 1)}`);
+      const keys = Object.keys(v as Record<string, unknown>).slice(0, 12);
+      const parts = keys.map((k) => {
+        const r = readPropSafe(v, k);
+        return `${k}: ${r.ok ? formatVal(r.value, depth + 1) : `<${formatThrownInfo(r)}>`}`;
+      });
       return `{ ${parts.join(", ")} }`;
     } catch {
-      return String(v);
+      try {
+        return String(v);
+      } catch {
+        return "[Object]";
+      }
     }
   }
   if (typeof v === "string") return JSON.stringify(v);
-  return String(v);
+  try {
+    return String(v);
+  } catch {
+    return "[Value]";
+  }
 }
 
 const reflectSourceCache = new Map<string, string>();

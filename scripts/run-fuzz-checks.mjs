@@ -727,6 +727,45 @@ export abstract class MutableBase {
     1,
     "does not expose",
   );
+
+  // 39. Returned object with lazy throwing getter compares symmetrically without crashing fuzzer
+  check(
+    "throwing-getter-symmetric-pass",
+    `export function makeLazy(x: any) {
+      return {
+        tag: "lazy",
+        get items() { return x.tag; },
+      };
+    }`,
+    `export function makeLazy(x: any) {
+      const tag = "lazy";
+      return {
+        tag,
+        get items() { return x.tag; },
+      };
+    }`,
+    "makeLazy",
+    0,
+  );
+
+  // 40. Returned object where getter throws on one side and returns a value on the other is caught as discrepancy
+  check(
+    "throwing-getter-asymmetric-catch-bug",
+    `export function makeLazy(x: any) {
+      return {
+        tag: "lazy",
+        get items() { return x.tag; },
+      };
+    }`,
+    `export function makeLazy(x: any) {
+      return {
+        tag: "lazy",
+        get items() { return x?.tag; },
+      };
+    }`,
+    "makeLazy",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectUnverifiedDiagnostics } from "../dist/diagnostics.js";
 import { desugarClasses } from "../dist/desugar-classes.js";
-import { computeCrossFileCoveredAddedCallables, extractChangedCallables } from "../dist/diff-extract.js";
+import { computeCongruentUnchangedCallers, computeCrossFileCoveredAddedCallables, extractChangedCallables } from "../dist/diff-extract.js";
 import { fuzzSourcePair } from "../dist/fuzz.js";
 import { loadLibraryExports } from "../dist/libload.js";
 import { parseLeanAxioms } from "../dist/proof.js";
@@ -2439,6 +2439,220 @@ export function rightScore(x: number): number {
       const entry = report.entries.find((e) => e.displayName === name);
       assert.ok(entry && entry.verdict === "proven" && entry.proofMethod === "lean" && entry.customAxioms === 0);
     }
+  });
+
+  // ---- Wave 2: Unchanged-caller congruence (unit + e2e) ----
+  await test("unit: computeCongruentUnchangedCallers proves unchanged callers of proven callees and rejects changed consts/imports/shadowing/unproven callees/kind-changes", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-congruence-"));
+    try {
+      const baseSrc = `import { extA } from "./ext";
+const SCALE = 2;
+function pureCore(n: number): number { return n * SCALE + 1; }
+function helperPass(n: number): number { return pureCore(n); }
+export function callerOuter(n: number): string { return JSON.stringify({ v: helperPass(n), e: extA(n) }); }
+`;
+      const cleanAfter = `import { extA } from "./ext";
+const SCALE = 2;
+function pureCore(n: number): number { return 1 + n * SCALE; }
+function helperPass(n: number): number { return pureCore(n); }
+export function callerOuter(n: number): string { return JSON.stringify({ v: helperPass(n), e: extA(n) }); }
+`;
+      const files = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: cleanAfter }];
+      const entries = [
+        { file: "src/mod.ts", name: "pureCore", displayName: "pureCore", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: ["propext"], fuzzStatus: "passed" },
+        { file: "src/mod.ts", name: "helperPass", displayName: "helperPass", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/mod.ts", name: "callerOuter", displayName: "callerOuter", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+
+      // 1. Positive: unchanged helperPass and callerOuter (even using JSON.stringify) prove via congruence.
+      const cong1 = computeCongruentUnchangedCallers(files, entries, tmpDir);
+      assert.ok(cong1.has("src/mod.ts::helperPass"), "helperPass should be congruent");
+      assert.ok(cong1.has("src/mod.ts::callerOuter"), "callerOuter should be congruent");
+      assert.deepEqual(cong1.get("src/mod.ts::callerOuter")?.provenCallees, ["pureCore"]);
+
+      // 2. Negative: if pureCore is unverified, callers must NOT be marked congruent.
+      const unvEntries = [
+        { ...entries[0], verdict: "unverified", proofMethod: undefined },
+        entries[1],
+        entries[2],
+      ];
+      assert.equal(computeCongruentUnchangedCallers(files, unvEntries, tmpDir).size, 0);
+
+      // 3. Negative: if a referenced const changed (SCALE = 3), congruence must NOT fire.
+      const changedConstAfter = cleanAfter.replace("const SCALE = 2;", "const SCALE = 3;");
+      const constFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: changedConstAfter }];
+      const constEntries = [
+        entries[0],
+        entries[1],
+        { ...entries[2], file: "src/mod.ts" },
+      ];
+      // helperPass/callerOuter do not directly read SCALE, only pureCore does; add a caller reading SCALE directly:
+      const scaleCallerBefore = `${baseSrc}export function readScale(n: number): string { return JSON.stringify(pureCore(n) + SCALE); }\n`;
+      const scaleCallerAfter = `${changedConstAfter}export function readScale(n: number): string { return JSON.stringify(pureCore(n) + SCALE); }\n`;
+      const scaleFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: scaleCallerBefore, afterText: scaleCallerAfter }];
+      const scaleEntries = [...constEntries, { file: "src/mod.ts", name: "readScale", displayName: "readScale", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" }];
+      assert.equal(computeCongruentUnchangedCallers(scaleFiles, scaleEntries, tmpDir).has("src/mod.ts::readScale"), false, "caller reading changed const SCALE must NOT be congruent");
+
+      // 4. Negative: if an import binding referenced by callerOuter changed (`./ext` -> `./ext2`), must NOT be congruent.
+      const changedImpAfter = cleanAfter.replace(`from "./ext"`, `from "./ext2"`);
+      const impFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: changedImpAfter }];
+      const impCong = computeCongruentUnchangedCallers(impFiles, entries, tmpDir);
+      assert.equal(impCong.has("src/mod.ts::callerOuter"), false, "caller referencing changed import extA must NOT be congruent");
+      assert.ok(impCong.has("src/mod.ts::helperPass"), "helperPass does not reference extA and stays congruent");
+
+      // 5. Negative: if a side-effect import was added, congruence must NOT fire anywhere in the file.
+      const sideEffFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: `import "./polyfill";\n${cleanAfter}` }];
+      assert.equal(computeCongruentUnchangedCallers(sideEffFiles, entries, tmpDir).size, 0, "added side-effect import must block congruence");
+
+      // 6. Negative: if a newly added function shadows a global referenced by callerOuter (`JSON`), must NOT be congruent.
+      const shadowAfter = `${cleanAfter}const JSON = { stringify: (_x: unknown) => "" };\n`;
+      const shadowFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: shadowAfter }];
+      assert.equal(computeCongruentUnchangedCallers(shadowFiles, entries, tmpDir).has("src/mod.ts::callerOuter"), false, "shadowing JSON must block congruence");
+
+      // 7. Negative: if pureCore changed callable kind (function decl -> const arrow), must NOT be congruent.
+      const kindChangeAfter = cleanAfter.replace("function pureCore(n: number): number { return 1 + n * SCALE; }", "const pureCore = (n: number): number => 1 + n * SCALE;");
+      const kindFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: kindChangeAfter }];
+      assert.equal(computeCongruentUnchangedCallers(kindFiles, entries, tmpDir).size, 0, "callable kind change (function -> arrow) must block congruence");
+
+      // 8. Negative: if an imported module `./ext.ts` was modified in the same diff with an unverified export `extA`, callerOuter must NOT be congruent.
+      const multiFiles = [
+        files[0],
+        { status: "M", beforePath: "src/ext.ts", afterPath: "src/ext.ts", beforeText: `export function extA(n: number): number { return n; }\n`, afterText: `export function extA(n: number): number { return Date.now() + n; }\n` },
+      ];
+      const multiEntries = [
+        ...entries,
+        { file: "src/ext.ts", name: "extA", displayName: "extA", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      assert.equal(computeCongruentUnchangedCallers(multiFiles, multiEntries, tmpDir).has("src/mod.ts::callerOuter"), false, "caller importing unverified modified cross-file symbol must NOT be congruent");
+
+      // 9. Negative: added top-level control flow (`if (true) {}`) or empty side-effect import (`import {} from "./side"`) or impure top-level const (`const _ = initGlobal()`) blocks congruence.
+      const topIfFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: `if (Math.random() > 2) {}\n${cleanAfter}` }];
+      assert.equal(computeCongruentUnchangedCallers(topIfFiles, entries, tmpDir).size, 0, "added top-level if-statement must block congruence");
+
+      const emptyImpFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: `import {} from "./polyfill";\n${cleanAfter}` }];
+      assert.equal(computeCongruentUnchangedCallers(emptyImpFiles, entries, tmpDir).size, 0, "added empty side-effect import must block congruence");
+
+      const impureConstFiles = [{ status: "M", beforePath: "src/mod.ts", afterPath: "src/mod.ts", beforeText: baseSrc, afterText: `${cleanAfter}const _init = Date.now();\n` }];
+      assert.equal(computeCongruentUnchangedCallers(impureConstFiles, entries, tmpDir).size, 0, "added impure top-level const must block congruence");
+
+      // 10. Negative + positive: class wildcard (`Cls__*`) blocks congruence on an unchanged method escaping `this`
+      //     when a sibling method is unproven, while an isolated unchanged method calling only `this.good` still proves.
+      const clsBefore = `export class Box {
+  good(x: number): number { return x + 1; }
+  bad(x: number): number { return x + 2; }
+  cleanCaller(x: number): string { return JSON.stringify(this.good(x)); }
+  dispatch(k: string, x: number): number { return (this as any)[k](this.good(x)); }
+}
+`;
+      const clsAfter = `export class Box {
+  good(x: number): number { return 1 + x; }
+  bad(x: number): number { return x + 3; }
+  cleanCaller(x: number): string { return JSON.stringify(this.good(x)); }
+  dispatch(k: string, x: number): number { return (this as any)[k](this.good(x)); }
+}
+`;
+      const clsFiles = [{ status: "M", beforePath: "src/box.ts", afterPath: "src/box.ts", beforeText: clsBefore, afterText: clsAfter }];
+      const clsEntries = [
+        { file: "src/box.ts", name: "Box__good", displayName: "Box.good", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/box.ts", name: "Box__bad", displayName: "Box.bad", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/box.ts", name: "Box__cleanCaller", displayName: "Box.cleanCaller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/box.ts", name: "Box__dispatch", displayName: "Box.dispatch", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      const clsCong = computeCongruentUnchangedCallers(clsFiles, clsEntries, tmpDir);
+      assert.equal(clsCong.has("src/box.ts::Box__dispatch"), false, "escaping-this method must NOT be congruent when sibling method is unproven");
+      assert.equal(clsCong.has("src/box.ts::Box__cleanCaller"), true, "isolated unchanged method calling only proven this.good should be congruent");
+
+      // 11. Negative: unchanged impure top-level initializer calling an unproven modified helper blocks congruence for the whole file.
+      const bootBefore = `function goodFn(x: number): number { return x + 1; }
+function badFn(): number { return 1; }
+const _boot = badFn();
+export function caller(x: number): string { return JSON.stringify(goodFn(x)); }
+`;
+      const bootAfter = `function goodFn(x: number): number { return 1 + x; }
+function badFn(): number { return 2; }
+const _boot = badFn();
+export function caller(x: number): string { return JSON.stringify(goodFn(x)); }
+`;
+      const bootFiles = [{ status: "M", beforePath: "src/boot.ts", afterPath: "src/boot.ts", beforeText: bootBefore, afterText: bootAfter }];
+      const bootEntries = [
+        { file: "src/boot.ts", name: "goodFn", displayName: "goodFn", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/boot.ts", name: "badFn", displayName: "badFn", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        { file: "src/boot.ts", name: "caller", displayName: "caller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      assert.equal(computeCongruentUnchangedCallers(bootFiles, bootEntries, tmpDir).size, 0, "impure top-level init reaching unproven helper must block congruence");
+
+      // 12. Negative: const function expression -> const arrow function change must NOT allow congruence.
+      const fnExprBefore = `const pureCore = function(n: number): number { return n + 1; };
+export function caller(n: number): string { return JSON.stringify(pureCore(n)); }
+`;
+      const fnExprAfter = `const pureCore = (n: number): number => 1 + n;
+export function caller(n: number): string { return JSON.stringify(pureCore(n)); }
+`;
+      const fnExprFiles = [{ status: "M", beforePath: "src/fnexpr.ts", afterPath: "src/fnexpr.ts", beforeText: fnExprBefore, afterText: fnExprAfter }];
+      const fnExprEntries = [
+        { file: "src/fnexpr.ts", name: "pureCore", displayName: "pureCore", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/fnexpr.ts", name: "caller", displayName: "caller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      assert.equal(computeCongruentUnchangedCallers(fnExprFiles, fnExprEntries, tmpDir).size, 0, "const function-expr -> arrow change must block congruence");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- E2E: unchanged caller using JSON.stringify + while(stack) proves via congruence under --strict (exit 0) ----
+  writeRel(
+    "src/congruence-demo.ts",
+    `function scoreLeaf(x: number): number {
+  const doubled = x * 2;
+  return doubled + 3;
+}
+
+export function serializeBatch(xs: number[]): string {
+  const stack = [...xs];
+  const out: number[] = [];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    out.push(scoreLeaf(cur));
+  }
+  return JSON.stringify(out);
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "congruence demo base");
+  const congBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/congruence-demo.ts",
+    `function scoreLeaf(x: number): number {
+  return 3 + x * 2;
+}
+
+export function serializeBatch(xs: number[]): string {
+  const stack = [...xs];
+  const out: number[] = [];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    out.push(scoreLeaf(cur));
+  }
+  return JSON.stringify(out);
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "congruence demo refactor");
+  const congClean = git("rev-parse", "HEAD");
+
+  await test("e2e: unchanged caller using JSON.stringify + while(stack) proves via congruence when modified callee is Lean-proven (--strict exit 0)", () => {
+    const res = runDiff([`${congBase}..${congClean}`, "--strict", "--json"]);
+    assert.equal(res.status, 0, `expected exit 0 under --strict, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    assert.equal(report.counts.proven, 2);
+    const caller = report.entries.find((e) => e.displayName === "serializeBatch");
+    assert.ok(caller && caller.verdict === "proven" && caller.customAxioms === 0);
+    assert.ok(caller.summary.includes("congruence:"), `expected congruence summary, got ${caller.summary}`);
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

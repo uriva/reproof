@@ -21,6 +21,7 @@ import { resolve } from "node:path";
 import { formatValue } from "./counterexample.js";
 import { collectUnverifiedDiagnostics, type UnverifiedReason } from "./diagnostics.js";
 import {
+  computeCongruentUnchangedCallers,
   computeCrossFileCoveredAddedCallables,
   createGitFileReader,
   extractChangedCallables,
@@ -433,6 +434,41 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
   const entries: DiffFunctionReport[] = [];
   for (const pair of nonAddedPairs) {
     entries.push(await auditChangedPair(pair, pairOpts));
+  }
+
+  // Upgrade unchanged transitive callers whose directly-modified callees are all proven
+  // equivalent (with zero changed imports/non-fn decls/shadowing in their reachable closure).
+  const congruentCallers = computeCongruentUnchangedCallers(
+    changedFiles,
+    entries.map((e) => ({
+      file: e.file,
+      name: e.name,
+      displayName: e.displayName,
+      changeKind: e.changeKind,
+      verdict: e.verdict,
+      proofMethod: e.proofMethod,
+      customAxioms: e.customAxioms,
+      axioms: e.axioms,
+      fuzzStatus: e.fuzz.status,
+    })),
+    spec.cwd,
+    { beforeReadFile: pairOpts.beforeReadFile, afterReadFile: pairOpts.afterReadFile },
+  );
+  for (const entry of entries) {
+    const cong = congruentCallers.get(`${entry.file}::${entry.name}`);
+    if (!cong) continue;
+    const fuzzDesc =
+      entry.fuzz.status === "passed"
+        ? ` + JS fuzz clean (${entry.fuzz.tried} probes)`
+        : entry.fuzz.status === "skipped"
+          ? " (fuzz skipped)"
+          : "";
+    entry.verdict = "proven";
+    entry.proofMethod = cong.proofMethod;
+    entry.customAxioms = 0;
+    entry.axioms = cong.axioms;
+    entry.reasons = [];
+    entry.summary = `congruence: unchanged body; all modified callees proven (${cong.provenCallees.join(", ")})${fuzzDesc}`;
   }
 
   if (addedPairs.length > 0) {
