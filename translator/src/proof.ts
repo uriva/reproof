@@ -14,7 +14,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { leanTypeCode, type TranslatedUnit } from "./translate.js";
-import { collectOpaqueTypes, isAsyncType, isListType, isOptionType, isTaggedUnionType } from "./types.js";
+import { collectOpaqueTypes, isAsyncType, isListType, isOptionType, isTaggedUnionType, isTypeofUnionType } from "./types.js";
 
 /** A bounded-domain hypothesis for one entry parameter (by Lean name):
  *  the theorem becomes ∀ …, lo ≤ p → p ≤ hi → old … = new …. */
@@ -181,6 +181,26 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "  else match s.toList[i.toNat]? with",
     "    | some c => some (String.singleton c)",
     "    | none => none",
+    "",
+    "theorem tsListIsPrefix_iff {α : Type} [DecidableEq α] (p s : List α) :",
+    "    tsListIsPrefix p s = true ↔ p <+: s := by",
+    "  induction p generalizing s with",
+    "  | nil => simp [tsListIsPrefix]",
+    "  | cons a as ih =>",
+    "    cases s with",
+    "    | nil => simp [tsListIsPrefix]",
+    "    | cons b bs => simp [tsListIsPrefix, ih]",
+    "",
+    "theorem tsStringStartsWith_eq_isPrefix (s p : String) :",
+    "    s.startsWith p = tsListIsPrefix p.toList s.toList := by",
+    "  apply Bool.eq_iff_iff.mpr",
+    "  rw [String.startsWith_string_iff, tsListIsPrefix_iff]",
+    "",
+    "theorem tsSingleton_eq_iff (c : Char) (s : String) :",
+    "    (String.singleton c = s) ↔ ([c] = s.toList) := by",
+    "  constructor",
+    "  · intro h; rw [← h, String.toList_singleton]",
+    "  · intro h; rw [← String.ofList_toList (s := String.singleton c), String.toList_singleton, h, String.ofList_toList]",
     "",
     "def tsStringCharCodeAt (s : String) (i : Int) : Option Int :=",
     "  if i < 0 then none",
@@ -670,6 +690,63 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "    · simp only [hp, decide_false, Bool.false_eq_true, ↓reduceIte]",
     "      exact ih d",
     "",
+    "theorem tsListFindIndex_ge_neg_one {α : Type} (p : α → Bool) (xs : List α) :",
+    "    -1 ≤ tsListFindIndex p xs := by",
+    "  induction xs with",
+    "  | nil => simp [tsListFindIndex]",
+    "  | cons x xs ih =>",
+    "    simp only [tsListFindIndex]",
+    "    cases p x <;> simp <;> split <;> omega",
+    "",
+    "theorem tsListFindIndex_zipIdx_getD {α β : Type} (p : α × Nat → Bool) (xs : List α) (d : α) (f : α → β) (fb : β) :",
+    "    (if (decide (tsListFindIndex p (List.zipIdx xs) ≠ -1)) = true then f (tsListGetD xs (tsListFindIndex p (List.zipIdx xs)) d) else fb) =",
+    "    Option.elim (List.find? p (List.zipIdx xs)) fb (fun x => f x.1) := by",
+    "  have hgo : ∀ (k : Nat) (ys : List α),",
+    "      (if (decide (tsListFindIndex p (List.zipIdx ys k) ≠ -1)) = true then f (tsListGetD ys (tsListFindIndex p (List.zipIdx ys k)) d) else fb) =",
+    "      Option.elim (List.find? p (List.zipIdx ys k)) fb (fun x => f x.1) := by",
+    "    intro k ys",
+    "    induction ys generalizing k with",
+    "    | nil => simp [tsListFindIndex]",
+    "    | cons y ys ih =>",
+    "      simp only [List.zipIdx_cons, tsListFindIndex, List.find?_cons]",
+    "      cases hp : p (y, k)",
+    "      · simp only [Bool.false_eq_true, ↓reduceIte]",
+    "        have hge := tsListFindIndex_ge_neg_one p (List.zipIdx ys (k + 1))",
+    "        by_cases hneg : tsListFindIndex p (List.zipIdx ys (k + 1)) < 0",
+    "        · have heq : tsListFindIndex p (List.zipIdx ys (k + 1)) = -1 := by omega",
+    "          have hih := ih (k + 1)",
+    "          simp only [↓reduceIte, heq, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true] at hih ⊢",
+    "          exact hih",
+    "        · have hih := ih (k + 1)",
+    "          have hne1 : tsListFindIndex p (List.zipIdx ys (k + 1)) + 1 ≠ -1 := by omega",
+    "          have hne0 : tsListFindIndex p (List.zipIdx ys (k + 1)) ≠ -1 := by omega",
+    "          simp only [hneg, ↓reduceIte, decide_eq_true_eq] at hih ⊢",
+    "          have hpos : ∃ m : Nat, tsListFindIndex p (List.zipIdx ys (k + 1)) = (m : Int) :=",
+    "            ⟨(tsListFindIndex p (List.zipIdx ys (k + 1))).toNat, by omega⟩",
+    "          rcases hpos with ⟨m, hm⟩",
+    "          rw [hm] at hih hne1 hne0 ⊢",
+    "          have hadd : (m : Int) + 1 = Int.ofNat (m + 1) := by",
+    "            change Int.ofNat m + Int.ofNat 1 = Int.ofNat (m + 1); rfl",
+    "          rw [hadd] at hne1 ⊢",
+    "          simp only [hne1, hne0, ↓reduceIte, tsListGetD] at hih ⊢",
+    "          have hle : ¬(Int.ofNat (m + 1) ≤ 0) := by change ¬((m + 1 : Nat) : Int) ≤ 0; omega",
+    "          have hsub : Int.ofNat (m + 1) - 1 = (m : Int) := by",
+    "            change ((m + 1 : Nat) : Int) - 1 = (m : Int); omega",
+    "          simp only [hle, ↓reduceIte, hsub]",
+    "          exact hih",
+    "      · simp [tsListGetD]",
+    "  exact hgo 0 xs",
+    "",
+    "theorem tsListFindIndex_zipIdx_getD_some {α : Type} (p : α × Nat → Bool) (xs : List α) (d : α) (fb : Option α) :",
+    "    (if (decide (tsListFindIndex p (List.zipIdx xs) ≠ -1)) = true then some (tsListGetD xs (tsListFindIndex p (List.zipIdx xs)) d) else fb) =",
+    "    Option.elim (List.find? p (List.zipIdx xs)) fb (fun x => some x.1) :=",
+    "  tsListFindIndex_zipIdx_getD p xs d some fb",
+    "",
+    "theorem tsListFindIndex_zipIdx_getD_id {α : Type} (p : α × Nat → Bool) (xs : List α) (d : α) (fb : α) :",
+    "    (if (decide (tsListFindIndex p (List.zipIdx xs) ≠ -1)) = true then tsListGetD xs (tsListFindIndex p (List.zipIdx xs)) d else fb) =",
+    "    Option.elim (List.find? p (List.zipIdx xs)) fb (fun x => x.1) :=",
+    "  tsListFindIndex_zipIdx_getD p xs d id fb",
+    "",
     "theorem tsListFindIndex_ge_zero_iff {α : Type} (p : α → Bool) (xs : List α) :",
     "    decide (tsListFindIndex p xs ≥ 0) = xs.any p := by",
     "  induction xs with",
@@ -944,7 +1021,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
   const richDefs = [...defsList, ...LOOP_LEMMAS, ...ASYNC_DEFS, ...EXCEPT_DEFS].join(", ");
   const boolParams = oldUnit.entry.params.filter((p) => p.type === "Bool").map((p) => p.leanName);
   const caseParams = oldUnit.entry.params
-    .filter((p) => isOptionType(p.type) || isAsyncType(p.type) || p.type === "TsErr" || isTaggedUnionType(p.type))
+    .filter((p) => isOptionType(p.type) || isAsyncType(p.type) || p.type === "TsErr" || isTaggedUnionType(p.type) || isTypeofUnionType(p.type))
     .map((p) => p.leanName);
 
   // Bounded-domain candidates (single bounded Int parameter): enumerate the
@@ -1058,6 +1135,98 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
       `by ${intro}simp [${findDefs}]; repeat (first | rfl | (apply ite_congr (by simp [eq_comm]) (fun _ => rfl); intro _))`,
     );
   }
+  const startsWithCandidates: string[] = [];
+  const swSrc = `${oldUnit.defsCode}\n${newUnit.defsCode}`;
+  const usesZipFind = swSrc.includes("tsListFindIndex") && swSrc.includes("List.zipIdx");
+  const fnNames = [
+    ...oldUnit.functions.map((f) => f.leanName),
+    ...newUnit.functions.map((f) => f.leanName),
+  ].join(", ");
+  const constNames = [...oldUnit.consts, ...newUnit.consts].join(", ");
+  const zipRewrite = usesZipFind
+    ? "(try repeat rw [tsListFindIndex_zipIdx_getD_some]); (try repeat rw [tsListFindIndex_zipIdx_getD_id]); "
+    : "";
+  if (usesZipFind) {
+    const zipSimp = [
+      ...oldUnit.consts,
+      ...newUnit.consts,
+      "List.zipIdx_cons",
+      "List.zipIdx_nil",
+      "tsListFind?_cons",
+      "List.find?_nil",
+      "tsOption_elim_ite",
+      "Option.elim_some",
+      "Option.elim_none",
+    ].join(", ");
+    startsWithCandidates.push(
+      `by ${intro}dsimp only [${fnNames}]; ${zipRewrite}simp only [${zipSimp}]; grind (splits := 32)`,
+    );
+  }
+  if (swSrc.includes("String.startsWith") && swSrc.includes("tsStringGet")) {
+    // Find any string variable indexed at 0 (`tsStringGet s 0`) and its bound expression if `let`-defined.
+    const swTargets = new Map<string, string>();
+    for (const m of swSrc.matchAll(/\(tsStringGet ([A-Za-z0-9_]+) 0\)/g)) {
+      const v = m[1]!;
+      if (swTargets.has(v)) continue;
+      // Check if `let v : String := <expr>;` binds `v` in defsCode
+      const letPat = new RegExp(`\\(let ${v} : String := `);
+      const lm = letPat.exec(swSrc);
+      if (lm) {
+        let depth = 0;
+        let idx = lm.index + lm[0].length;
+        const start = idx;
+        for (; idx < swSrc.length; idx++) {
+          const ch = swSrc[idx];
+          if (ch === "(") depth++;
+          else if (ch === ")") depth--;
+          else if (ch === ";" && depth === 0) break;
+        }
+        swTargets.set(v, swSrc.slice(start, idx).trim());
+      } else {
+        swTargets.set(v, v);
+      }
+    }
+    const singleChars: string[] = [];
+    for (const m of swSrc.matchAll(/\(tsStringGet [A-Za-z0-9_]+ 0\) = some "([^"\\])"/g)) {
+      if (!singleChars.includes(m[1]!)) singleChars.push(m[1]!);
+    }
+    const unfoldSimp = [
+      ...(constNames ? [constNames] : []),
+      "List.foldl_cons",
+      "List.foldl_nil",
+      "List.zipIdx_cons",
+      "List.zipIdx_nil",
+      "tsListFind?_cons",
+      "List.find?_nil",
+      "tsOption_elim_ite",
+      "Option.elim_some",
+      "Option.elim_none",
+      "tsStringStartsWith_eq_isPrefix",
+      "tsStringGet",
+      "Int.not_lt.mpr (Int.le_refl 0)",
+      "↓reduceIte",
+      "Int.toNat_zero",
+    ].join(", ");
+    const buildConsCases = (chars: string[], idx: number, hypsSoFar: string[]): string => {
+      if (idx >= chars.length) {
+        const simpArgs = [...hypsSoFar, "tsListIsPrefix"].join(", ");
+        return `simp [${simpArgs}]; grind (splits := 32)`;
+      }
+      const ch = chars[idx]!;
+      const h = `_hc${idx}`;
+      const hs = `_hs${idx}`;
+      const charLit = ch === "'" ? `'\\''` : `'${ch}'`;
+      const strLit = JSON.stringify(ch);
+      const rest = buildConsCases(chars, idx + 1, [...hypsSoFar, h]);
+      return `by_cases ${h} : _c = ${charLit}; { subst ${h}; have ${hs} : String.singleton ${charLit} = ${strLit} := rfl; simp [tsListIsPrefix, ${hs}] }; { ${rest} }`;
+    };
+    for (const [, exprCode] of swTargets) {
+      const consBody = buildConsCases(singleChars.slice(0, 6), 0, []);
+      startsWithCandidates.push(
+        `by ${intro}dsimp only [${fnNames}]; ${zipRewrite}simp only [${unfoldSimp}]; generalize (${exprCode}).toList = _cs; cases _cs with | nil => simp [tsListIsPrefix] | cons _c _rest => simp only [List.getElem?_cons_zero, Option.some.injEq, tsSingleton_eq_iff, tsListIsPrefix]; ${consBody}`,
+      );
+    }
+  }
 
   const exceptCandidates: string[] = [];
   const usesExcept =
@@ -1112,6 +1281,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     ...exceptCandidates,
     ...charCodeAtCandidates,
     ...findCandidates,
+    ...startsWithCandidates,
     ...rangeShiftCandidates,
     `by ${intro}simp [${richDefs}]`,
     `by ${intro}simp only [${defs}]; grind`,

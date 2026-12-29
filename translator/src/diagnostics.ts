@@ -41,6 +41,8 @@ const SUPPORTED_INSTANCE_METHODS = new Set([
   "find",
   "findIndex",
   "findLast",
+  "some",
+  "every",
   "indexOf",
   "reduce",
   "concat",
@@ -59,6 +61,9 @@ const SUPPORTED_INSTANCE_METHODS = new Set([
   "at",
   "push",
   "splice",
+  "test",
+  "match",
+  "replace",
 ]);
 
 const UNSUPPORTED_GLOBAL_OBJECTS = new Set([
@@ -754,12 +759,26 @@ export function collectSingleSideDiagnostics(
         if (p.type) {
           inspectTypeNode(p.type, sf, fileName, add, hasReachableTryOrThrow);
         } else if (isTopOrMethod) {
-          add({
-            category: "type-boundary",
-            construct: `untyped parameter '${p.name.getText(sf)}'`,
-            message: `parameter '${p.name.getText(sf)}' lacks an explicit TypeScript type annotation`,
-            location: locOf(sf, fileName, p),
-          });
+          const init = p.initializer;
+          const hasInferableDefault =
+            init !== undefined &&
+            (ts.isNumericLiteral(init) ||
+              ts.isBigIntLiteral(init) ||
+              (ts.isPrefixUnaryExpression(init) &&
+                init.operator === ts.SyntaxKind.MinusToken &&
+                (ts.isNumericLiteral(init.operand) || ts.isBigIntLiteral(init.operand))) ||
+              ts.isStringLiteral(init) ||
+              ts.isNoSubstitutionTemplateLiteral(init) ||
+              init.kind === ts.SyntaxKind.TrueKeyword ||
+              init.kind === ts.SyntaxKind.FalseKeyword);
+          if (!hasInferableDefault) {
+            add({
+              category: "type-boundary",
+              construct: `untyped parameter '${p.name.getText(sf)}'`,
+              message: `parameter '${p.name.getText(sf)}' lacks an explicit TypeScript type annotation`,
+              location: locOf(sf, fileName, p),
+            });
+          }
         }
       }
       if (node.type) inspectTypeNode(node.type, sf, fileName, add, hasReachableTryOrThrow);
@@ -881,12 +900,16 @@ export function collectSingleSideDiagnostics(
         location: locOf(sf, fileName, node),
       });
     } else if (ts.isRegularExpressionLiteral(node)) {
-      add({
-        category: "builtin",
-        construct: `RegExp (${node.text})`,
-        message: `regular expression literal \`${node.text}\` is not modelled in the Lean subset`,
-        location: locOf(sf, fileName, node),
-      });
+      const lastSlash = node.text.lastIndexOf("/");
+      const flags = lastSlash > 0 ? node.text.slice(lastSlash + 1) : "";
+      if (flags.includes("y")) {
+        add({
+          category: "builtin",
+          construct: `RegExp (${node.text})`,
+          message: `sticky regular expression literal \`${node.text}\` mutates lastIndex and is not modelled in the Lean subset`,
+          location: locOf(sf, fileName, node),
+        });
+      }
     } else if (ts.isAwaitExpression(node) && !isDirectAwaitPosition(node)) {
       add({
         category: "syntax",
@@ -1150,7 +1173,7 @@ export function collectSingleSideDiagnostics(
               message: `\`${recvTypeName}.${prop}()\` on \`${recvKey ?? recv.getText(sf)}\` is not modelled in the Lean subset`,
               location: locOf(sf, fileName, node),
             });
-          } else if (isExternalTypedObj) {
+          } else if (isExternalTypedObj && !(typeImports.has(recvTypeName!) && !valueImports.has(recvTypeName!) && SUPPORTED_INSTANCE_METHODS.has(prop))) {
             const imp = typeImports.get(recvTypeName!) ?? valueImports.get(recvTypeName!);
             const fromNote = imp ? ` (from '${imp.spec}')` : "";
             add({

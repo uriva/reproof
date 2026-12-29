@@ -219,6 +219,16 @@ const cases = [
   { dir: "166-any-dynamic-index-and-literal-split-equiv", entry: "resolveNode", expect: 0 },
   { dir: "167-any-dynamic-index-reorder-reject", entry: "readTwoKeys", expect: 2 },
   { dir: "168-regex-split-metachar-flag-capture-reject", entry: "splitTokens", expect: 1 },
+  { dir: "169-unannotated-loop-early-return-and-regex-equiv", entry: "classifyPrefix", expect: 0 },
+  { dir: "170-regex-stateful-global-test-reject", entry: "hasDigit", expect: 1 },
+  { dir: "171-regex-pattern-change-reject", entry: "matchesTag", expect: 1 },
+  { dir: "172-typeof-union-narrowing-equiv", entry: "hasActiveFlag", expect: 0 },
+  { dir: "173-typeof-union-ambiguous-object-reject", entry: "checkInput", expect: 1 },
+  { dir: "174-cross-file-exclude-extract-equiv", entry: "formatLevel", expect: 0 },
+  { dir: "175-regex-match-replace-equiv", entry: "extractNormalizedTag", expect: 0 },
+  { dir: "176-unary-plus-float-comparison-reject", entry: "isSingleDigit", expect: 1 },
+  { dir: "177-unannotated-null-only-reject", entry: "alwaysNull", expect: 1 },
+  { dir: "178-typeof-union-loose-eq-reject", entry: "looselyEqual", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

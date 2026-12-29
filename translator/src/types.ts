@@ -15,6 +15,13 @@ export interface TaggedBranch {
   payload: RecordLeanType;
 }
 
+export type TypeofTag = "boolean" | "number" | "object" | "string";
+
+export interface TypeofBranch {
+  tag: TypeofTag;
+  type: LeanType;
+}
+
 export type LeanType =
   | "Int"
   | "Bool"
@@ -22,6 +29,7 @@ export type LeanType =
   | "Unit"
   | "TsErr"
   | "TsError"
+  | "TsRegExpMatch"
   | { kind: "prod"; fst: LeanType; snd: LeanType }
   | { kind: "fun"; dom: LeanType; cod: LeanType }
   | { kind: "list"; elem: LeanType }
@@ -33,6 +41,7 @@ export type LeanType =
   | { kind: "never" }
   | { kind: "record"; fields: RecordField[] }
   | { kind: "taggedUnion"; tagField: string; tagType: "Bool" | "String"; branches: TaggedBranch[] }
+  | { kind: "typeofUnion"; branches: TypeofBranch[] }
   | { kind: "opaque"; name: string }
   | { kind: "charcode" };
 
@@ -47,11 +56,13 @@ export type TryExceptLeanType = Extract<LeanType, { kind: "tryExcept" }>;
 export type NeverLeanType = Extract<LeanType, { kind: "never" }>;
 export type RecordLeanType = Extract<LeanType, { kind: "record" }>;
 export type TaggedUnionLeanType = Extract<LeanType, { kind: "taggedUnion" }>;
+export type TypeofUnionLeanType = Extract<LeanType, { kind: "typeofUnion" }>;
 export type OpaqueLeanType = Extract<LeanType, { kind: "opaque" }>;
 
 export function leanTypeCode(t: LeanType): string {
   if (typeof t === "string") {
     if (t === "TsError") return "(String × String)";
+    if (t === "TsRegExpMatch") return "((List (Option String)) × ((Option Int) × (Option String)))";
     return t;
   }
   switch (t.kind) {
@@ -85,6 +96,13 @@ export function leanTypeCode(t: LeanType): string {
       let code = leanTypeCode(t.branches[t.branches.length - 1]!.payload);
       for (let i = t.branches.length - 2; i >= 0; i--) {
         code = `(${leanTypeCode(t.branches[i]!.payload)} ⊕ ${code})`;
+      }
+      return code;
+    }
+    case "typeofUnion": {
+      let code = leanTypeCode(t.branches[t.branches.length - 1]!.type);
+      for (let i = t.branches.length - 2; i >= 0; i--) {
+        code = `(${leanTypeCode(t.branches[i]!.type)} ⊕ ${code})`;
       }
       return code;
     }
@@ -122,6 +140,8 @@ export function typeKey(t: LeanType): string {
       return `record(${t.fields.map((f) => `${f.name}:${typeKey(f.type)}`).join(",")})`;
     case "taggedUnion":
       return `taggedUnion(${t.tagField}:${t.tagType};${t.branches.map((b) => `${b.tagKey}=${typeKey(b.payload)}`).join("|")})`;
+    case "typeofUnion":
+      return `typeofUnion(${t.branches.map((b) => `${b.tag}=${typeKey(b.type)}`).join("|")})`;
     case "opaque":
       return `opaque(${t.name})`;
     case "charcode":
@@ -156,6 +176,10 @@ export const taggedUnionType = (
   tagType,
   branches: [...branches].sort((a, b) => (a.tagKey < b.tagKey ? -1 : a.tagKey > b.tagKey ? 1 : 0)),
 });
+export const typeofUnionType = (branches: TypeofBranch[]): TypeofUnionLeanType => ({
+  kind: "typeofUnion",
+  branches: [...branches].sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0)),
+});
 export const opaqueType = (name: string): OpaqueLeanType => ({ kind: "opaque", name });
 export const charCodeType: LeanType = { kind: "charcode" };
 
@@ -170,6 +194,7 @@ export const isTryExceptType = (t: LeanType): t is TryExceptLeanType => typeof t
 export const isNeverType = (t: LeanType): t is NeverLeanType => typeof t !== "string" && t.kind === "never";
 export const isRecordType = (t: LeanType): t is RecordLeanType => typeof t !== "string" && t.kind === "record";
 export const isTaggedUnionType = (t: LeanType): t is TaggedUnionLeanType => typeof t !== "string" && t.kind === "taggedUnion";
+export const isTypeofUnionType = (t: LeanType): t is TypeofUnionLeanType => typeof t !== "string" && t.kind === "typeofUnion";
 export const isOpaqueType = (t: LeanType): t is OpaqueLeanType => typeof t !== "string" && t.kind === "opaque";
 export const isCharCodeType = (t: LeanType): boolean => typeof t !== "string" && t.kind === "charcode";
 
@@ -206,6 +231,9 @@ export function collectOpaqueTypes(t: LeanType, out: Set<string>): void {
       return;
     case "taggedUnion":
       for (const b of t.branches) collectOpaqueTypes(b.payload, out);
+      return;
+    case "typeofUnion":
+      for (const b of t.branches) collectOpaqueTypes(b.type, out);
       return;
     case "never":
     case "charcode":
