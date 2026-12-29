@@ -6,10 +6,11 @@
 // transitively affected functions cleanly.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
 import { collectReferencedIds } from "./desugar-classes.js";
 import { erasedJsTokensEqual } from "./prove.js";
+import { readDiskTsFile, resolveTsModuleFile, type VirtualFileReader } from "./resolve-types.js";
 
 export interface DiffSpec {
   cwd: string;
@@ -1090,4 +1091,717 @@ export function extractChangedCallables(file: ChangedFile): ChangedCallablePair[
   }
 
   return pairs;
+}
+
+/** List all target `.ts`/`.tsx` files in the git repo at `ref` (or working tree when `ref` is omitted). */
+export function listRepoTsFiles(cwd: string, ref?: string): string[] {
+  const absCwd = resolve(cwd);
+  if (ref) {
+    const res = runGit(absCwd, ["ls-tree", "-r", "--name-only", "-z", ref]);
+    if (!res.ok) return [];
+    return res.stdout.split("\0").filter((p) => p.length > 0 && isTargetTsFile(p));
+  }
+  const seen = new Set<string>();
+  for (const args of [["ls-files", "-z"], ["ls-files", "--others", "--exclude-standard", "-z"]]) {
+    const res = runGit(absCwd, args);
+    if (!res.ok) continue;
+    for (const p of res.stdout.split("\0")) {
+      if (p.length > 0 && isTargetTsFile(p)) seen.add(p);
+    }
+  }
+  return [...seen];
+}
+
+function unwrapPureExpr(expr: ts.Expression): ts.Expression {
+  let e = expr;
+  for (;;) {
+    if (
+      ts.isParenthesizedExpression(e) ||
+      ts.isAsExpression(e) ||
+      ts.isSatisfiesExpression(e) ||
+      ts.isTypeAssertionExpression(e) ||
+      ts.isNonNullExpression(e)
+    ) {
+      e = e.expression;
+      continue;
+    }
+    break;
+  }
+  return e;
+}
+
+function isObjectCreateNullCall(expr: ts.Expression): boolean {
+  const e = unwrapPureExpr(expr);
+  return (
+    ts.isCallExpression(e) &&
+    ts.isPropertyAccessExpression(e.expression) &&
+    ts.isIdentifier(e.expression.expression) &&
+    e.expression.expression.text === "Object" &&
+    e.expression.name.text === "create" &&
+    e.arguments.length === 1 &&
+    e.arguments[0]!.kind === ts.SyntaxKind.NullKeyword
+  );
+}
+
+function isPurePropertyName(name: ts.PropertyName): boolean {
+  if (
+    ts.isIdentifier(name) ||
+    ts.isStringLiteral(name) ||
+    ts.isNumericLiteral(name) ||
+    ts.isNoSubstitutionTemplateLiteral(name)
+  ) {
+    return true;
+  }
+  if (ts.isComputedPropertyName(name)) {
+    const inner = unwrapPureExpr(name.expression);
+    return (
+      ts.isStringLiteral(inner) ||
+      ts.isNumericLiteral(inner) ||
+      ts.isNoSubstitutionTemplateLiteral(inner)
+    );
+  }
+  return false;
+}
+
+function isPureTopLevelConstInit(expr: ts.Expression): boolean {
+  const e = unwrapPureExpr(expr);
+  if (
+    ts.isArrowFunction(e) ||
+    ts.isFunctionExpression(e) ||
+    ts.isStringLiteral(e) ||
+    ts.isNoSubstitutionTemplateLiteral(e) ||
+    ts.isNumericLiteral(e) ||
+    ts.isBigIntLiteral(e) ||
+    ts.isRegularExpressionLiteral(e) ||
+    ts.isIdentifier(e) ||
+    e.kind === ts.SyntaxKind.TrueKeyword ||
+    e.kind === ts.SyntaxKind.FalseKeyword ||
+    e.kind === ts.SyntaxKind.NullKeyword
+  ) {
+    return true;
+  }
+  if (ts.isPrefixUnaryExpression(e)) {
+    return (
+      (e.operator === ts.SyntaxKind.MinusToken ||
+        e.operator === ts.SyntaxKind.PlusToken ||
+        e.operator === ts.SyntaxKind.ExclamationToken) &&
+      isPureTopLevelConstInit(e.operand)
+    );
+  }
+  if (ts.isTemplateExpression(e)) {
+    return e.templateSpans.every((sp) => isPureTopLevelConstInit(sp.expression));
+  }
+  if (ts.isArrayLiteralExpression(e)) {
+    return e.elements.every((el) =>
+      ts.isSpreadElement(el)
+        ? ts.isArrayLiteralExpression(unwrapPureExpr(el.expression)) && isPureTopLevelConstInit(el.expression)
+        : isPureTopLevelConstInit(el),
+    );
+  }
+  if (ts.isObjectLiteralExpression(e)) {
+    return e.properties.every((prop) => {
+      if (ts.isPropertyAssignment(prop)) {
+        return isPurePropertyName(prop.name) && isPureTopLevelConstInit(prop.initializer);
+      }
+      if (ts.isShorthandPropertyAssignment(prop)) return true;
+      if (ts.isSpreadAssignment(prop)) {
+        return ts.isObjectLiteralExpression(unwrapPureExpr(prop.expression)) && isPureTopLevelConstInit(prop.expression);
+      }
+      return false;
+    });
+  }
+  if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "Set") {
+    if (!e.arguments || e.arguments.length === 0) return true;
+    if (e.arguments.length !== 1) return false;
+    const arg = unwrapPureExpr(e.arguments[0]!);
+    return ts.isArrayLiteralExpression(arg) && isPureTopLevelConstInit(arg);
+  }
+  if (ts.isCallExpression(e) && ts.isPropertyAccessExpression(e.expression) && ts.isIdentifier(e.expression.expression)) {
+    const obj = e.expression.expression.text;
+    const prop = e.expression.name.text;
+    if (obj === "Object" && prop === "freeze" && e.arguments.length === 1) {
+      const target = unwrapPureExpr(e.arguments[0]!);
+      return (
+        (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target)) &&
+        isPureTopLevelConstInit(target)
+      );
+    }
+    if (obj === "Object" && prop === "create" && e.arguments.length === 1 && e.arguments[0]!.kind === ts.SyntaxKind.NullKeyword) {
+      return true;
+    }
+    if (obj === "Object" && prop === "assign" && e.arguments.length === 2) {
+      const target = unwrapPureExpr(e.arguments[0]!);
+      const src = unwrapPureExpr(e.arguments[1]!);
+      const freshTarget =
+        (ts.isObjectLiteralExpression(target) && isPureTopLevelConstInit(target)) ||
+        isObjectCreateNullCall(target);
+      const freshSrc = ts.isObjectLiteralExpression(src) && isPureTopLevelConstInit(src);
+      return freshTarget && freshSrc;
+    }
+  }
+  return false;
+}
+
+function isPureTopLevelStatement(stmt: ts.Statement): boolean {
+  if (
+    ts.isEmptyStatement(stmt) ||
+    ts.isTypeAliasDeclaration(stmt) ||
+    ts.isInterfaceDeclaration(stmt) ||
+    ts.isFunctionDeclaration(stmt)
+  ) {
+    return true;
+  }
+  if (ts.isImportDeclaration(stmt)) {
+    // Reject side-effect-only `import "./init"` statements.
+    return stmt.importClause !== undefined;
+  }
+  if (ts.isExportDeclaration(stmt)) {
+    return Boolean(stmt.isTypeOnly) || !stmt.moduleSpecifier;
+  }
+  if (ts.isVariableStatement(stmt)) {
+    if ((stmt.declarationList.flags & ts.NodeFlags.Const) === 0) return false;
+    return stmt.declarationList.declarations.every(
+      (d) => ts.isIdentifier(d.name) && (!d.initializer || isPureTopLevelConstInit(d.initializer)),
+    );
+  }
+  return false;
+}
+
+function hasNoAddedTopLevelEffects(afterText: string, fileName: string, beforeText: string | null): boolean {
+  const afterSf = ts.createSourceFile(fileName, afterText, ts.ScriptTarget.Latest, true);
+  const afterImpure = afterSf.statements
+    .filter((s) => !isPureTopLevelStatement(s))
+    .map((s) => scanNormalizedTokens(s.getText(afterSf)).join(" "));
+  if (afterImpure.length === 0) return true;
+  if (beforeText === null) return false;
+  const beforeSf = ts.createSourceFile(fileName, beforeText, ts.ScriptTarget.Latest, true);
+  const beforeImpure = beforeSf.statements
+    .filter((s) => !isPureTopLevelStatement(s))
+    .map((s) => scanNormalizedTokens(s.getText(beforeSf)).join(" "));
+  return arraysEqual(beforeImpure, afterImpure);
+}
+
+function collectPackageRuntimeExportTargets(node: unknown, out: string[]): void {
+  if (typeof node === "string") {
+    out.push(node);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) collectPackageRuntimeExportTargets(item, out);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (k === "types" || k === "./package.json") continue;
+    collectPackageRuntimeExportTargets(v, out);
+  }
+}
+
+function targetPatternMatchesRelStem(rawTarget: string, relStem: string, relStemNoSrc: string): boolean {
+  const clean = rawTarget
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\.(?:[cm]?js|[cm]?tsx?)$/i, "");
+  if (!clean) return false;
+  const variants = new Set<string>([clean]);
+  const strippedDist = clean.replace(/^(?:dist|build)(?:\/(?:esm|cjs|es|lib))?\//, "");
+  if (strippedDist !== clean) variants.add(strippedDist);
+
+  for (const pat of variants) {
+    if (!pat.includes("*")) {
+      if (pat === relStem || pat === relStemNoSrc) return true;
+      continue;
+    }
+    const reText =
+      "^" +
+      pat
+        .split("*")
+        .map((seg) => seg.replace(/[.+^${}()|[\]\\]/g, "\\$&"))
+        .join(".+") +
+      "$";
+    const re = new RegExp(reText);
+    if (re.test(relStem) || re.test(relStemNoSrc)) return true;
+  }
+  return false;
+}
+
+function isFilePubliclyExposed(
+  absTarget: string,
+  cwd: string,
+  repoTsFiles: readonly string[],
+  reader: VirtualFileReader,
+): boolean {
+  const normTarget = resolve(absTarget);
+  const normCwd = resolve(cwd);
+
+  // 1. Check whether any file in the repo re-exports this module (either directly via
+  //    `export ... from "..."` or in two steps via `import ... from "..."; export { ... } / export default ...`).
+  for (const relPath of repoTsFiles) {
+    const absF = resolve(normCwd, relPath);
+    if (absF === normTarget) continue;
+    const text = reader(absF);
+    if (!text || !text.includes("export") || !text.includes("from")) continue;
+    const sf = ts.createSourceFile(absF, text, ts.ScriptTarget.Latest, true);
+    const dirF = dirname(absF);
+    const importedFromTarget = new Set<string>();
+
+    for (const stmt of sf.statements) {
+      if (ts.isImportDeclaration(stmt) && !stmt.importClause?.isTypeOnly && stmt.importClause && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        const hit = resolveTsModuleFile([dirF], stmt.moduleSpecifier.text, reader);
+        if (hit && resolve(hit.filePath) === normTarget) {
+          if (stmt.importClause.name) importedFromTarget.add(stmt.importClause.name.text);
+          const nb = stmt.importClause.namedBindings;
+          if (nb && ts.isNamedImports(nb)) {
+            for (const el of nb.elements) {
+              if (!el.isTypeOnly) importedFromTarget.add(el.name.text);
+            }
+          } else if (nb && ts.isNamespaceImport(nb)) {
+            importedFromTarget.add(nb.name.text);
+          }
+        }
+      } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
+        if (
+          stmt.exportClause &&
+          ts.isNamedExports(stmt.exportClause) &&
+          stmt.exportClause.elements.length > 0 &&
+          stmt.exportClause.elements.every((el) => el.isTypeOnly)
+        ) {
+          continue;
+        }
+        const hit = resolveTsModuleFile([dirF], stmt.moduleSpecifier.text, reader);
+        if (hit && resolve(hit.filePath) === normTarget) return true;
+      }
+    }
+
+    if (importedFromTarget.size > 0) {
+      for (const stmt of sf.statements) {
+        if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+          for (const el of stmt.exportClause.elements) {
+            if (el.isTypeOnly) continue;
+            const localName = (el.propertyName ?? el.name).text;
+            if (importedFromTarget.has(localName)) return true;
+          }
+        } else if (ts.isExportAssignment(stmt)) {
+          const refs = collectReferencedIds(stmt.expression);
+          for (const id of importedFromTarget) {
+            if (refs.has(id)) return true;
+          }
+        } else if (ts.isVariableStatement(stmt) && hasExportModifier(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            if (!d.initializer) continue;
+            const refs = collectReferencedIds(d.initializer);
+            for (const id of importedFromTarget) {
+              if (refs.has(id)) return true;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Check whether any ancestor `package.json` up to `cwd` exposes this file as an entrypoint.
+  let dir = dirname(normTarget);
+  for (;;) {
+    const pkgText = reader(join(dir, "package.json"));
+    if (pkgText !== null) {
+      try {
+        const pkg = JSON.parse(pkgText) as Record<string, unknown>;
+        const targets: string[] = [];
+        if (typeof pkg.main === "string") targets.push(pkg.main);
+        if (typeof pkg.module === "string") targets.push(pkg.module);
+        if (typeof pkg.bin === "string") targets.push(pkg.bin);
+        else if (pkg.bin && typeof pkg.bin === "object") collectPackageRuntimeExportTargets(pkg.bin, targets);
+        if (pkg.exports !== undefined) collectPackageRuntimeExportTargets(pkg.exports, targets);
+        const relFromPkg = relative(dir, normTarget).split(sep).join("/");
+        const relStem = relFromPkg.replace(/\.(?:[cm]?tsx?)$/i, "");
+        const relStemNoSrc = relStem.replace(/^(?:src|lib)\//, "");
+        for (const t of targets) {
+          if (targetPatternMatchesRelStem(t, relStem, relStemNoSrc)) return true;
+        }
+      } catch {
+        // Fail closed on malformed package.json rather than assuming non-public.
+        return true;
+      }
+    }
+    if (dir === normCwd) break;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+
+  return false;
+}
+
+export interface AuditedEntryOutcome {
+  file: string;
+  name: string;
+  displayName: string;
+  changeKind: ChangedCallablePair["changeKind"];
+  verdict: "proven" | "semantic-change" | "unverified";
+  proofMethod?: "lean" | "type-erasure";
+  customAxioms?: number;
+}
+
+interface ParsedFileImports {
+  named: Map<string, { targetAbs: string; exportedName: string }>;
+  namespaces: Map<string, { targetAbs: string }>;
+}
+
+function collectResolvedImports(
+  sourceText: string,
+  absFilePath: string,
+  changedAbsSet: ReadonlySet<string>,
+  reader: VirtualFileReader,
+): ParsedFileImports {
+  const sf = ts.createSourceFile(absFilePath, sourceText, ts.ScriptTarget.Latest, true);
+  const named = new Map<string, { targetAbs: string; exportedName: string }>();
+  const namespaces = new Map<string, { targetAbs: string }>();
+  const dir = dirname(absFilePath);
+
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier) || !stmt.importClause) continue;
+    if (stmt.importClause.isTypeOnly) continue;
+    const hit = resolveTsModuleFile([dir], stmt.moduleSpecifier.text, reader);
+    if (!hit) continue;
+    const targetAbs = resolve(hit.filePath);
+    if (!changedAbsSet.has(targetAbs)) continue;
+
+    if (stmt.importClause.name) {
+      named.set(stmt.importClause.name.text, { targetAbs, exportedName: "default" });
+    }
+    const nb = stmt.importClause.namedBindings;
+    if (nb && ts.isNamedImports(nb)) {
+      for (const el of nb.elements) {
+        if (el.isTypeOnly) continue;
+        const local = el.name.text;
+        const exportedName = el.propertyName ? el.propertyName.text : local;
+        named.set(local, { targetAbs, exportedName });
+      }
+    } else if (nb && ts.isNamespaceImport(nb)) {
+      namespaces.set(nb.name.text, { targetAbs });
+    }
+  }
+
+  return { named, namespaces };
+}
+
+function collectExportedCallableMap(sourceText: string, fileName: string, units: readonly CallableUnit[]): Map<string, string> {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const unitNames = new Set(units.map((u) => u.name));
+  const map = new Map<string, string>();
+  for (const u of units) {
+    if (u.exported) map.set(u.name, u.name);
+  }
+  for (const stmt of sf.statements) {
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)) {
+      if (unitNames.has(stmt.name.text)) map.set("default", stmt.name.text);
+    } else if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+      if (unitNames.has(stmt.expression.text)) map.set("default", stmt.expression.text);
+    } else if (ts.isExportDeclaration(stmt) && !stmt.isTypeOnly && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) continue;
+        const exported = el.name.text;
+        const local = el.propertyName ? el.propertyName.text : exported;
+        if (unitNames.has(local)) map.set(exported, local);
+      }
+    }
+  }
+  return map;
+}
+
+function collectCallableAstNodes(sourceText: string, fileName: string): Map<string, ts.Node> {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const nodes = new Map<string, ts.Node>();
+  for (const stmt of sf.statements) {
+    if (hasModifier(stmt, ts.SyntaxKind.DeclareKeyword)) continue;
+    if (ts.isFunctionDeclaration(stmt) && stmt.name && stmt.body) {
+      nodes.set(stmt.name.text, stmt);
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          if (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) {
+            nodes.set(decl.name.text, decl);
+          } else {
+            let init: ts.Expression = decl.initializer;
+            while (ts.isParenthesizedExpression(init) || ts.isSatisfiesExpression(init)) init = init.expression;
+            if (ts.isIdentifier(init) && !nodes.has(decl.name.text)) nodes.set(decl.name.text, decl);
+          }
+        }
+      }
+    } else if (ts.isClassDeclaration(stmt) && stmt.name) {
+      const clsName = stmt.name.text;
+      for (const member of stmt.members) {
+        if (
+          (ts.isMethodDeclaration(member) && member.body && ts.isIdentifier(member.name)) ||
+          (ts.isGetAccessorDeclaration(member) && member.body && ts.isIdentifier(member.name)) ||
+          (ts.isPropertyDeclaration(member) && ts.isIdentifier(member.name) && member.initializer && ts.isArrowFunction(member.initializer))
+        ) {
+          nodes.set(`${clsName}__${member.name.text}`, member);
+        }
+      }
+    }
+  }
+  return nodes;
+}
+
+function collectScopedNamespaceMemberAccesses(
+  unitNodes: ReadonlyMap<string, ts.Node>,
+  rootUnitName: string,
+  callerUnits: ReadonlyMap<string, CallableUnit>,
+  nsName: string,
+): Set<string> {
+  const props = new Set<string>();
+  const visitedUnits = new Set<string>();
+  const queue = [rootUnitName];
+
+  const bindingBindsName = (b: ts.BindingName, target: string): boolean => {
+    if (ts.isIdentifier(b)) return b.text === target;
+    if (ts.isObjectBindingPattern(b)) return b.elements.some((el) => bindingBindsName(el.name, target));
+    if (ts.isArrayBindingPattern(b)) {
+      return b.elements.some((el) => ts.isBindingElement(el) && bindingBindsName(el.name, target));
+    }
+    return false;
+  };
+
+  const walkNode = (n: ts.Node, shadowed: boolean): void => {
+    if (shadowed) return;
+    if (
+      ts.isFunctionDeclaration(n) ||
+      ts.isMethodDeclaration(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isFunctionExpression(n)
+    ) {
+      const paramShadows = n.parameters.some((p) => bindingBindsName(p.name, nsName));
+      if (paramShadows) return;
+      if (n.body) walkNode(n.body, false);
+      return;
+    }
+    if (ts.isBlock(n)) {
+      let localShadow = false;
+      for (const s of n.statements) {
+        if (ts.isVariableStatement(s)) {
+          for (const d of s.declarationList.declarations) {
+            if (d.initializer) walkNode(d.initializer, localShadow);
+            if (bindingBindsName(d.name, nsName)) localShadow = true;
+          }
+        } else {
+          walkNode(s, localShadow);
+        }
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) && n.expression.text === nsName) {
+      props.add(n.name.text);
+    }
+    ts.forEachChild(n, (child) => walkNode(child, false));
+  };
+
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    if (visitedUnits.has(cur)) continue;
+    visitedUnits.add(cur);
+    const astNode = unitNodes.get(cur);
+    if (astNode) walkNode(astNode, false);
+    const u = callerUnits.get(cur);
+    if (!u) continue;
+    for (const ref of u.referencedIds) {
+      const target = callerUnits.get(ref);
+      if (target && !target.exported && !visitedUnits.has(ref)) queue.push(ref);
+    }
+  }
+  return props;
+}
+
+/** Determine which `added` callables in internal helper modules are soundly covered
+ *  because EVERY modified/renamed caller in the same diff that imports & invokes them
+ *  was formally proven in Lean (`verdict === "proven"`, `proofMethod === "lean"`, 0 custom axioms),
+ *  the helper module is NOT re-exported or listed in `package.json`, and no top-level
+ *  runtime side effects were added. Returns a map of `"${afterPath}::${unitName}" -> callerLabels[]`. */
+export function computeCrossFileCoveredAddedCallables(
+  files: readonly ChangedFile[],
+  addedPairs: readonly ChangedCallablePair[],
+  auditedNonAdded: readonly AuditedEntryOutcome[],
+  cwd: string,
+  opts: { afterReadFile?: VirtualFileReader; repoTsFiles?: readonly string[] } = {},
+): Map<string, string[]> {
+  const covered = new Map<string, string[]>();
+  if (addedPairs.length === 0 || auditedNonAdded.length === 0) return covered;
+
+  const normCwd = resolve(cwd);
+  const fileByAbs = new Map<string, ChangedFile>();
+  const textOverlay = new Map<string, string>();
+  for (const f of files) {
+    if (f.afterText !== null) {
+      const abs = resolve(normCwd, f.afterPath);
+      fileByAbs.set(abs, f);
+      textOverlay.set(abs, f.afterText);
+    }
+  }
+
+  const baseReader = opts.afterReadFile ?? readDiskTsFile;
+  const reader: VirtualFileReader = (absPath: string): string | null => {
+    const abs = resolve(absPath);
+    if (textOverlay.has(abs)) return textOverlay.get(abs)!;
+    return baseReader(abs);
+  };
+
+  const repoTsSet = new Set<string>(opts.repoTsFiles ?? []);
+  for (const f of files) {
+    if (f.afterText !== null) repoTsSet.add(f.afterPath);
+  }
+  const repoTsFiles = [...repoTsSet];
+
+  // Index callables, AST nodes, and exports per changed file.
+  const unitsByAbs = new Map<string, Map<string, CallableUnit>>();
+  const unitNodesByAbs = new Map<string, Map<string, ts.Node>>();
+  const exportsByAbs = new Map<string, Map<string, string>>();
+  const importsByAbs = new Map<string, ParsedFileImports>();
+  const changedAbsSet = new Set(fileByAbs.keys());
+
+  for (const [abs, f] of fileByAbs) {
+    const units = extractCallables(f.afterText!, f.afterPath);
+    unitsByAbs.set(abs, new Map(units.map((u) => [u.name, u])));
+    unitNodesByAbs.set(abs, collectCallableAstNodes(f.afterText!, f.afterPath));
+    exportsByAbs.set(abs, collectExportedCallableMap(f.afterText!, f.afterPath, units));
+    importsByAbs.set(abs, collectResolvedImports(f.afterText!, abs, changedAbsSet, reader));
+  }
+
+  // Group added pairs by target file and check module-level eligibility (pure + non-public).
+  const addedByAbs = new Map<string, Set<string>>();
+  for (const p of addedPairs) {
+    if (!p.afterName) continue;
+    const abs = resolve(normCwd, p.afterFile);
+    let set = addedByAbs.get(abs);
+    if (!set) {
+      set = new Set();
+      addedByAbs.set(abs, set);
+    }
+    set.add(p.afterName);
+  }
+
+  const eligibleTargetAbs = new Set<string>();
+  for (const abs of addedByAbs.keys()) {
+    const f = fileByAbs.get(abs);
+    if (!f || f.afterText === null) continue;
+    if (!hasNoAddedTopLevelEffects(f.afterText, f.afterPath, f.beforeText)) continue;
+    if (isFilePubliclyExposed(abs, normCwd, repoTsFiles, reader)) continue;
+    eligibleTargetAbs.add(abs);
+  }
+  if (eligibleTargetAbs.size === 0) return covered;
+
+  const isLeanProven = (e: AuditedEntryOutcome): boolean =>
+    e.verdict === "proven" && e.proofMethod === "lean" && (e.customAxioms ?? 0) === 0;
+
+  // Map each added callable key (`abs::unitName`) to all non-added modified/renamed callers referencing it.
+  const callersByTargetUnit = new Map<string, AuditedEntryOutcome[]>();
+  const addCaller = (targetAbs: string, targetUnit: string, caller: AuditedEntryOutcome): void => {
+    const key = `${targetAbs}::${targetUnit}`;
+    const arr = callersByTargetUnit.get(key);
+    if (arr) {
+      if (!arr.includes(caller)) arr.push(caller);
+    } else {
+      callersByTargetUnit.set(key, [caller]);
+    }
+  };
+
+  for (const entry of auditedNonAdded) {
+    if (entry.changeKind !== "modified" && entry.changeKind !== "renamed") continue;
+    const callerAbs = resolve(normCwd, entry.file);
+    const callerFile = fileByAbs.get(callerAbs);
+    const callerUnits = unitsByAbs.get(callerAbs);
+    const callerImports = importsByAbs.get(callerAbs);
+    if (!callerFile || !callerUnits || !callerImports) continue;
+
+    // For renamed entries (`old->new`), look up the after-name.
+    const unitName = entry.changeKind === "renamed" && entry.name.includes("->")
+      ? entry.name.split("->")[1]!
+      : entry.name;
+    const unit = callerUnits.get(unitName);
+    if (!unit) continue;
+
+    const allCallerNames = new Set(callerUnits.keys());
+    const refs = expandNonExportedRefs(unit.referencedIds, callerUnits, allCallerNames);
+
+    for (const [localName, imp] of callerImports.named) {
+      if (!eligibleTargetAbs.has(imp.targetAbs) || imp.targetAbs === callerAbs) continue;
+      if (!refs.has(localName)) continue;
+      const targetUnitName = exportsByAbs.get(imp.targetAbs)?.get(imp.exportedName);
+      if (targetUnitName && addedByAbs.get(imp.targetAbs)?.has(targetUnitName)) {
+        addCaller(imp.targetAbs, targetUnitName, entry);
+      }
+    }
+    for (const [nsName, imp] of callerImports.namespaces) {
+      if (!eligibleTargetAbs.has(imp.targetAbs) || imp.targetAbs === callerAbs) continue;
+      if (!refs.has(nsName)) continue;
+      const callerUnitNodes = unitNodesByAbs.get(callerAbs);
+      if (!callerUnitNodes) continue;
+      const accessed = collectScopedNamespaceMemberAccesses(callerUnitNodes, unitName, callerUnits, nsName);
+      const targetExports = exportsByAbs.get(imp.targetAbs);
+      if (!targetExports) continue;
+      for (const prop of accessed) {
+        const targetUnitName = targetExports.get(prop);
+        if (targetUnitName && addedByAbs.get(imp.targetAbs)?.has(targetUnitName)) {
+          addCaller(imp.targetAbs, targetUnitName, entry);
+        }
+      }
+    }
+  }
+
+  // Propagate caller sets transitively across added helpers (both within the same helper file
+  // and across multi-hop newly-added helper files).
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [key, callers] of [...callersByTargetUnit.entries()]) {
+      const sepIdx = key.lastIndexOf("::");
+      const curAbs = key.slice(0, sepIdx);
+      const curUnitName = key.slice(sepIdx + 2);
+      const curUnits = unitsByAbs.get(curAbs);
+      const curUnit = curUnits?.get(curUnitName);
+      if (!curUnits || !curUnit) continue;
+
+      // In-file helpers referenced by this added unit.
+      for (const ref of curUnit.referencedIds) {
+        if (addedByAbs.get(curAbs)?.has(ref)) {
+          const nextKey = `${curAbs}::${ref}`;
+          const prevLen = callersByTargetUnit.get(nextKey)?.length ?? 0;
+          for (const c of callers) addCaller(curAbs, ref, c);
+          if ((callersByTargetUnit.get(nextKey)?.length ?? 0) > prevLen) changed = true;
+        }
+      }
+      // Cross-file helpers imported & referenced by this added unit.
+      const curImports = importsByAbs.get(curAbs);
+      if (curImports) {
+        for (const [localName, imp] of curImports.named) {
+          if (!eligibleTargetAbs.has(imp.targetAbs) || imp.targetAbs === curAbs) continue;
+          if (!curUnit.referencedIds.has(localName)) continue;
+          const nextUnit = exportsByAbs.get(imp.targetAbs)?.get(imp.exportedName);
+          if (nextUnit && addedByAbs.get(imp.targetAbs)?.has(nextUnit)) {
+            const nextKey = `${imp.targetAbs}::${nextUnit}`;
+            const prevLen = callersByTargetUnit.get(nextKey)?.length ?? 0;
+            for (const c of callers) addCaller(imp.targetAbs, nextUnit, c);
+            if ((callersByTargetUnit.get(nextKey)?.length ?? 0) > prevLen) changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  // An added callable is soundly covered iff it has >= 1 modified/renamed caller AND EVERY
+  // modified/renamed caller referencing it was formally proven in Lean (0 custom axioms).
+  for (const [key, callers] of callersByTargetUnit) {
+    if (callers.length === 0) continue;
+    if (!callers.every(isLeanProven)) continue;
+    const sepIdx = key.lastIndexOf("::");
+    const targetAbs = key.slice(0, sepIdx);
+    const targetUnit = key.slice(sepIdx + 2);
+    const targetFile = fileByAbs.get(targetAbs);
+    if (!targetFile) continue;
+    covered.set(
+      `${targetFile.afterPath}::${targetUnit}`,
+      callers.map((c) => `${c.file}::${c.displayName}`),
+    );
+  }
+
+  return covered;
 }

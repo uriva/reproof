@@ -8,10 +8,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectUnverifiedDiagnostics } from "../dist/diagnostics.js";
 import { desugarClasses } from "../dist/desugar-classes.js";
-import { extractChangedCallables } from "../dist/diff-extract.js";
+import { computeCrossFileCoveredAddedCallables, extractChangedCallables } from "../dist/diff-extract.js";
 import { fuzzSourcePair } from "../dist/fuzz.js";
 import { loadLibraryExports } from "../dist/libload.js";
 import { parseLeanAxioms } from "../dist/proof.js";
+import { CrossFileTypeLoader, resolveConstInitCrossFile, resolvePackageDtsExport } from "../dist/resolve-types.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = join(repoRoot, "dist", "cli.js");
@@ -2191,6 +2192,252 @@ export class ShadowChild extends ShadowBuiltinBase {
       );
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- Cross-file internal helper coverage & generic npm .d.ts / cross-file const-init resolution ----
+  await test("unit: resolveConstInitCrossFile and resolvePackageDtsExport resolve cross-file consts, bundled .d.ts aliases, and @types/*", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-dts-res-"));
+    try {
+      mkdirSync(join(tmpDir, "src", "utils"), { recursive: true });
+      writeFileSync(join(tmpDir, "src", "constants.ts"), `export const MODES = ["fast", "safe", "strict"] as const;\n`);
+      writeFileSync(join(tmpDir, "src", "types.ts"), `import type { MODES } from "./constants";\nexport type Mode = typeof MODES[number];\n`);
+
+      // Bundled package with Rollup-style chunk aliases and exports pointing to .js (sibling .d.ts).
+      const pkgA = join(tmpDir, "node_modules", "synth-sem");
+      mkdirSync(join(pkgA, "dist"), { recursive: true });
+      writeFileSync(
+        join(pkgA, "package.json"),
+        JSON.stringify({ name: "synth-sem", version: "1.2.3", exports: { ".": "./dist/index.js" } }),
+      );
+      writeFileSync(join(pkgA, "dist", "index.js"), `export const parseTag = (s) => s;\n`);
+      writeFileSync(
+        join(pkgA, "dist", "chunk-a.d.ts"),
+        `interface TagRecord { label: string; level: number; }\ndeclare function parseTag(s: string): TagRecord | null;\ndeclare function parseTag(s: TagRecord): TagRecord | null;\nexport { parseTag as d, TagRecord as v };\n`,
+      );
+      writeFileSync(
+        join(pkgA, "dist", "index.d.ts"),
+        `import { d as parseTag, v as TagRecord } from "./chunk-a.js";\nexport { parseTag, type TagRecord };\n`,
+      );
+
+      // Pure JS package with separate @types/* using `export =`.
+      const pkgB = join(tmpDir, "node_modules", "synth-ast");
+      const typesB = join(tmpDir, "node_modules", "@types", "synth-ast");
+      mkdirSync(pkgB, { recursive: true });
+      mkdirSync(typesB, { recursive: true });
+      writeFileSync(join(pkgB, "package.json"), JSON.stringify({ name: "synth-ast", version: "2.0.0", main: "index.js" }));
+      writeFileSync(join(pkgB, "index.js"), `module.exports = {};\n`);
+      writeFileSync(join(typesB, "package.json"), JSON.stringify({ name: "@types/synth-ast", version: "2.0.1", types: "index.d.ts" }));
+      writeFileSync(join(typesB, "index.d.ts"), `declare namespace api { interface Node { kind: string; } }\nexport = api;\n`);
+
+      const loader = new CrossFileTypeLoader([join(tmpDir, "src", "utils")]);
+      const typesEnv = loader.loadModule(join(tmpDir, "src", "utils"), "../types");
+      assert.ok(typesEnv, "expected ../types module to load");
+      const modeInit = resolveConstInitCrossFile(typesEnv, "MODES", loader);
+      assert.ok(modeInit, "expected cross-file MODES const initializer");
+      assert.ok(modeInit.init.getText(modeInit.env.sf).includes('"fast"'));
+
+      const fnHit = resolvePackageDtsExport(loader, join(tmpDir, "src", "utils"), "synth-sem", "parseTag");
+      assert.ok(fnHit && fnHit.kind === "function", `expected function export, got ${fnHit?.kind}`);
+      assert.equal(fnHit.decls.length, 2, "expected both function overloads");
+      assert.equal(fnHit.pkgVersion, "1.2.3");
+      const origHash = fnHit.contentHash;
+
+      const recHit = resolvePackageDtsExport(loader, join(tmpDir, "src", "utils"), "synth-sem", "TagRecord");
+      assert.ok(recHit && recHit.kind === "interface", `expected interface export, got ${recHit?.kind}`);
+      assert.equal(recHit.node.name.text, "TagRecord");
+
+      // Mutating package version/runtime must change contentHash.
+      writeFileSync(
+        join(pkgA, "package.json"),
+        JSON.stringify({ name: "synth-sem", version: "1.2.4", exports: { ".": "./dist/index.js" } }),
+      );
+      const loader2 = new CrossFileTypeLoader([join(tmpDir, "src", "utils")]);
+      const fnHit2 = resolvePackageDtsExport(loader2, join(tmpDir, "src", "utils"), "synth-sem", "parseTag");
+      assert.ok(fnHit2 && fnHit2.contentHash !== origHash, "expected package version bump to change contentHash");
+
+      const astHit = resolvePackageDtsExport(loader, join(tmpDir, "src", "utils"), "synth-ast", "default");
+      assert.ok(astHit && astHit.kind === "namespace", `expected @types namespace export, got ${astHit?.kind}`);
+      assert.equal(astHit.pkgVersion, "2.0.0+types:2.0.1");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("unit: computeCrossFileCoveredAddedCallables covers Lean-proven internal helpers and rejects uncalled/re-exported/entrypoint/effectful/unproven cases", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-cross-cover-"));
+    try {
+      const helperText = `function normalizeStep(n: number): number { return n + 1; }\nexport function sharedScale(n: number, k: number): number { return normalizeStep(n) * k; }\nexport function unusedExtra(n: number): number { return n * 9; }\n`;
+      const callerAText = `import { sharedScale } from "./shared/scale";\nexport function calcA(n: number): number { return sharedScale(n, 2); }\n`;
+      const callerBText = `import { sharedScale } from "./shared/scale";\nexport function calcB(n: number): number { return sharedScale(n, 3); }\n`;
+
+      const files = [
+        { status: "A", beforePath: "src/shared/scale.ts", afterPath: "src/shared/scale.ts", beforeText: null, afterText: helperText },
+        { status: "M", beforePath: "src/a.ts", afterPath: "src/a.ts", beforeText: `export function calcA(n: number): number { return (n + 1) * 2; }\n`, afterText: callerAText },
+        { status: "M", beforePath: "src/b.ts", afterPath: "src/b.ts", beforeText: `export function calcB(n: number): number { return (n + 1) * 3; }\n`, afterText: callerBText },
+      ];
+      const addedPairs = extractChangedCallables(files[0]).filter((p) => p.changeKind === "added");
+      const allProven = [
+        { file: "src/a.ts", name: "calcA", displayName: "calcA", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0 },
+        { file: "src/b.ts", name: "calcB", displayName: "calcB", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0 },
+      ];
+
+      // 1. Positive: sharedScale + private normalizeStep covered; unusedExtra stays uncovered.
+      const cov1 = computeCrossFileCoveredAddedCallables(files, addedPairs, allProven, tmpDir);
+      assert.ok(cov1.has("src/shared/scale.ts::sharedScale"), "sharedScale should be covered");
+      assert.ok(cov1.has("src/shared/scale.ts::normalizeStep"), "private normalizeStep should be covered transitively");
+      assert.equal(cov1.has("src/shared/scale.ts::unusedExtra"), false, "uncalled unusedExtra must stay uncovered");
+
+      // 2. Negative: if ANY caller is unverified (not Lean-proven), sharedScale must NOT be covered.
+      const oneUnverified = [
+        allProven[0],
+        { ...allProven[1], verdict: "unverified", proofMethod: undefined },
+      ];
+      const covUnv = computeCrossFileCoveredAddedCallables(files, addedPairs, oneUnverified, tmpDir);
+      assert.equal(covUnv.size, 0, "unverified caller must block cross-file helper coverage");
+
+      // 3. Negative: if re-exported by a barrel file, must NOT be covered.
+      const filesWithBarrel = [
+        ...files,
+        { status: "M", beforePath: "src/index.ts", afterPath: "src/index.ts", beforeText: "", afterText: `export { sharedScale } from "./shared/scale";\n` },
+      ];
+      const covBarrel = computeCrossFileCoveredAddedCallables(filesWithBarrel, addedPairs, allProven, tmpDir);
+      assert.equal(covBarrel.size, 0, "re-exported helper module must NOT be covered");
+
+      // 4. Negative: if listed in package.json exports (exact OR multi-segment wildcard) or malformed package.json, must NOT be covered.
+      writeFileSync(
+        join(tmpDir, "package.json"),
+        JSON.stringify({ name: "pkg", exports: { "./scale": "./dist/shared/scale.js" } }),
+      );
+      const covPkg = computeCrossFileCoveredAddedCallables(files, addedPairs, allProven, tmpDir);
+      assert.equal(covPkg.size, 0, "package.json exact entrypoint must NOT be covered");
+      writeFileSync(
+        join(tmpDir, "package.json"),
+        JSON.stringify({ name: "pkg", exports: { "./*": "./dist/*.js" } }),
+      );
+      const covPkgWild = computeCrossFileCoveredAddedCallables(files, addedPairs, allProven, tmpDir);
+      assert.equal(covPkgWild.size, 0, "package.json multi-segment wildcard export must NOT be covered");
+      writeFileSync(join(tmpDir, "package.json"), "{ invalid json");
+      const covPkgBad = computeCrossFileCoveredAddedCallables(files, addedPairs, allProven, tmpDir);
+      assert.equal(covPkgBad.size, 0, "malformed package.json must fail closed");
+      rmSync(join(tmpDir, "package.json"));
+
+      // 4b. Negative: two-step re-export (`import { ... }; export { ... }` or `export default`) must NOT be covered.
+      const filesTwoStepBarrel = [
+        ...files,
+        {
+          status: "M",
+          beforePath: "src/index.ts",
+          afterPath: "src/index.ts",
+          beforeText: "",
+          afterText: `import { sharedScale } from "./shared/scale";\nexport { sharedScale };\n`,
+        },
+      ];
+      assert.equal(
+        computeCrossFileCoveredAddedCallables(filesTwoStepBarrel, addedPairs, allProven, tmpDir).size,
+        0,
+        "two-step re-exported helper module must NOT be covered",
+      );
+
+      // 5. Negative: if helper file has top-level side effects (incl. computed key, destructuring default, Object.freeze/assign on ident), must NOT be covered.
+      for (const badInit of [
+        `console.log("init");`,
+        `const BAD_KEY = { [Date.now()]: 1 };`,
+        `const { a = Date.now() } = {};`,
+        `const FROZEN = Object.freeze(globalThis);`,
+        `const ASSIGNED = Object.assign(globalThis, { x: 1 });`,
+      ]) {
+        const effectFiles = [
+          { ...files[0], afterText: `${badInit}\n${helperText}` },
+          files[1],
+          files[2],
+        ];
+        const covEff = computeCrossFileCoveredAddedCallables(effectFiles, addedPairs, allProven, tmpDir);
+        assert.equal(covEff.size, 0, `helper with impure top-level '${badInit}' must NOT be covered`);
+      }
+
+      // 6. Scoped namespace member access: `ns.unusedExtra` in another function must NOT be attributed to proven caller `calcA`.
+      const nsCallerText = `import * as scaleMod from "./shared/scale";\nexport function calcA(n: number): number { return scaleMod.sharedScale(n, 2); }\nexport function otherFn(n: number): number { return scaleMod.unusedExtra(n); }\n`;
+      const nsFiles = [
+        files[0],
+        { ...files[1], afterText: nsCallerText },
+      ];
+      const nsCov = computeCrossFileCoveredAddedCallables(nsFiles, addedPairs, [allProven[0]], tmpDir);
+      assert.ok(nsCov.has("src/shared/scale.ts::sharedScale"), "namespace-called sharedScale should be covered");
+      assert.equal(
+        nsCov.has("src/shared/scale.ts::unusedExtra"),
+        false,
+        "namespace member accessed only in a different function must NOT be falsely covered",
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  // ---- E2E: cross-file extracted internal helper module proves clean under --strict (exit 0) ----
+  writeRel(
+    "src/dedup-left.ts",
+    `export function leftScore(x: number): number {
+  const base = x + 1;
+  return base * 2;
+}
+`,
+  );
+  writeRel(
+    "src/dedup-right.ts",
+    `export function rightScore(x: number): number {
+  const base = x + 1;
+  return base * 3;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "cross-file dedup base");
+  const crossDedupBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/shared-score.ts",
+    `function bumpBase(x: number): number {
+  return x + 1;
+}
+
+export function scaledScore(x: number, factor: number): number {
+  return bumpBase(x) * factor;
+}
+`,
+  );
+  writeRel(
+    "src/dedup-left.ts",
+    `import { scaledScore } from "./shared-score";
+
+export function leftScore(x: number): number {
+  return scaledScore(x, 2);
+}
+`,
+  );
+  writeRel(
+    "src/dedup-right.ts",
+    `import { scaledScore } from "./shared-score";
+
+export function rightScore(x: number): number {
+  return scaledScore(x, 3);
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "cross-file dedup clean");
+  const crossDedupClean = git("rev-parse", "HEAD");
+
+  await test("e2e: cross-file extracted internal helper module passes reproof diff --strict (exit 0, 0 axioms)", () => {
+    const res = runDiff([`${crossDedupBase}..${crossDedupClean}`, "--strict", "--json"]);
+    assert.equal(res.status, 0, `expected exit 0 under --strict, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    assert.equal(report.counts.proven, 2);
+    for (const name of ["leftScore", "rightScore"]) {
+      const entry = report.entries.find((e) => e.displayName === name);
+      assert.ok(entry && entry.verdict === "proven" && entry.proofMethod === "lean" && entry.customAxioms === 0);
     }
   });
 } finally {

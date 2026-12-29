@@ -3,6 +3,7 @@
 // `.js` -> `.ts` ESM specifiers, extensionless paths, `/index.ts`, `.d.ts` for
 // type-only loading, and barrel re-exports) using an optional virtual file reader
 // so git-ref diffs never leak working-tree edits.
+import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import ts from "typescript";
@@ -21,6 +22,11 @@ export interface ModuleTypeEnv {
   typeAliases: Map<string, ts.TypeNode>;
   interfaces: Map<string, ts.InterfaceDeclaration>;
   classes: Map<string, ts.ClassDeclaration>;
+  constInits: Map<string, ts.Expression>;
+  functions: Map<string, ts.FunctionDeclaration[]>;
+  localExports: Map<string, string>;
+  exportEquals?: string;
+  namespaces: Map<string, ts.ModuleDeclaration[]>;
   importedFrom: Map<string, ImportedSymbol>;
   reexports: Map<string, ImportedSymbol>;
   starReexports: string[];
@@ -426,6 +432,11 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
   const typeAliases = new Map<string, ts.TypeNode>();
   const interfaces = new Map<string, ts.InterfaceDeclaration>();
   const classes = new Map<string, ts.ClassDeclaration>();
+  const constInits = new Map<string, ts.Expression>();
+  const functions = new Map<string, ts.FunctionDeclaration[]>();
+  const localExports = new Map<string, string>();
+  const namespaces = new Map<string, ts.ModuleDeclaration[]>();
+  let exportEquals: string | undefined;
   const importedFrom = new Map<string, ImportedSymbol>();
   const reexports = new Map<string, ImportedSymbol>();
   const starReexports: string[] = [];
@@ -445,6 +456,16 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
           importedFrom.set(local, { spec, exportedName });
         }
       }
+    } else if (ts.isImportEqualsDeclaration(stmt) && ts.isExternalModuleReference(stmt.moduleReference)) {
+      if (ts.isStringLiteral(stmt.moduleReference.expression)) {
+        importedFrom.set(stmt.name.text, { spec: stmt.moduleReference.expression.text, exportedName: "default" });
+      }
+    } else if (ts.isExportAssignment(stmt)) {
+      if (stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+        exportEquals = stmt.expression.text;
+      } else if (!stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+        localExports.set("default", stmt.expression.text);
+      }
     } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const spec = stmt.moduleSpecifier.text;
       if (!stmt.exportClause) {
@@ -456,20 +477,292 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
           reexports.set(exported, { spec, exportedName: sourceName });
         }
       }
+    } else if (ts.isExportDeclaration(stmt) && !stmt.moduleSpecifier && stmt.exportClause && ts.isNamedExports(stmt.exportClause)) {
+      for (const el of stmt.exportClause.elements) {
+        const exported = el.name.text;
+        const local = el.propertyName ? el.propertyName.text : exported;
+        localExports.set(exported, local);
+      }
     } else if (ts.isTypeAliasDeclaration(stmt) && hasOnlyDefaultTypeParams(stmt.typeParameters)) {
       typeAliases.set(stmt.name.text, stmt.type);
     } else if (ts.isInterfaceDeclaration(stmt) && hasOnlyDefaultTypeParams(stmt.typeParameters)) {
       interfaces.set(stmt.name.text, stmt);
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       classes.set(stmt.name.text, stmt);
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      const list = functions.get(stmt.name.text);
+      if (list) list.push(stmt);
+      else functions.set(stmt.name.text, [stmt]);
+    } else if (ts.isVariableStatement(stmt) && (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          constInits.set(decl.name.text, decl.initializer);
+        }
+      }
+    } else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) {
+      const list = namespaces.get(stmt.name.text);
+      if (list) list.push(stmt);
+      else namespaces.set(stmt.name.text, [stmt]);
     }
   }
 
-  return { dir, sf, typeAliases, interfaces, classes, importedFrom, reexports, starReexports };
+  // Mirror local `export { localName as exportedName }` aliases (common in bundled `.d.ts` files)
+  // so downstream type/export lookups work seamlessly without colliding with existing local names.
+  for (const [exported, local] of localExports) {
+    const imp = importedFrom.get(local);
+    if (imp && !reexports.has(exported)) reexports.set(exported, imp);
+    if (typeAliases.has(local) && !typeAliases.has(exported)) typeAliases.set(exported, typeAliases.get(local)!);
+    if (interfaces.has(local) && !interfaces.has(exported)) interfaces.set(exported, interfaces.get(local)!);
+    if (classes.has(local) && !classes.has(exported)) classes.set(exported, classes.get(local)!);
+    if (constInits.has(local) && !constInits.has(exported)) constInits.set(exported, constInits.get(local)!);
+    if (functions.has(local) && !functions.has(exported)) functions.set(exported, functions.get(local)!);
+    if (namespaces.has(local) && !namespaces.has(exported)) namespaces.set(exported, namespaces.get(local)!);
+  }
+
+  return {
+    dir,
+    sf,
+    typeAliases,
+    interfaces,
+    classes,
+    constInits,
+    functions,
+    localExports,
+    exportEquals,
+    namespaces,
+    importedFrom,
+    reexports,
+    starReexports,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Generic npm package `.d.ts` discovery (exports, types/typings, @types/*)
+// ---------------------------------------------------------------------------
+
+export interface ResolvedPackageDts {
+  filePath: string;
+  text: string;
+  pkgName: string;
+  pkgVersion: string;
+  pkgRoot: string;
+  runtimeEntryPath?: string;
+}
+
+function parseBarePackageSpecifier(spec: string): { pkgName: string; subpath: string } | undefined {
+  if (!spec || isRelativeSpecifier(spec) || spec.startsWith("node:") || isAbsolute(spec)) return undefined;
+  const parts = spec.split("/");
+  if (spec.startsWith("@")) {
+    if (parts.length < 2 || !parts[1]) return undefined;
+    const pkgName = `${parts[0]}/${parts[1]}`;
+    const rest = parts.slice(2).join("/");
+    return { pkgName, subpath: rest ? `./${rest}` : "." };
+  }
+  const pkgName = parts[0]!;
+  const rest = parts.slice(1).join("/");
+  return { pkgName, subpath: rest ? `./${rest}` : "." };
+}
+
+function candidateDtsForTarget(pkgRoot: string, rawTarget: string): string[] {
+  const full = resolve(pkgRoot, rawTarget);
+  if (isDeclFile(full)) return [full];
+  const m = /^(.*)\.(?:[cm]?js)$/i.exec(full);
+  if (m) {
+    const stem = m[1]!;
+    if (full.endsWith(".mjs")) return [`${stem}.d.mts`, `${stem}.d.ts`];
+    if (full.endsWith(".cjs")) return [`${stem}.d.cts`, `${stem}.d.ts`];
+    return [`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`];
+  }
+  return [`${full}.d.ts`, `${full}.d.mts`, `${full}.d.cts`, join(full, "index.d.ts")];
+}
+
+function collectExportTargetsForConditions(node: unknown, out: string[]): void {
+  if (typeof node === "string") {
+    out.push(node);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) collectExportTargetsForConditions(item, out);
+    return;
+  }
+  if (!node || typeof node !== "object") return;
+  const obj = node as Record<string, unknown>;
+  const priority = ["types", "import", "node", "default", "require"];
+  for (const key of priority) {
+    if (key in obj) collectExportTargetsForConditions(obj[key], out);
+  }
+  for (const [key, val] of Object.entries(obj)) {
+    if (!priority.includes(key)) collectExportTargetsForConditions(val, out);
+  }
+}
+
+function matchPackageExportsTargets(exportsField: unknown, subpath: string): string[] {
+  if (typeof exportsField === "string") {
+    return subpath === "." ? [exportsField] : [];
+  }
+  if (!exportsField || typeof exportsField !== "object" || Array.isArray(exportsField)) {
+    return [];
+  }
+  const obj = exportsField as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  const isSubpathMap = keys.some((k) => k === "." || k.startsWith("./"));
+  if (!isSubpathMap) {
+    if (subpath !== ".") return [];
+    const out: string[] = [];
+    collectExportTargetsForConditions(obj, out);
+    return out;
+  }
+  if (subpath in obj) {
+    const out: string[] = [];
+    collectExportTargetsForConditions(obj[subpath], out);
+    return out;
+  }
+  // Wildcard subpath patterns (e.g. "./*": "./dist/*.js")
+  const hits: Array<{ prefixLen: number; rawTargets: string[]; matched: string }> = [];
+  for (const [pattern, val] of Object.entries(obj)) {
+    const star = pattern.indexOf("*");
+    if (star < 0 || pattern.indexOf("*", star + 1) >= 0) continue;
+    const prefix = pattern.slice(0, star);
+    const suffix = pattern.slice(star + 1);
+    if (subpath.length >= prefix.length + suffix.length && subpath.startsWith(prefix) && subpath.endsWith(suffix)) {
+      const rawTargets: string[] = [];
+      collectExportTargetsForConditions(val, rawTargets);
+      hits.push({
+        prefixLen: prefix.length,
+        rawTargets,
+        matched: subpath.slice(prefix.length, subpath.length - suffix.length),
+      });
+    }
+  }
+  hits.sort((a, b) => b.prefixLen - a.prefixLen);
+  const out: string[] = [];
+  for (const hit of hits) {
+    for (const t of hit.rawTargets) out.push(t.replace(/\*/g, hit.matched));
+  }
+  return out;
+}
+
+function tryResolveDtsInPackageDir(
+  pkgRoot: string,
+  subpath: string,
+): ResolvedPackageDts | undefined {
+  const pkgJsonPath = join(pkgRoot, "package.json");
+  const pkgJsonText = readDiskTsFile(pkgJsonPath);
+  if (pkgJsonText === null) return undefined;
+  let pkg: Record<string, unknown>;
+  try {
+    pkg = JSON.parse(pkgJsonText) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const pkgName = typeof pkg.name === "string" ? pkg.name : "";
+  const pkgVersion = typeof pkg.version === "string" ? pkg.version : "0.0.0";
+
+  const tryTargetList = (targets: string[]): ResolvedPackageDts | undefined => {
+    let runtimeEntryPath: string | undefined;
+    for (const raw of targets) {
+      const absRaw = resolve(pkgRoot, raw);
+      if (!isDeclFile(absRaw) && readDiskTsFile(absRaw) !== null) {
+        runtimeEntryPath = absRaw;
+        break;
+      }
+    }
+    for (const raw of targets) {
+      for (const cand of candidateDtsForTarget(pkgRoot, raw)) {
+        const text = readDiskTsFile(cand);
+        if (text !== null) {
+          return { filePath: cand, text, pkgName, pkgVersion, pkgRoot, runtimeEntryPath };
+        }
+      }
+    }
+    return undefined;
+  };
+
+  if (pkg.exports !== undefined) {
+    const expTargets = matchPackageExportsTargets(pkg.exports, subpath);
+    const hit = tryTargetList(expTargets);
+    if (hit) return hit;
+  }
+
+  const fallbackTargets: string[] = [];
+  if (subpath === ".") {
+    if (typeof pkg.types === "string") fallbackTargets.push(pkg.types);
+    if (typeof pkg.typings === "string") fallbackTargets.push(pkg.typings);
+    if (typeof pkg.module === "string") fallbackTargets.push(pkg.module);
+    if (typeof pkg.main === "string") fallbackTargets.push(pkg.main);
+    fallbackTargets.push("./index.d.ts", "./index.d.mts", "./index.d.cts");
+  } else {
+    fallbackTargets.push(subpath);
+  }
+  return tryTargetList(fallbackTargets);
+}
+
+/** Generically resolve a bare npm package specifier (e.g. `"example-pkg"`, `"@scope/pkg/sub"`)
+ *  to its installed TypeScript `.d.ts` declaration file via `node_modules` and `@types/*`. */
+export function resolvePackageDtsFile(
+  searchDirs: readonly string[],
+  spec: string,
+): ResolvedPackageDts | undefined {
+  const parsed = parseBarePackageSpecifier(spec);
+  if (!parsed) return undefined;
+  const { pkgName, subpath } = parsed;
+  const typesPkgName = pkgName.startsWith("@")
+    ? `@types/${pkgName.slice(1).replace("/", "__")}`
+    : `@types/${pkgName}`;
+
+  const visitedDirs = new Set<string>();
+  const tryPkgName = (targetPkg: string): ResolvedPackageDts | undefined => {
+    for (const startDir of searchDirs) {
+      if (!startDir) continue;
+      let dir = resolve(startDir);
+      for (;;) {
+        const key = `${targetPkg}|${dir}`;
+        if (!visitedDirs.has(key)) {
+          visitedDirs.add(key);
+          const pkgRoot = join(dir, "node_modules", targetPkg);
+          const hit = tryResolveDtsInPackageDir(pkgRoot, subpath);
+          if (hit) return hit;
+        }
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    }
+    return undefined;
+  };
+
+  const direct = tryPkgName(pkgName);
+  if (direct) return direct;
+  const fromAtTypes = tryPkgName(typesPkgName);
+  if (fromAtTypes) {
+    // Also attach the runtime package's own version if installed alongside @types/*.
+    for (const startDir of searchDirs) {
+      if (!startDir) continue;
+      let dir = resolve(startDir);
+      for (;;) {
+        const runtimePkgText = readDiskTsFile(join(dir, "node_modules", pkgName, "package.json"));
+        if (runtimePkgText !== null) {
+          try {
+            const rpkg = JSON.parse(runtimePkgText) as Record<string, unknown>;
+            const ver = typeof rpkg.version === "string" ? rpkg.version : fromAtTypes.pkgVersion;
+            return { ...fromAtTypes, pkgName, pkgVersion: `${ver}+types:${fromAtTypes.pkgVersion}` };
+          } catch {
+            // keep @types metadata
+          }
+        }
+        const parent = dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+      }
+    }
+  }
+  return fromAtTypes;
 }
 
 export class CrossFileTypeLoader {
   private readonly cache = new Map<string, ModuleTypeEnv>();
+  private readonly pkgMetaByFile = new Map<string, ResolvedPackageDts>();
+  private readonly diskBackedDirs = new Set<string>();
 
   constructor(
     private readonly fallbackDirs: readonly string[],
@@ -479,13 +772,43 @@ export class CrossFileTypeLoader {
   loadModule(fromDir: string, spec: string): ModuleTypeEnv | undefined {
     const dirs = fromDir ? [fromDir, ...this.fallbackDirs] : this.fallbackDirs;
     const hit = resolveTsModuleFile(dirs, spec, this.readFile, { allowDeclFiles: true });
-    if (!hit) return undefined;
-    const cached = this.cache.get(hit.filePath);
+    if (hit) {
+      const cached = this.cache.get(hit.filePath);
+      if (cached) return cached;
+      const sf = ts.createSourceFile(hit.filePath, hit.text, ts.ScriptTarget.Latest, true);
+      const env = collectModuleTypes(sf, dirname(hit.filePath));
+      this.cache.set(hit.filePath, env);
+      return env;
+    }
+    // For relative imports inside a disk-loaded package `.d.ts` file (e.g. `node_modules`),
+    // read directly from disk since virtual git-ref readers do not include `node_modules`.
+    const absFrom = fromDir ? resolve(fromDir) : "";
+    if (isRelativeSpecifier(spec) && absFrom && (this.diskBackedDirs.has(absFrom) || absFrom.includes(`${sep}node_modules${sep}`))) {
+      const diskHit = resolveTsModuleFile([absFrom], spec, readDiskTsFile, { allowDeclFiles: true });
+      if (diskHit) {
+        this.diskBackedDirs.add(dirname(resolve(diskHit.filePath)));
+        const cached = this.cache.get(diskHit.filePath);
+        if (cached) return cached;
+        const sf = ts.createSourceFile(diskHit.filePath, diskHit.text, ts.ScriptTarget.Latest, true);
+        const env = collectModuleTypes(sf, dirname(diskHit.filePath));
+        this.cache.set(diskHit.filePath, env);
+        return env;
+      }
+    }
+    const pkgHit = resolvePackageDtsFile(dirs, spec);
+    if (!pkgHit) return undefined;
+    this.pkgMetaByFile.set(pkgHit.filePath, pkgHit);
+    this.diskBackedDirs.add(dirname(resolve(pkgHit.filePath)));
+    const cached = this.cache.get(pkgHit.filePath);
     if (cached) return cached;
-    const sf = ts.createSourceFile(hit.filePath, hit.text, ts.ScriptTarget.Latest, true);
-    const env = collectModuleTypes(sf, dirname(hit.filePath));
-    this.cache.set(hit.filePath, env);
+    const sf = ts.createSourceFile(pkgHit.filePath, pkgHit.text, ts.ScriptTarget.Latest, true);
+    const env = collectModuleTypes(sf, dirname(pkgHit.filePath));
+    this.cache.set(pkgHit.filePath, env);
     return env;
+  }
+
+  getPackageMeta(filePath: string): ResolvedPackageDts | undefined {
+    return this.pkgMetaByFile.get(resolve(filePath));
   }
 
   /** Load a sibling declaration file (`.d.ts`/`.d.mts`/`.d.cts`) for a `.ts`
@@ -508,6 +831,162 @@ export class CrossFileTypeLoader {
     }
     return undefined;
   }
+}
+
+/** Resolve a top-level `const` initializer across file/import/re-export chains
+ *  (e.g. `type Mode = typeof MODE_CHOICES[number]` where `MODE_CHOICES` is imported). */
+export function resolveConstInitCrossFile(
+  env: ModuleTypeEnv,
+  name: string,
+  loader: CrossFileTypeLoader,
+  visited = new Set<string>(),
+): { init: ts.Expression; env: ModuleTypeEnv } | undefined {
+  const key = `${env.sf.fileName}:${name}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  const direct = env.constInits.get(name);
+  if (direct) return { init: direct, env };
+
+  const aliased = env.localExports.get(name);
+  if (aliased && env.constInits.has(aliased)) {
+    return { init: env.constInits.get(aliased)!, env };
+  }
+
+  const reexp = env.reexports.get(name);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveConstInitCrossFile(next, reexp.exportedName, loader, visited);
+  }
+
+  const imp = env.importedFrom.get(name);
+  if (imp) {
+    const next = loader.loadModule(env.dir, imp.spec);
+    if (next) return resolveConstInitCrossFile(next, imp.exportedName, loader, visited);
+  }
+
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveConstInitCrossFile(next, name, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+type ResolvedDtsExportBody =
+  | { kind: "function"; decls: ts.FunctionDeclaration[]; env: ModuleTypeEnv }
+  | { kind: "interface"; node: ts.InterfaceDeclaration; env: ModuleTypeEnv }
+  | { kind: "typeAlias"; node: ts.TypeNode; env: ModuleTypeEnv }
+  | { kind: "class"; node: ts.ClassDeclaration; env: ModuleTypeEnv }
+  | { kind: "const"; init: ts.Expression; env: ModuleTypeEnv }
+  | { kind: "namespace"; decls: ts.ModuleDeclaration[]; env: ModuleTypeEnv };
+
+export type ResolvedDtsExport = ResolvedDtsExportBody & {
+  pkgName: string;
+  pkgVersion: string;
+  contentHash: string;
+};
+
+/** Generically resolve a named (or `"default"`) export from an installed npm package's
+ *  `.d.ts` declarations, following local aliases, re-exports, `export *`, and `export =`.
+ *  Returns a deterministic content hash over package version + declaration/entry content. */
+export function resolvePackageDtsExport(
+  loader: CrossFileTypeLoader,
+  fromDir: string,
+  spec: string,
+  exportName: string,
+): ResolvedDtsExport | undefined {
+  const entryEnv = loader.loadModule(fromDir, spec);
+  if (!entryEnv) return undefined;
+  const meta = loader.getPackageMeta(entryEnv.sf.fileName);
+  if (!meta) return undefined;
+
+  const visited = new Set<string>();
+  const resolveInEnv = (
+    env: ModuleTypeEnv,
+    name: string,
+  ): ResolvedDtsExportBody | undefined => {
+    const key = `${env.sf.fileName}:${name}`;
+    if (visited.has(key)) return undefined;
+    visited.add(key);
+
+    if (name === "default" && env.exportEquals) {
+      const imp = env.importedFrom.get(env.exportEquals);
+      if (imp) {
+        const next = loader.loadModule(env.dir, imp.spec);
+        if (next) return resolveInEnv(next, imp.exportedName);
+      }
+      const hit = resolveInEnv(env, env.exportEquals);
+      if (hit) return hit;
+    }
+
+    const fnDecls = env.functions.get(name);
+    if (fnDecls && fnDecls.length > 0) return { kind: "function", decls: fnDecls, env };
+
+    const iface = env.interfaces.get(name);
+    if (iface) return { kind: "interface", node: iface, env };
+
+    const alias = env.typeAliases.get(name);
+    if (alias) return { kind: "typeAlias", node: alias, env };
+
+    const cls = env.classes.get(name);
+    if (cls) return { kind: "class", node: cls, env };
+
+    const init = env.constInits.get(name);
+    if (init) return { kind: "const", init, env };
+
+    const ns = env.namespaces.get(name);
+    if (ns && ns.length > 0) return { kind: "namespace", decls: ns, env };
+
+    const reexp = env.reexports.get(name);
+    if (reexp) {
+      const next = loader.loadModule(env.dir, reexp.spec);
+      if (next) return resolveInEnv(next, reexp.exportedName);
+    }
+
+    const localAlias = env.localExports.get(name);
+    if (localAlias && localAlias !== name) {
+      const imp = env.importedFrom.get(localAlias);
+      if (imp) {
+        const next = loader.loadModule(env.dir, imp.spec);
+        if (next) return resolveInEnv(next, imp.exportedName);
+      }
+      const hit = resolveInEnv(env, localAlias);
+      if (hit) return hit;
+    }
+
+    for (const starSpec of env.starReexports) {
+      const next = loader.loadModule(env.dir, starSpec);
+      if (!next) continue;
+      const hit = resolveInEnv(next, name);
+      if (hit) return hit;
+    }
+    return undefined;
+  };
+
+  const found = resolveInEnv(entryEnv, exportName);
+  if (!found) return undefined;
+
+  const hash = createHash("sha256");
+  hash.update(`pkg:${meta.pkgName}@${meta.pkgVersion}\0export:${exportName}\0`);
+  hash.update(`entry:${meta.text.replace(/\r\n/g, "\n")}\0`);
+  if (found.env.sf.fileName !== entryEnv.sf.fileName) {
+    hash.update(`decl:${found.env.sf.getFullText().replace(/\r\n/g, "\n")}\0`);
+  }
+  if (meta.runtimeEntryPath) {
+    const runtimeText = readDiskTsFile(meta.runtimeEntryPath);
+    if (runtimeText !== null) {
+      hash.update(`runtime:${runtimeText.replace(/\r\n/g, "\n")}\0`);
+    }
+  }
+  const contentHash = hash.digest("hex").slice(0, 16);
+  return {
+    ...found,
+    pkgName: meta.pkgName,
+    pkgVersion: meta.pkgVersion,
+    contentHash,
+  } as ResolvedDtsExport;
 }
 
 /** Extract string-literal keys from a Pick/Omit key type (e.g. `'a' | 'b'`). */

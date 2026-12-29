@@ -21,9 +21,11 @@ import { resolve } from "node:path";
 import { formatValue } from "./counterexample.js";
 import { collectUnverifiedDiagnostics, type UnverifiedReason } from "./diagnostics.js";
 import {
+  computeCrossFileCoveredAddedCallables,
   createGitFileReader,
   extractChangedCallables,
   getChangedTsFiles,
+  listRepoTsFiles,
   resolveDiffSpec,
   type ChangedCallablePair,
 } from "./diff-extract.js";
@@ -418,10 +420,33 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
     afterReadFile: spec.head ? createGitFileReader(spec.cwd, spec.head) : undefined,
   };
 
-  const entries: DiffFunctionReport[] = [];
+  const nonAddedPairs: ChangedCallablePair[] = [];
+  const addedPairs: ChangedCallablePair[] = [];
   for (const file of changedFiles) {
     const pairs = extractChangedCallables(file);
     for (const pair of pairs) {
+      if (pair.changeKind === "added") addedPairs.push(pair);
+      else nonAddedPairs.push(pair);
+    }
+  }
+
+  const entries: DiffFunctionReport[] = [];
+  for (const pair of nonAddedPairs) {
+    entries.push(await auditChangedPair(pair, pairOpts));
+  }
+
+  if (addedPairs.length > 0) {
+    const repoTsFiles = listRepoTsFiles(spec.cwd, spec.head);
+    const coveredAdded = computeCrossFileCoveredAddedCallables(
+      changedFiles,
+      addedPairs,
+      entries,
+      spec.cwd,
+      { afterReadFile: pairOpts.afterReadFile, repoTsFiles },
+    );
+    for (const pair of addedPairs) {
+      const key = `${pair.afterFile}::${pair.afterName ?? ""}`;
+      if (coveredAdded.has(key)) continue;
       entries.push(await auditChangedPair(pair, pairOpts));
     }
   }
