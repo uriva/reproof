@@ -237,6 +237,18 @@ const cases = [
   { dir: "184-unannotated-null-vs-undef-return-refute", entry: "maybeLabel", expect: 2 },
   { dir: "185-exported-global-regex-reject", entry: "stripLetters", expect: 1 },
   { dir: "186-nested-nullish-ternary-refute", entry: "pickTag", expect: 2 },
+  { dir: "187-world-array-hof-throw-recur-equiv", entry: "selectMatchingPlan", expect: 0 },
+  { dir: "188-partial-intersection-dts-enum-filter-equiv", entry: "pickActiveConfig", expect: 0 },
+  { dir: "189-record-unknown-boxing-opt-chain-equiv", entry: "buildNoticeCard", expect: 0 },
+  { dir: "190-world-find-eager-filter-reject", entry: "findFirstValid", expect: 3 },
+  { dir: "191-world-hof-reorder-reject", entry: "findBothMatch", expect: 3 },
+  { dir: "192-try-catch-throwing-imported-reject", entry: "safeParse", expect: 1 },
+  { dir: "193-record-unknown-nullable-box-reject", entry: "buildMeta", expect: 1 },
+  { dir: "194-record-unknown-type-swap-reject", entry: "makeEntry", expect: 2 },
+  { dir: "195-opt-chain-falsy-narrow-refute", entry: "describeInfo", expect: 2 },
+  { dir: "196-record-unknown-shorthand-rename-refute", entry: "makeBlock", expect: 2 },
+  { dir: "197-filter-lying-predicate-option-reject", entry: "totalLengths", expect: 1 },
+  { dir: "198-imported-helper-transitive-hash-reject", entry: "tagAll", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

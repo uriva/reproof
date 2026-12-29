@@ -20,7 +20,9 @@ export interface ModuleTypeEnv {
   dir: string;
   sf: ts.SourceFile;
   typeAliases: Map<string, ts.TypeNode>;
+  genericTypeAliases: Map<string, ts.TypeAliasDeclaration>;
   interfaces: Map<string, ts.InterfaceDeclaration>;
+  genericInterfaces: Map<string, ts.InterfaceDeclaration>;
   classes: Map<string, ts.ClassDeclaration>;
   enums: Map<string, ts.EnumDeclaration>;
   constInits: Map<string, ts.Expression>;
@@ -32,6 +34,7 @@ export interface ModuleTypeEnv {
   namespaceImports: Map<string, string>;
   importedFrom: Map<string, ImportedSymbol>;
   reexports: Map<string, ImportedSymbol>;
+  namespaceReexports: Map<string, string>;
   starReexports: string[];
 }
 
@@ -433,7 +436,9 @@ const hasOnlyDefaultTypeParams = (tps: ts.NodeArray<ts.TypeParameterDeclaration>
 
 export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEnv {
   const typeAliases = new Map<string, ts.TypeNode>();
+  const genericTypeAliases = new Map<string, ts.TypeAliasDeclaration>();
   const interfaces = new Map<string, ts.InterfaceDeclaration>();
+  const genericInterfaces = new Map<string, ts.InterfaceDeclaration>();
   const classes = new Map<string, ts.ClassDeclaration>();
   const enums = new Map<string, ts.EnumDeclaration>();
   const constInits = new Map<string, ts.Expression>();
@@ -445,6 +450,7 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
   let exportEquals: string | undefined;
   const importedFrom = new Map<string, ImportedSymbol>();
   const reexports = new Map<string, ImportedSymbol>();
+  const namespaceReexports = new Map<string, string>();
   const starReexports: string[] = [];
 
   for (const stmt of sf.statements) {
@@ -455,14 +461,16 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
       if (clause.name) {
         importedFrom.set(clause.name.text, { spec, exportedName: "default" });
       }
-      if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
-        for (const el of clause.namedBindings.elements) {
-          const local = el.name.text;
-          const exportedName = el.propertyName ? el.propertyName.text : local;
-          importedFrom.set(local, { spec, exportedName });
+      if (clause.namedBindings) {
+        if (ts.isNamedImports(clause.namedBindings)) {
+          for (const el of clause.namedBindings.elements) {
+            const local = el.name.text;
+            const exportedName = el.propertyName ? el.propertyName.text : local;
+            importedFrom.set(local, { spec, exportedName });
+          }
+        } else if (ts.isNamespaceImport(clause.namedBindings)) {
+          namespaceImports.set(clause.namedBindings.name.text, spec);
         }
-      } else if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
-        namespaceImports.set(clause.namedBindings.name.text, spec);
       }
     } else if (ts.isImportEqualsDeclaration(stmt) && ts.isExternalModuleReference(stmt.moduleReference)) {
       if (ts.isStringLiteral(stmt.moduleReference.expression)) {
@@ -478,6 +486,8 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
       const spec = stmt.moduleSpecifier.text;
       if (!stmt.exportClause) {
         starReexports.push(spec);
+      } else if (ts.isNamespaceExport(stmt.exportClause)) {
+        namespaceReexports.set(stmt.exportClause.name.text, spec);
       } else if (ts.isNamedExports(stmt.exportClause)) {
         for (const el of stmt.exportClause.elements) {
           const exported = el.name.text;
@@ -491,10 +501,12 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
         const local = el.propertyName ? el.propertyName.text : exported;
         localExports.set(exported, local);
       }
-    } else if (ts.isTypeAliasDeclaration(stmt) && hasOnlyDefaultTypeParams(stmt.typeParameters)) {
-      typeAliases.set(stmt.name.text, stmt.type);
-    } else if (ts.isInterfaceDeclaration(stmt) && hasOnlyDefaultTypeParams(stmt.typeParameters)) {
-      interfaces.set(stmt.name.text, stmt);
+    } else if (ts.isTypeAliasDeclaration(stmt)) {
+      if (hasOnlyDefaultTypeParams(stmt.typeParameters)) typeAliases.set(stmt.name.text, stmt.type);
+      if (stmt.typeParameters?.length) genericTypeAliases.set(stmt.name.text, stmt);
+    } else if (ts.isInterfaceDeclaration(stmt)) {
+      if (hasOnlyDefaultTypeParams(stmt.typeParameters)) interfaces.set(stmt.name.text, stmt);
+      if (stmt.typeParameters?.length) genericInterfaces.set(stmt.name.text, stmt);
     } else if (ts.isClassDeclaration(stmt) && stmt.name) {
       classes.set(stmt.name.text, stmt);
     } else if (ts.isEnumDeclaration(stmt)) {
@@ -526,7 +538,9 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
     const imp = importedFrom.get(local);
     if (imp && !reexports.has(exported)) reexports.set(exported, imp);
     if (typeAliases.has(local) && !typeAliases.has(exported)) typeAliases.set(exported, typeAliases.get(local)!);
+    if (genericTypeAliases.has(local) && !genericTypeAliases.has(exported)) genericTypeAliases.set(exported, genericTypeAliases.get(local)!);
     if (interfaces.has(local) && !interfaces.has(exported)) interfaces.set(exported, interfaces.get(local)!);
+    if (genericInterfaces.has(local) && !genericInterfaces.has(exported)) genericInterfaces.set(exported, genericInterfaces.get(local)!);
     if (classes.has(local) && !classes.has(exported)) classes.set(exported, classes.get(local)!);
     if (enums.has(local) && !enums.has(exported)) enums.set(exported, enums.get(local)!);
     if (constInits.has(local) && !constInits.has(exported)) constInits.set(exported, constInits.get(local)!);
@@ -539,7 +553,9 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
     dir,
     sf,
     typeAliases,
+    genericTypeAliases,
     interfaces,
+    genericInterfaces,
     classes,
     enums,
     constInits,
@@ -551,6 +567,7 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
     namespaceImports,
     importedFrom,
     reexports,
+    namespaceReexports,
     starReexports,
   };
 }
