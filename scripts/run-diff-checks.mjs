@@ -3042,6 +3042,7 @@ export const calcProvider = {
     assert.equal(entry.customAxioms, 0);
     assert.equal(entry.fuzz.status, "passed");
   });
+<<<<<<< HEAD
 
   // ---- PR #24 unit checks: sound super.method/getter, generic subclass extends, nested function this-scoping ----
   await test("unit: PR #24 sound super.method/getter (3-level chain + state threading) and all negative super guards", () => {
@@ -3273,6 +3274,231 @@ export class SubUninstantiated<T> extends MidUninstantiated<T> {
     assert.equal(okFuzz.ok, true, `expected faithful nested function inner-arrow fuzz pass, got ${JSON.stringify(okFuzz)}`);
     const badFuzz = await fuzzSourcePair(fuzzBefore, fuzzAfterBad, "box.ts", "box.ts", "Box__run", 150);
     assert.equal(badFuzz.ok, false, `expected bug converting nested function to arrow to be caught by fuzz`);
+  });
+
+  // ---- E2E: moved same-name internal helper -> Lean-proven token-unchanged direct caller -> congruent transitive caller ----
+  writeRel(
+    "src/moved-helper-consumer.ts",
+    `function splitParts(s: string): string[] {
+  return s.split(",");
+}
+
+function normalizeParts(s: string): string {
+  return splitParts(s).join(";");
+}
+
+export function formatEntry(table: Map<string, string>, key: string): string {
+  const raw = table.get(key) ?? "";
+  return normalizeParts(raw);
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "moved-helper base");
+  const movedBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/moved-helper-util.ts",
+    `export function splitParts(s: string): string[] {
+  return s.split(",");
+}
+`,
+  );
+  writeRel(
+    "src/moved-helper-consumer.ts",
+    `import { splitParts } from "./moved-helper-util";
+
+function normalizeParts(s: string): string {
+  return splitParts(s).join(";");
+}
+
+export function formatEntry(table: Map<string, string>, key: string): string {
+  const raw = table.get(key) ?? "";
+  return normalizeParts(raw);
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "moved-helper extracted");
+  const movedClean = git("rev-parse", "HEAD");
+
+  await test("e2e: token-unchanged Lean-proven caller of moved same-name helper enables transitive unchanged-caller congruence (--strict exit 0)", () => {
+    const res = runDiff([`${movedBase}..${movedClean}`, "--strict", "--json"]);
+    assert.equal(res.status, 0, `expected exit 0 under --strict, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    assert.equal(report.counts.proven, 2);
+    const direct = report.entries.find((e) => e.displayName === "normalizeParts");
+    const trans = report.entries.find((e) => e.displayName === "formatEntry");
+    assert.ok(direct && direct.verdict === "proven" && direct.proofMethod === "lean" && direct.customAxioms === 0);
+    assert.ok(trans && trans.verdict === "proven" && trans.customAxioms === 0 && /congruence/i.test(trans.summary));
+  });
+
+  // Negative soundness check: an unchanged caller directly referencing the moved/tainted helper (NOT via a Lean-proven intermediary) MUST stay blocked.
+  await test("unit: computeCongruentUnchangedCallers blocks direct unchanged caller of moved helper while allowing caller of Lean-proven intermediary", () => {
+    const beforeText = `function splitParts(s: string): string[] { return s.split(","); }
+function normalizeParts(s: string): string { return splitParts(s).join(";"); }
+export function viaProven(m: Map<string, string>, k: string): string { return normalizeParts(m.get(k) ?? ""); }
+export function directTainted(m: Map<string, string>, k: string): string[] { return splitParts(m.get(k) ?? ""); }
+`;
+    const afterText = `import { splitParts } from "./moved-helper-util";
+function normalizeParts(s: string): string { return splitParts(s).join(";"); }
+export function viaProven(m: Map<string, string>, k: string): string { return normalizeParts(m.get(k) ?? ""); }
+export function directTainted(m: Map<string, string>, k: string): string[] { return splitParts(m.get(k) ?? ""); }
+`;
+    const files = [
+      { file: "src/m.ts", beforePath: "src/m.ts", afterPath: "src/m.ts", beforeText, afterText },
+      {
+        file: "src/moved-helper-util.ts",
+        beforePath: "src/moved-helper-util.ts",
+        afterPath: "src/moved-helper-util.ts",
+        beforeText: "",
+        afterText: `export function splitParts(s: string): string[] { return s.split(","); }\n`,
+      },
+    ];
+    const outcomes = [
+      { file: "src/m.ts", name: "normalizeParts", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, fuzzStatus: "passed" },
+      { file: "src/m.ts", name: "viaProven", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      { file: "src/m.ts", name: "directTainted", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+    ];
+    const cong = computeCongruentUnchangedCallers(files, outcomes, work);
+    assert.ok(cong.has("src/m.ts::viaProven"), "expected viaProven to be congruent via Lean-proven normalizeParts");
+    assert.ok(!cong.has("src/m.ts::directTainted"), "direct caller of moved/tainted splitParts MUST NOT be congruent");
+  });
+
+  // ---- E2E: List.foldl body congruence (early-return loop refactored to marker table) + point-free helper equality ----
+  writeRel(
+    "src/token-pred.ts",
+    `export function isSpecialToken(tok: string): boolean {
+  if (tok.length !== 1) return false;
+  if (/[a-zA-Z0-9]/.test(tok) || /\\s/.test(tok)) return false;
+  return true;
+}
+`,
+  );
+  writeRel(
+    "src/loop-and-pred.ts",
+    `import { isSpecialToken } from "./token-pred";
+
+function hasOne(s: string): boolean { return s.includes("#"); }
+function hasTwo(s: string): boolean { return s.includes("##"); }
+function hasThree(s: string): boolean { return s.includes("###"); }
+
+export function rankSegmented(a: string, b: string): number {
+  const pa = a.split("/");
+  const pb = b.split("/");
+  const maxLen = Math.max(pa.length, pb.length);
+  for (let i = 0; i < maxLen; i++) {
+    const sa = pa[i] || "";
+    const sb = pb[i] || "";
+    if (sa === "" && sb !== "") return -1;
+    if (sa !== "" && sb === "") return 1;
+    if (sa === "" && sb === "") continue;
+    if (!hasOne(sa) && hasOne(sb)) return -1;
+    if (hasOne(sa) && !hasOne(sb)) return 1;
+    if (!hasTwo(sa) && hasTwo(sb)) return -1;
+    if (hasTwo(sa) && !hasTwo(sb)) return 1;
+    if (!hasThree(sa) && hasThree(sb)) return -1;
+    if (hasThree(sa) && !hasThree(sb)) return 1;
+  }
+  return 0;
+}
+
+export function matchesFlags(
+  tokens: string[],
+  reqCtrl: boolean | undefined,
+  reqShift: boolean | undefined,
+  reqAlt: boolean | undefined,
+  hasCtrl: boolean,
+  hasShift: boolean,
+  hasAlt: boolean,
+): boolean {
+  const anySpecial = tokens.some(isSpecialToken);
+  if (anySpecial) {
+    if (reqCtrl !== hasCtrl) return false;
+    if (reqShift && !hasShift) return false;
+    if (reqAlt && !hasAlt) return false;
+    return true;
+  }
+  if (reqAlt !== hasAlt) return false;
+  if (reqCtrl !== hasCtrl) return false;
+  if (reqShift !== hasShift) return false;
+  return true;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "loop-and-pred base");
+  const loopPredBase = git("rev-parse", "HEAD");
+
+  writeRel(
+    "src/loop-and-pred.ts",
+    `import { isSpecialToken } from "./token-pred";
+
+const MARKERS = ["#", "##", "###"];
+
+function compareSegment(sa: string, sb: string): number {
+  if (sa === "" && sb === "") return 0;
+  if (sa === "") return -1;
+  if (sb === "") return 1;
+  for (const m of MARKERS) {
+    const aHas = sa.includes(m);
+    const bHas = sb.includes(m);
+    if (!aHas && bHas) return -1;
+    if (aHas && !bHas) return 1;
+  }
+  return 0;
+}
+
+export function rankSegmented(a: string, b: string): number {
+  const pa = a.split("/");
+  const pb = b.split("/");
+  const maxLen = Math.max(pa.length, pb.length);
+  for (let i = 0; i < maxLen; i++) {
+    const diff = compareSegment(pa[i] || "", pb[i] || "");
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+export function matchesFlags(
+  tokens: string[],
+  reqCtrl: boolean | undefined,
+  reqShift: boolean | undefined,
+  reqAlt: boolean | undefined,
+  hasCtrl: boolean,
+  hasShift: boolean,
+  hasAlt: boolean,
+): boolean {
+  const anySpecial = tokens.some(isSpecialToken);
+  if (reqCtrl !== hasCtrl) return false;
+  if (anySpecial) {
+    return (!reqShift || hasShift) && (!reqAlt || hasAlt);
+  }
+  return reqAlt === hasAlt && reqShift === hasShift;
+}
+`,
+  );
+  git("add", "-A");
+  git("commit", "-q", "-m", "loop-and-pred refactor");
+  const loopPredClean = git("rev-parse", "HEAD");
+
+  await test("e2e: List.foldl body congruence and partially-applied unchanged helper equality prove under --strict (exit 0, 0 axioms)", () => {
+    const res = runDiff([`${loopPredBase}..${loopPredClean}`, "--strict", "--json"]);
+    assert.equal(res.status, 0, `expected exit 0 under --strict, got ${res.status}\n${res.stdout}\n${res.stderr}`);
+    const report = JSON.parse(res.stdout);
+    assert.equal(report.counts.semanticChange, 0);
+    assert.equal(report.counts.unverified, 0);
+    assert.equal(report.counts.proven, 2);
+    for (const fnName of ["rankSegmented", "matchesFlags"]) {
+      const entry = report.entries.find((e) => e.displayName === fnName);
+      assert.ok(entry, `expected ${fnName} entry`);
+      assert.equal(entry.verdict, "proven");
+      assert.equal(entry.proofMethod, "lean");
+      assert.equal(entry.customAxioms, 0);
+      assert.equal(entry.fuzz.status, "passed");
+    }
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

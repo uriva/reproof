@@ -85,6 +85,7 @@ const LOOP_LEMMAS = [
   "tsStringIndexOf_ge_neg_one",
   "tsStringIndexOf_eq_neg_one_iff",
   "tsStringIndexOf_neq_neg_one_iff",
+  "tsListGetD_eq_getD_tsListGet",
 ];
 
 const ASYNC_DEFS = [
@@ -275,6 +276,40 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "",
     "def tsListGet {α : Type} (xs : List α) (i : Int) : Option α :=",
     "  if i < 0 then none else xs[i.toNat]?",
+    "",
+    "theorem tsListGetD_eq_getD_tsListGet {α : Type} :",
+    "    ∀ (xs : List α) (i : Int) (dflt : α), tsListGetD xs i dflt = (tsListGet xs i).getD dflt",
+    "  | [], i, dflt => by unfold tsListGetD tsListGet; split <;> rfl",
+    "  | x :: xs, i, dflt => by",
+    "    cases i with",
+    "    | ofNat n =>",
+    "      cases n with",
+    "      | zero => rfl",
+    "      | succ k =>",
+    "        have hstep : tsListGetD (x :: xs) (Int.ofNat (k + 1)) dflt = tsListGetD xs (Int.ofNat k) dflt := by",
+    "          change (if Int.ofNat (k + 1) ≤ 0 then dflt else tsListGetD xs (Int.ofNat (k + 1) - 1) dflt) = _",
+    "          simp only [Int.ofNat_eq_natCast]",
+    "          split",
+    "          · omega",
+    "          · congr 1; omega",
+    "        rw [hstep, tsListGetD_eq_getD_tsListGet xs (Int.ofNat k) dflt]",
+    "        simp only [tsListGet, Int.ofNat_eq_natCast, Int.toNat_natCast]",
+    "        split",
+    "        · omega",
+    "        · split",
+    "          · omega",
+    "          · rfl",
+    "    | negSucc n =>",
+    "      have hstep : tsListGetD (x :: xs) (Int.negSucc n) dflt = dflt := by",
+    "        change (if Int.negSucc n ≤ 0 then dflt else tsListGetD xs (Int.negSucc n - 1) dflt) = dflt",
+    "        split",
+    "        · rfl",
+    "        · omega",
+    "      rw [hstep]",
+    "      simp only [tsListGet]",
+    "      split",
+    "      · rfl",
+    "      · omega",
     "",
     "def tsListAt {α : Type} (xs : List α) (i : Int) : Option α :=",
     "  let n : Int := (xs.length : Int)",
@@ -1286,6 +1321,63 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     );
   }
 
+  // Point-free / partially-applied unchanged helper equivalence (`List.any ... (old_h r1 r2)` vs
+  // `List.any ... (new_h r1 r2)`): prove `old_h = new_h` via `funext ...; rfl` for identical helper defs.
+  const partialHelperCandidates: string[] = [];
+  const extractDefBlock = (code: string, defName: string): string | undefined => {
+    const marker = `def ${defName} `;
+    const idx = code.indexOf(marker);
+    if (idx < 0) return undefined;
+    const nextDef = code.indexOf("\ndef ", idx + marker.length);
+    return (nextDef >= 0 ? code.slice(idx, nextDef) : code.slice(idx)).trim();
+  };
+  const newFnByLean = new Map(newUnit.functions.map((f) => [f.leanName, f]));
+  const helperEqPairs: Array<{ oldName: string; newName: string; arity: number }> = [];
+  for (const oldFn of oldUnit.functions) {
+    if (oldFn.leanName === oldUnit.entry.leanName || !oldFn.leanName.startsWith("old_")) continue;
+    const newName = `new_${oldFn.leanName.slice(4)}`;
+    const newFn = newFnByLean.get(newName);
+    if (!newFn) continue;
+    const oldArity = (oldFn.abstractParams?.length ?? 0) + oldFn.params.length;
+    const newArity = (newFn.abstractParams?.length ?? 0) + newFn.params.length;
+    if (oldArity < 1 || oldArity !== newArity) continue;
+    const oldBlock = extractDefBlock(oldUnit.defsCode, oldFn.leanName);
+    const newBlock = extractDefBlock(newUnit.defsCode, newName);
+    if (oldBlock && newBlock && oldBlock.replace(/\bold_/g, "new_") === newBlock) {
+      helperEqPairs.push({ oldName: oldFn.leanName, newName, arity: oldArity });
+    }
+  }
+  if (helperEqPairs.length > 0) {
+    const eqStmts = helperEqPairs.map(
+      ({ oldName, newName, arity }, idx) =>
+        `have _heq_${idx} : ${oldName} = ${newName} := (by funext ${Array.from({ length: arity }, (_, j) => `_p${j}`).join(" ")}; rfl)`,
+    );
+    const eqNames = helperEqPairs.map((_, idx) => `_heq_${idx}`).join(", ");
+    const eqFnSet = new Set(helperEqPairs.flatMap(({ oldName, newName }) => [oldName, newName]));
+    const keptDefs = defsList.filter((n) => !eqFnSet.has(n)).join(", ");
+    const keptRichDefs = [...defsList.filter((n) => !eqFnSet.has(n)), ...LOOP_LEMMAS, ...ASYNC_DEFS, ...EXCEPT_DEFS].join(", ");
+    partialHelperCandidates.push(
+      `by ${intro}${eqStmts.join("; ")}; simp only [${eqNames}, ${keptDefs}]; grind (splits := 32)`,
+      `by ${intro}${eqStmts.join("; ")}; simp [${eqNames}, ${keptRichDefs}]; grind (splits := 32)`,
+    );
+  }
+
+  const foldlBodyCandidates: string[] = [];
+  if (oldUnit.defsCode.includes("List.foldl") && newUnit.defsCode.includes("List.foldl")) {
+    const foldFnDefs = [
+      ...oldUnit.functions.map((f) => f.leanName),
+      ...newUnit.functions.map((f) => f.leanName),
+      ...oldUnit.consts,
+      ...newUnit.consts,
+    ].join(", ");
+    const bothSrc = `${oldUnit.defsCode}\n${newUnit.defsCode}`;
+    const hasMixedListGet = bothSrc.includes("tsListGetD") && /\btsListGet\b/.test(bothSrc);
+    const foldSimp = hasMixedListGet ? `${foldFnDefs}, tsListGetD_eq_getD_tsListGet` : foldFnDefs;
+    foldlBodyCandidates.push(
+      `by ${intro}dsimp only [${foldFnDefs}]; (first | (congr 1; congr 1; congr 1; congr 1; funext _a _x) | (congr 1; congr 1; congr 1; funext _a _x)); simp [${foldSimp}]; grind (splits := 64)`,
+    );
+  }
+
   const candidates = [
     ...bounded,
     // Definitional equality: rename / extract-variable / extract-function /
@@ -1293,11 +1385,13 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}rfl`,
     `by ${intro}cases ${boolParams[0] ?? ""} <;> simp [${defs}]`,
     `by ${intro}simp [${defs}]`,
+    ...partialHelperCandidates,
     ...exceptCandidates,
     ...charCodeAtCandidates,
     ...findCandidates,
     ...startsWithCandidates,
     ...rangeShiftCandidates,
+    ...foldlBodyCandidates,
     `by ${intro}simp [${richDefs}]`,
     `by ${intro}simp only [${defs}]; grind`,
     `by ${intro}simp only [${defs}]; omega`,
@@ -1305,7 +1399,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}simp only [${defs}]; split <;> omega`,
     `by ${intro}grind [${defs}]`,
     `by ${intro}simp only [${richDefs}]; simp`,
-    `by ${intro}simp [${richDefs}]; grind`,
+    `by ${intro}simp [${richDefs}]; grind (splits := 32)`,
     `by ${intro}simp [${richDefs}]; repeat (split <;> try simp_all [${richDefs}])`,
     `by ${intro}simp only [${richDefs}]; repeat (split <;> simp_all [${richDefs}])`,
   ].filter((c, i, arr) => arr.indexOf(c) === i);

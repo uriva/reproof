@@ -2502,7 +2502,8 @@ function areImpureTopRefsClean(
   const checkRef = (r: string): boolean => {
     if (taintedSymbols.has(r) || taintedClassRefs.has(r) || semanticChangeNames.has(r)) return false;
     if (afterMap.has(r)) {
-      if (directlyModified.has(r)) return directProven.has(r);
+      if (directProven.has(r)) return true;
+      if (directlyModified.has(r)) return false;
       if (!visitedCallables.has(r)) stack.push({ kind: "callable", name: r });
     } else if (afterNonFns.has(r) && !visitedNonFns.has(r)) {
       stack.push({ kind: "nonfn", name: r });
@@ -2808,7 +2809,7 @@ export function computeCongruentUnchangedCallers(
         e.verdict === "proven" &&
         (e.customAxioms ?? 0) === 0 &&
         e.fuzzStatus !== "discrepancy" &&
-        tDirectlyMod.has(e.name)
+        (tDirectlyMod.has(e.name) || e.proofMethod === "lean")
       ) {
         const bu = bMap.get(e.name);
         const au = aMap.get(e.name);
@@ -2978,7 +2979,7 @@ export function computeCongruentUnchangedCallers(
         e.verdict === "proven" &&
         (e.customAxioms ?? 0) === 0 &&
         e.fuzzStatus !== "discrepancy" &&
-        directlyModified.has(e.name)
+        (directlyModified.has(e.name) || e.proofMethod === "lean")
       ) {
         const bu = beforeMap.get(e.name);
         const au = afterMap.get(e.name);
@@ -3051,9 +3052,10 @@ export function computeCongruentUnchangedCallers(
         if (r === ownerName) return true;
         if (taintedSymbols.has(r) || taintedClassRefs.has(r)) return false;
         if (afterMap.has(r)) {
-          if (directlyModified.has(r)) {
-            if (!directProven.has(r)) return false;
+          if (directProven.has(r)) {
             provenCallees.add(r);
+          } else if (directlyModified.has(r)) {
+            return false;
           } else {
             if (semanticChangeNames.has(r)) return false;
             if (!visitedCallables.has(r)) stack.push({ kind: "callable", name: r });
