@@ -8884,10 +8884,18 @@ export function translateSource(
                   new Set(),
                   directProp.env,
                 );
+                const propElemCheck = propTypeRaw && isOptionType(propTypeRaw) ? propTypeRaw.elem : propTypeRaw;
                 if (
                   propTypeRaw &&
                   propTypeRaw !== "TsErr" &&
-                  !(isOpaqueType(propTypeRaw) && (propTypeRaw.name === "any" || propTypeRaw.name === "unknown")) &&
+                  !(
+                    propElemCheck &&
+                    isOpaqueType(propElemCheck) &&
+                    (propElemCheck.name === "any" ||
+                      propElemCheck.name === "unknown" ||
+                      propElemCheck.name.startsWith("TParam_"))
+                  ) &&
+                  !(isOptionType(propTypeRaw) && !isUndefOnlyTypeNode(directProp.node)) &&
                   !isNullishType(propTypeRaw) &&
                   !isNullishLitType(propTypeRaw) &&
                   !isFunType(propTypeRaw) &&
@@ -8904,13 +8912,10 @@ export function translateSource(
                     directProp.optional && !isOptionType(propTypeRaw) ? optionType(propTypeRaw) : propTypeRaw;
                   const fnName = requireOpaquePropParam(inner.name, expr.name.text, propType);
                   if (isOptionType(propType)) {
-                    const propUndefOnly = !isOptionType(propTypeRaw)
-                      ? true
-                      : isUndefOnlyTypeNode(directProp.node);
                     return {
                       code: `(Option.bind ${recvCode} (fun (${v} : ${leanTypeCode(inner)}) => (${fnName} ${v})))`,
                       type: propType,
-                      ...(propUndefOnly ? { undefOnly: true } : {}),
+                      undefOnly: true,
                     };
                   }
                   return {
@@ -10849,10 +10854,10 @@ export function translateSource(
     if (ts.isBreakStatement(first)) {
       if (first.label) return fail(first, "labeled 'break' is not supported in the reproof subset");
       if (sctx.switchBreakRest) {
-        if (sctx.tryTarget) return fail(first, "'break' inside 'try' within a switch is not supported");
         const { rest: swRest, parentCtx } = sctx.switchBreakRest;
         return transStmts(swRest, envIn, parentCtx, loopStateVars);
       }
+      if (sctx.tryTarget) return fail(first, "'break' inside 'try' within a switch is not supported");
       if (!loopStateVars || !sctx.loopBreak) return fail(first, "'break' is only allowed inside a loop or switch");
       return emitLoopStateTuple(envIn, sctx, loopStateVars, "break");
     }
@@ -10934,6 +10939,7 @@ export function translateSource(
       const tryCtx: StmtCtx = {
         ...sctx,
         inExcept: true,
+        switchBreakRest: undefined,
         tryTarget: { mode, stateVars: mutTryVars, stateType, retType: outerRetType },
       };
       const tryBody = transStmts(tryStmts, new Map(envIn), tryCtx);
@@ -10950,7 +10956,12 @@ export function translateSource(
       };
 
       const catchEnv = new Map(envIn);
-      if (catchVarName && envIn.has(catchVarName) && rest.length > 0 && !alwaysTerminates(catchStmts)) {
+      if (
+        catchVarName &&
+        envIn.has(catchVarName) &&
+        (rest.length > 0 || Boolean(sctx.switchBreakRest) || Boolean(loopStateVars) || Boolean(sctx.tryTarget)) &&
+        !alwaysTerminates(catchStmts)
+      ) {
         return fail(
           first.catchClause,
           `catch variable '${catchVarName}' shadows an outer variable with statements following the try/catch block (rename the catch variable)`,
@@ -12370,8 +12381,98 @@ export function translateSource(
             if (hasSwitchLocalBreak(branchStmts(s.thenStatement))) return true;
             if (s.elseStatement && hasSwitchLocalBreak(branchStmts(s.elseStatement))) return true;
           }
+          if (ts.isTryStatement(s)) {
+            if (hasSwitchLocalBreak(s.tryBlock.statements)) return true;
+            if (s.catchClause && hasSwitchLocalBreak(s.catchClause.block.statements)) return true;
+            if (s.finallyBlock && hasSwitchLocalBreak(s.finallyBlock.statements)) return true;
+          }
         }
         return false;
+      };
+      const BUILTIN_SHADOW_NAMES = new Set([
+        "undefined", "Math", "Number", "Object", "Array", "Boolean", "Promise", "Set",
+        "Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError", "URIError", "EvalError",
+        "String", "RegExp", "Date", "JSON", "Map", "NaN", "Infinity", "Symbol", "BigInt", "isPromise",
+      ]);
+      const isOuterSwitchScopeName = (name: string): boolean =>
+        envIn.has(name) ||
+        (loopStateVars?.includes(name) ?? false) ||
+        currentMod.fnLikes.has(name) ||
+        currentMod.globalDecls.has(name) ||
+        currentMod.enums.has(name) ||
+        currentMod.imports.has(name) ||
+        currentMod.namespaceImports.has(name) ||
+        currentMod.typeEnv.enums.has(name) ||
+        globalDeclMap.has(name) ||
+        BUILTIN_SHADOW_NAMES.has(name);
+      const checkSwitchClauseShadowing = (stmts: readonly ts.Statement[]): void => {
+        for (const s of stmts) {
+          if (
+            ts.isFunctionDeclaration(s) ||
+            ts.isForOfStatement(s) ||
+            ts.isForInStatement(s) ||
+            ts.isWhileStatement(s) ||
+            ts.isDoStatement(s)
+          ) {
+            continue;
+          }
+          if (ts.isForStatement(s)) {
+            if (s.initializer && ts.isVariableDeclarationList(s.initializer)) {
+              for (const d of s.initializer.declarations) {
+                const names = new Set<string>();
+                collectBindingNames(d.name, names);
+                for (const name of names) {
+                  if (isOuterSwitchScopeName(name)) {
+                    fail(d, `local variable '${name}' in switch case shadows an outer binding across switch exit (rename the local variable)`);
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          if (ts.isVariableStatement(s)) {
+            for (const d of s.declarationList.declarations) {
+              const names = new Set<string>();
+              collectBindingNames(d.name, names);
+              for (const name of names) {
+                if (isOuterSwitchScopeName(name)) {
+                  fail(d, `local variable '${name}' in switch case shadows an outer binding across switch exit (rename the local variable)`);
+                }
+              }
+            }
+            continue;
+          }
+          if (ts.isBlock(s)) {
+            checkSwitchClauseShadowing(s.statements);
+            continue;
+          }
+          if (ts.isIfStatement(s)) {
+            checkSwitchClauseShadowing(branchStmts(s.thenStatement));
+            if (s.elseStatement) checkSwitchClauseShadowing(branchStmts(s.elseStatement));
+            continue;
+          }
+          if (ts.isTryStatement(s)) {
+            checkSwitchClauseShadowing(s.tryBlock.statements);
+            if (s.catchClause) {
+              if (s.catchClause.variableDeclaration) {
+                const names = new Set<string>();
+                collectBindingNames(s.catchClause.variableDeclaration.name, names);
+                for (const name of names) {
+                  if (isOuterSwitchScopeName(name)) {
+                    fail(s.catchClause, `catch variable '${name}' in switch case shadows an outer binding across switch exit (rename the catch variable)`);
+                  }
+                }
+              }
+              checkSwitchClauseShadowing(s.catchClause.block.statements);
+            }
+            if (s.finallyBlock) checkSwitchClauseShadowing(s.finallyBlock.statements);
+            continue;
+          }
+          if (ts.isSwitchStatement(s)) {
+            for (const c of s.caseBlock.clauses) checkSwitchClauseShadowing(c.statements);
+            continue;
+          }
+        }
       };
       const transSwitchClause = (
         body: readonly ts.Statement[],
@@ -12380,15 +12481,19 @@ export function translateSource(
         clauseCtx: StmtCtx,
         clauseNode: ts.Node,
       ): TypedExpr => {
-        if (hasSwitchLocalBreak(body)) {
+        const hasLocalBrk = hasSwitchLocalBreak(body);
+        const canExitSwitch = terminatesWithBreak || allowFalloff || hasLocalBrk;
+        if (canExitSwitch) {
+          checkSwitchClauseShadowing(body);
+        }
+        if (canExitSwitch || clauseCtx.switchBreakRest !== undefined) {
           const swCtx: StmtCtx = {
             ...clauseCtx,
             switchBreakRest: { rest, parentCtx: sctx, allowFalloff: terminatesWithBreak || allowFalloff, at: clauseNode },
           };
           return transStmts(body, new Map(envIn), swCtx, loopStateVars);
         }
-        const armStmts = terminatesWithBreak || allowFalloff ? [...body, ...rest] : [...body];
-        return transStmts(armStmts, new Map(envIn), clauseCtx, loopStateVars);
+        return transStmts(body, new Map(envIn), clauseCtx, loopStateVars);
       };
 
       // Discriminated-union tag switch: `switch (entry.kind) { case "a": ... }` (supports string enum members too).
@@ -12465,7 +12570,7 @@ export function translateSource(
               } else if (defaultStmts !== undefined) {
                 armExpr = transSwitchClause(defaultStmts, defaultBreaks, !endsInReturnOrThrow(defaultStmts), brCtx, first);
               } else if (rest.length > 0 || loopStateVars) {
-                armExpr = transStmts(rest, new Map(envIn), brCtx, loopStateVars);
+                armExpr = transStmts(rest, new Map(envIn), { ...sctx, narrowedUnion: nextNarrow }, loopStateVars);
               } else {
                 return fail(first, `switch on '${uVar}.${uType.tagField}' is missing case for '${uType.branches[bi]!.tagKey}'`);
               }

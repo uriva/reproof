@@ -281,6 +281,9 @@ const cases = [
   { dir: "228-dts-reexport-alias-and-optchain-equiv", entry: "describeHolder", expect: 0, mockPkg: "mock-chunk-lib" },
   { dir: "229-dts-optchain-after-call-mutation-reject", entry: "checkTagsAfterMutate", expect: 1, mockPkg: "mock-chunk-lib" },
   { dir: "230-switch-loop-break-isolation-refute", entry: "sumWithSwitchLoop", expect: 2 },
+  { dir: "231-switch-break-local-shadow-reject", entry: "pickShadowed", expect: 1 },
+  { dir: "232-nested-switch-try-catch-break-refute", entry: "nestedSwitchBreak", expect: 2 },
+  { dir: "233-opaque-optchain-nullable-prop-reject", entry: "isMissingLabel", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
