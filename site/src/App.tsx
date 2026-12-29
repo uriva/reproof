@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   Copy,
+  GitCompareArrows,
   Github,
   Moon,
   ShieldAlert,
@@ -66,12 +67,12 @@ function CodeBlock({ title, code }: { title: string; code: string }) {
   return (
     <div className="rounded-2xl border border-neutral-800 bg-[#0a0a0a] overflow-hidden">
       <div className="flex items-center justify-between px-4 py-2 border-b border-white/10">
-        <span className="font-mono-code text-[11px] text-neutral-500">{title}</span>
+        <span className="font-mono-code text-[11px] text-neutral-400">{title}</span>
         <button
           type="button"
           onClick={copy}
           aria-label={`Copy ${title}`}
-          className="inline-flex items-center gap-1 text-neutral-500 hover:text-white text-[11px] font-medium transition-colors cursor-pointer"
+          className="inline-flex items-center gap-1 text-neutral-400 hover:text-white text-[11px] font-medium transition-colors cursor-pointer"
         >
           {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
           <span>{copied ? "Copied" : "Copy"}</span>
@@ -87,17 +88,20 @@ function Segmented<T extends string>({
   onChange,
   options,
   ariaLabel,
+  columns = 3,
 }: {
   value: T;
   onChange: (v: T) => void;
   options: { id: T; label: string; mono?: boolean }[];
   ariaLabel: string;
+  columns?: 3 | 4;
 }) {
+  const gridCols = columns === 4 ? "grid-cols-2 sm:grid-cols-4" : "grid-cols-3";
   return (
     <div
       role="group"
       aria-label={ariaLabel}
-      className="grid grid-cols-3 gap-1 p-1 rounded-2xl bg-neutral-100 dark:bg-neutral-900 border border-neutral-200/80 dark:border-neutral-800"
+      className={`grid ${gridCols} gap-1 p-1 rounded-2xl bg-neutral-100 dark:bg-neutral-900 border border-neutral-200/80 dark:border-neutral-800`}
     >
       {options.map((opt) => {
         const active = value === opt.id;
@@ -133,6 +137,7 @@ function authorMatches(patterns: string[], identity: string): boolean {
 
 type ChangeKind = "refactor" | "behaviour" | "unproven";
 type AuthorId = "mallory" | "uriva" | "maintainers-alice";
+type ExampleId = "lookup" | "trycatch" | "destructure" | "truthiness";
 
 const ALLOWED_PATTERNS = ["uriva", "maintainers-*"];
 const AUTHOR_LABELS: Record<AuthorId, string> = {
@@ -140,6 +145,168 @@ const AUTHOR_LABELS: Record<AuthorId, string> = {
   uriva: "uriva",
   "maintainers-alice": "maintainers-alice",
 };
+
+interface RefactorExample {
+  id: ExampleId;
+  tab: string;
+  caption: string;
+  before: string;
+  after: string;
+}
+
+const EXAMPLES: Record<ExampleId, RefactorExample> = {
+  lookup: {
+    id: "lookup",
+    tab: "Lookup table",
+    caption:
+      "Switch dispatch refactored into a static lookup table with array find, optional chaining, and a fallback string. Both versions agree on every string input.",
+    before: [
+      "export function statusLabel(code: string): string {",
+      "  switch (code) {",
+      '    case "ok":',
+      '      return "Succeeded";',
+      '    case "created":',
+      '      return "Resource created";',
+      '    case "denied":',
+      '      return "Access denied";',
+      '    case "missing":',
+      '      return "Not found";',
+      "    default:",
+      '      return "Unknown status";',
+      "  }",
+      "}",
+    ].join("\n"),
+    after: [
+      "const STATUS_LABELS = [",
+      '  { code: "ok", label: "Succeeded" },',
+      '  { code: "created", label: "Resource created" },',
+      '  { code: "denied", label: "Access denied" },',
+      '  { code: "missing", label: "Not found" },',
+      "];",
+      "",
+      "export function statusLabel(code: string): string {",
+      "  const hit = STATUS_LABELS.find(",
+      "    (row) => row.code === code,",
+      "  );",
+      '  return hit?.label ?? "Unknown status";',
+      "}",
+    ].join("\n"),
+  },
+  trycatch: {
+    id: "trycatch",
+    tab: "Try / catch",
+    caption:
+      "Mutable error flags refactored into an extracted throwing helper and direct returns inside synchronous try/catch. Both return values and thrown errors match across every input.",
+    before: [
+      "export function loadOrFallback(",
+      "  raw: number,",
+      "  fallback: string,",
+      "): string {",
+      "  let failed = false;",
+      '  let value = "";',
+      "  let message = fallback;",
+      "  try {",
+      "    if (raw <= 0) {",
+      '      throw new RangeError("must be positive");',
+      "    }",
+      '    value = "ok:" + String(raw * 2);',
+      "  } catch (err) {",
+      "    failed = true;",
+      "    if (err instanceof Error) {",
+      "      message = err.message;",
+      "    }",
+      "  }",
+      "  if (failed) {",
+      '    return "err:" + message;',
+      "  }",
+      "  return value;",
+      "}",
+    ].join("\n"),
+    after: [
+      "function validatePositive(raw: number): number {",
+      "  if (raw <= 0) {",
+      '    throw new RangeError("must be positive");',
+      "  }",
+      "  return raw * 2;",
+      "}",
+      "",
+      "export function loadOrFallback(",
+      "  raw: number,",
+      "  fallback: string,",
+      "): string {",
+      "  try {",
+      '    return "ok:" + String(validatePositive(raw));',
+      "  } catch (err) {",
+      "    if (err instanceof Error) {",
+      '      return "err:" + err.message;',
+      "    }",
+      '    return "err:" + fallback;',
+      "  }",
+      "}",
+    ].join("\n"),
+  },
+  destructure: {
+    id: "destructure",
+    tab: "Destructuring",
+    caption:
+      "A for-of loop with array destructuring simplified into a single map callback. Preserves element order and output strings for lists of any length.",
+    before: [
+      "export function formatPairs(",
+      "  rows: string[][],",
+      "): string[] {",
+      "  const out: string[] = [];",
+      "  for (const [key, value] of rows) {",
+      '    out.push(key + "=" + value);',
+      "  }",
+      "  return out;",
+      "}",
+    ].join("\n"),
+    after: [
+      "export function formatPairs(",
+      "  rows: string[][],",
+      "): string[] {",
+      "  return rows.map(",
+      '    ([key, value]) => key + "=" + value,',
+      "  );",
+      "}",
+    ].join("\n"),
+  },
+  truthiness: {
+    id: "truthiness",
+    tab: "Truthiness trap",
+    caption:
+      "Not a pure refactor: JavaScript treats 0 as falsy, so changing if (id) to if (id != null) alters behaviour. Reproof refutes this immediately with formatId(0): before = -1, after = 1.",
+    before: [
+      "export function formatId(",
+      "  id: number | null,",
+      "): number {",
+      "  if (id) {",
+      "    return id + 1;",
+      "  }",
+      "  return -1;",
+      "}",
+    ].join("\n"),
+    after: [
+      "export function formatId(",
+      "  id: number | null,",
+      "): number {",
+      "  if (id != null) {",
+      "    return id + 1;",
+      "  }",
+      "  return -1;",
+      "}",
+    ].join("\n"),
+  },
+};
+
+const DIFF_COMMANDS = [
+  "# Audit every changed TypeScript function between main and HEAD",
+  "npx reproof diff main..HEAD",
+  "",
+  "# Generate a PR-ready Markdown report, or fail on unverified functions",
+  "npx reproof diff main..HEAD --markdown --out assurance-report.md",
+  "npx reproof diff --base origin/main --head HEAD --strict",
+].join("\n");
 
 const CONFIG_JSON = `{
   "version": 1,
@@ -181,25 +348,65 @@ const YAML_CODE = [
   "        run: |",
   "          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \\",
   "            | sh -s -- -y --default-toolchain leanprover/lean4:v4.36.0",
-  "      - name: Enforce the reproof policy",
+  "      - name: Audit diff & enforce policy",
   "        env:",
   "          BASE_SHA: ${{ github.event.pull_request.base.sha }}",
   "          PR_AUTHOR: ${{ github.event.pull_request.user.login }}",
-  '        run: npx reproof check --base "$BASE_SHA" --author "$PR_AUTHOR"',
+  "        run: |",
+  '          npx reproof diff --base "$BASE_SHA" --head HEAD --markdown',
+  '          npx reproof check --base "$BASE_SHA" --author "$PR_AUTHOR"',
 ].join("\n");
 
-const TERMINAL_LINES: { text: string; tone: "cmd" | "ok" | "bad" | "dim" }[] = [
-  { text: "$ reproof before.ts after.ts --entry combine", tone: "cmd" },
-  { text: "✓ PROVEN pure refactor: ∀ (x y : Int), old_combine x y = new_combine x y", tone: "ok" },
-  { text: "  proof: by intro x y; simp only [old_combine, new_combine]; grind", tone: "dim" },
+const TERMINAL_LINES: { text: string; tone: "cmd" | "ok" | "bad" | "warn" | "dim" }[] = [
+  { text: "$ reproof diff main..HEAD", tone: "cmd" },
+  { text: "reproof diff (main..HEAD): 3 changed function(s)", tone: "dim" },
+  { text: "✓ [proven] src/status.ts :: statusLabel (modified)", tone: "ok" },
+  { text: "    Lean kernel proof (0 custom axioms) + 42 JS fuzz probes clean", tone: "dim" },
+  { text: "✗ [semantic-change] src/users.ts :: formatId (modified)", tone: "bad" },
+  { text: "    counterexample found", tone: "dim" },
+  { text: "    input:  formatId(0)", tone: "dim" },
+  { text: "    before: -1", tone: "dim" },
+  { text: "    after:  1", tone: "dim" },
+  { text: "? [unverified] src/session.ts :: closeSession (modified)", tone: "warn" },
+  { text: "    could not verify (2 reasons):", tone: "dim" },
+  { text: "      - [syntax] try/finally [both]: finally blocks are not formally modelled", tone: "dim" },
+  { text: "      - [side-effect] method call [after]: external I/O cannot be proven pure", tone: "dim" },
+  { text: "      (JS differential fuzz: 36 probe(s) clean; not a formal proof)", tone: "dim" },
   { text: "", tone: "dim" },
-  { text: "$ reproof before.ts after.ts --entry bump", tone: "cmd" },
-  { text: "✗ NOT a pure refactor — counterexample: bump(0): before = 1, after = 2", tone: "bad" },
+  { text: "Summary: 1 proven, 1 semantic-change, 1 unverified", tone: "cmd" },
+];
+
+const COVERAGE_ITEMS = [
+  {
+    title: "Lookup tables & optional indexing",
+    body: "Static tables, array find, optional element access, optional chaining, and nullish fallbacks.",
+  },
+  {
+    title: "Exact JS optional truthiness",
+    body: "Models 0, empty strings, and false distinctly from null and undefined across conditions, negation, and filter(Boolean).",
+  },
+  {
+    title: "Destructuring & sound in checks",
+    body: "Array and for-of destructuring, plus in-operator key checks on static lookup tables while rejecting unsafe prototype keys.",
+  },
+  {
+    title: "Synchronous try / catch / throw",
+    body: "Proves equivalent error paths and catches swallowed throws or undefined-error edge cases; loudly rejects finally.",
+  },
+  {
+    title: "Loops, records & class refactors",
+    body: "Structured for and for-of loops, immutable array transforms, records, and stateless or stateful class-to-function refactors.",
+  },
+  {
+    title: "Adversarial JS boundary fuzzing",
+    body: "Checks real JavaScript behaviour on floats, -0, NaN, Infinity, sparse arrays, and thrown sentinels alongside formal proofs.",
+  },
 ];
 
 export function App() {
   const [theme, setTheme] = useState<Theme>(getInitialTheme);
   const [openHow, setOpenHow] = useState(false);
+  const [exampleId, setExampleId] = useState<ExampleId>("lookup");
   const [changeKind, setChangeKind] = useState<ChangeKind>("behaviour");
   const [author, setAuthor] = useState<AuthorId>("mallory");
   const [allowInconclusive, setAllowInconclusive] = useState(false);
@@ -218,6 +425,7 @@ export function App() {
 
   const themeLabel = theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
   const authorised = authorMatches(ALLOWED_PATTERNS, AUTHOR_LABELS[author]);
+  const activeExample = EXAMPLES[exampleId];
 
   const verdict =
     changeKind === "refactor"
@@ -226,7 +434,7 @@ export function App() {
           title: "PASS — proven pure refactor",
           exit: "exit 0",
           reason:
-            "Allowed for any author. The Lean kernel checked that old and new agree on every input — this change cannot have altered behaviour.",
+            "Allowed for any author. The Lean 4 kernel proved old and new agree on every input with zero custom axioms — this change cannot have altered behaviour.",
         }
       : changeKind === "behaviour"
         ? authorised
@@ -235,7 +443,7 @@ export function App() {
               title: "PASS — behaviour change by a listed author",
               exit: "exit 0",
               reason:
-                "This change really alters behaviour (e.g. price(0): before = 5, after = 6), but the author is in allowedNonRefactorAuthors, so policy lets it land.",
+                "This change really alters behaviour (e.g. formatId(0): before = -1, after = 1), but the author is in allowedNonRefactorAuthors, so policy lets it land.",
             }
           : {
               pass: false,
@@ -250,7 +458,7 @@ export function App() {
               title: "PASS — unproven, allowed by allowInconclusive",
               exit: "exit 0",
               reason:
-                "Reproof could neither prove nor refute this change, and the check opts into allowing unproven changes (rollout mode). Nothing was proven — tighten this once the subset covers your code.",
+                "Reproof could neither prove nor refute this change, and the check opts into allowing unproven changes (rollout mode). Nothing was formally proven — tighten this once the verified subset covers your code.",
             }
           : authorised
             ? {
@@ -265,29 +473,35 @@ export function App() {
                 title: "FAIL — unproven change, unlisted author",
                 exit: "exit 2",
                 reason:
-                  "No proof, no counterexample: reproof can't vouch for this change, so it's treated as a non-refactor. Either land it with a listed author, shrink it into the provable subset, or set allowInconclusive: true.",
+                  "No proof, no counterexample: reproof lists the exact reasons it cannot vouch for this change and treats it as a non-refactor. Land it with a listed author, keep it inside the provable subset, or set allowInconclusive: true.",
               };
 
   return (
     <div className="min-h-screen flex flex-col bg-white text-[#0a0a0a] dark:bg-[#0a0a0a] dark:text-neutral-100">
-      <header className="w-full max-w-2xl mx-auto px-6 pt-8 flex items-center justify-between gap-3">
+      <header className="w-full max-w-[820px] mx-auto px-6 pt-8 flex items-center justify-between gap-3">
         <a href="/" className="inline-flex items-center gap-2">
           <LogoMark />
           <span className="text-base font-semibold tracking-tight">reproof</span>
         </a>
         <div className="flex items-center gap-1.5">
           <a
+            href="#diff"
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-neutral-200 dark:border-neutral-800 hover:border-black dark:hover:border-white text-xs font-medium transition-colors"
+          >
+            reproof diff
+          </a>
+          <a
+            href="#examples"
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-neutral-200 dark:border-neutral-800 hover:border-black dark:hover:border-white text-xs font-medium transition-colors"
+          >
+            Examples
+          </a>
+          <a
             href="#ci"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black text-white hover:bg-neutral-800 dark:bg-white dark:text-[#0a0a0a] dark:hover:bg-neutral-200 text-xs font-medium transition-colors"
           >
             <ShieldCheck className="w-3.5 h-3.5" />
             <span>CI guide</span>
-          </a>
-          <a
-            href="#policy"
-            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-neutral-200 dark:border-neutral-800 hover:border-black dark:hover:border-white text-xs font-medium transition-colors"
-          >
-            Policy simulator
           </a>
           <a
             href={GITHUB_URL}
@@ -312,36 +526,47 @@ export function App() {
         </div>
       </header>
 
-      <main className="w-full max-w-2xl mx-auto flex-1 px-6 py-10 space-y-10">
+      <main className="w-full max-w-[820px] mx-auto flex-1 px-6 py-10 space-y-12">
         {/* Hero */}
         <section className="space-y-4">
           <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
-            Formal verification · TypeScript · Lean · Open source
+            Formal verification · TypeScript · Lean 4 · 123 worked examples
           </p>
           <h1 className="text-4xl sm:text-5xl font-semibold tracking-tight leading-[1.08] text-[#0a0a0a] dark:text-white">
             Don't trust the commit message. Re-prove it.
           </h1>
-          <p className="text-base text-neutral-500 dark:text-neutral-400 leading-relaxed max-w-lg">
-            A commit that says “pure refactor” should be checkable, not believable. Reproof translates a pure
-            TypeScript subset to{" "}
+          <p className="text-base text-neutral-500 dark:text-neutral-400 leading-relaxed max-w-2xl">
+            A commit that says “pure refactor” should be checkable, not believable. Reproof translates changed
+            TypeScript functions to{" "}
             <a
               href="https://lean-lang.org"
               target="_blank"
               rel="noopener noreferrer"
               className="text-neutral-700 dark:text-neutral-200 underline underline-offset-2 hover:text-black dark:hover:text-white transition-colors"
             >
-              Lean
+              Lean 4
             </a>{" "}
-            and lets the Lean kernel verify that old and new compute the same thing for{" "}
-            <span className="font-mono-code text-[0.9em] text-neutral-700 dark:text-neutral-200">∀</span> inputs.
-            In CI it becomes a policy:{" "}
-            <strong className="font-medium text-neutral-700 dark:text-neutral-200">anyone may refactor — only listed authors may change behaviour.</strong>
+            and lets the Lean kernel prove old and new agree for{" "}
+            <span className="font-mono-code text-[0.9em] text-neutral-700 dark:text-neutral-200">∀</span> inputs with
+            zero custom axioms — or finds a concrete JavaScript counterexample when behaviour changed. Audit whole PRs
+            with <span className="font-mono-code text-[0.9em] text-neutral-700 dark:text-neutral-200">reproof diff</span>
+            , or enforce an authorship gate in CI:{" "}
+            <strong className="font-medium text-neutral-700 dark:text-neutral-200">
+              anyone may refactor — only listed authors may change behaviour.
+            </strong>
           </p>
 
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <a
-              href="#ci"
+              href="#diff"
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-black text-white hover:bg-neutral-800 dark:bg-white dark:text-[#0a0a0a] dark:hover:bg-neutral-200 text-xs font-medium transition-colors"
+            >
+              <GitCompareArrows className="w-3.5 h-3.5" />
+              <span>Audit a pull request</span>
+            </a>
+            <a
+              href="#ci"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-neutral-200 dark:border-neutral-800 hover:border-black dark:hover:border-white text-xs font-medium transition-colors"
             >
               <ShieldCheck className="w-3.5 h-3.5" />
               <span>Add the CI policy gate</span>
@@ -350,12 +575,17 @@ export function App() {
               href="#policy"
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full border border-neutral-200 dark:border-neutral-800 hover:border-black dark:hover:border-white text-xs font-medium transition-colors"
             >
-              Try the policy simulator
+              Policy simulator
             </a>
           </div>
-          <p className="font-mono-code text-[11px] text-neutral-400 dark:text-neutral-500">
-            $ npm install -D github:uriva/reproof
-          </p>
+
+          <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-1 font-mono-code text-[11px] text-neutral-400 dark:text-neutral-500">
+            <span>$ npm install -D github:uriva/reproof</span>
+            <span aria-hidden="true" className="hidden sm:inline text-neutral-300 dark:text-neutral-700">
+              |
+            </span>
+            <span>123 CI-verified examples · 0 custom axioms</span>
+          </div>
 
           <div>
             <button
@@ -376,18 +606,18 @@ export function App() {
                 {[
                   {
                     step: "01",
-                    title: "Translate",
-                    body: "Both files are translated construction-by-construction to Lean definitions (old_ / new_). Anything outside the subset is rejected, never mistranslated.",
+                    title: "Translate or report",
+                    body: "Both versions are parsed with the TypeScript compiler API and translated to Lean 4. Unsupported constructs are listed verbatim, never silently approximated.",
                   },
                   {
                     step: "02",
                     title: "Prove ∀ inputs",
-                    body: "A short tactic search (rfl, simp, grind, omega…) tries to prove old = new for all arguments. The kernel checks whatever tactic found it.",
+                    body: "The Lean 4 kernel verifies that before and after agree for all inputs with zero custom axioms, paired with adversarial JavaScript fuzz probes.",
                   },
                   {
                     step: "03",
                     title: "Refute or gate",
-                    body: "No proof? Reproof hunts for a counterexample input. In CI, the verdict feeds your authorship policy — unlisted authors can't land non-refactors.",
+                    body: "Disagreements surface concrete failing inputs. Run reproof diff to audit every changed function in a PR, or reproof check to block unauthorized behaviour changes.",
                   },
                 ].map((item) => (
                   <div
@@ -406,13 +636,16 @@ export function App() {
 
         {/* Terminal demo */}
         <section aria-label="Terminal demo" className="rounded-2xl border border-neutral-800 bg-[#0a0a0a] overflow-hidden">
-          <div className="flex items-center gap-1.5 px-4 py-2.5 border-b border-white/10">
-            <span className="w-2.5 h-2.5 rounded-full bg-neutral-700" />
-            <span className="w-2.5 h-2.5 rounded-full bg-neutral-700" />
-            <span className="w-2.5 h-2.5 rounded-full bg-neutral-700" />
-            <span className="ml-2 font-mono-code text-[11px] text-neutral-500">terminal</span>
+          <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/10">
+            <div className="flex items-center gap-1.5">
+              <span className="w-2.5 h-2.5 rounded-full bg-neutral-700" />
+              <span className="w-2.5 h-2.5 rounded-full bg-neutral-700" />
+              <span className="w-2.5 h-2.5 rounded-full bg-neutral-700" />
+              <span className="ml-2 font-mono-code text-[11px] text-neutral-400">reproof diff</span>
+            </div>
+            <span className="font-mono-code text-[10px] text-neutral-500">exit 2 · semantic change detected</span>
           </div>
-          <div className="p-4 font-mono-code text-[11px] leading-[1.8] overflow-x-auto">
+          <div className="p-4 font-mono-code text-[11px] leading-[1.75] overflow-x-auto">
             {TERMINAL_LINES.map((line, i) => (
               <div
                 key={i}
@@ -423,10 +656,140 @@ export function App() {
                       ? "text-emerald-400 whitespace-pre"
                       : line.tone === "bad"
                         ? "text-rose-400 whitespace-pre"
-                        : "text-neutral-500 whitespace-pre"
+                        : line.tone === "warn"
+                          ? "text-amber-300 whitespace-pre"
+                          : "text-neutral-400 whitespace-pre"
                 }
               >
-                {line.text || " "}
+                {line.text || "\u00A0"}
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Git-diff assurance */}
+        <section id="diff" className="scroll-mt-8 space-y-5">
+          <div className="space-y-1.5">
+            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+              Git-diff assurance
+            </p>
+            <h2 className="text-2xl font-semibold tracking-tight text-[#0a0a0a] dark:text-white">
+              Audit every changed function in one command
+            </h2>
+            <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
+              Point <span className="font-mono-code text-[12px]">reproof diff</span> at any commit range or working
+              tree. It extracts every changed TypeScript function and class method, runs formal proofs alongside
+              adversarial JavaScript boundary fuzzing, and emits terminal output, Markdown PR summaries, or JSON.
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            {[
+              {
+                verdict: "proven",
+                exit: "exit 0",
+                tone: "text-emerald-700 dark:text-emerald-400",
+                title: "Formally equivalent",
+                body: "Lean 4 kernel proof with zero custom axioms plus clean adversarial JS fuzzing, or pure TypeScript type-erasure with zero runtime tokens changed.",
+              },
+              {
+                verdict: "semantic-change",
+                exit: "exit 2",
+                tone: "text-rose-700 dark:text-rose-400",
+                title: "Concrete counterexample",
+                body: "Disproven with an exact failing input from Lean or adversarial JS fuzzing, a changed signature, or a breaking export change.",
+              },
+              {
+                verdict: "unverified",
+                exit: "exit 0 · --strict 3",
+                tone: "text-amber-700 dark:text-amber-300",
+                title: "Every exact blocker",
+                body: "Walks both versions and lists every unsupported construct, side effect, or external dependency — never stopping at the first error.",
+              },
+            ].map((item) => (
+              <div
+                key={item.verdict}
+                className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#111111] p-4 space-y-1.5"
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className={`font-mono-code text-[11px] font-medium ${item.tone}`}>{item.verdict}</span>
+                  <span className="font-mono-code text-[10px] text-neutral-400 dark:text-neutral-500">
+                    {item.exit}
+                  </span>
+                </div>
+                <div className="text-xs font-semibold text-neutral-900 dark:text-white">{item.title}</div>
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400 leading-relaxed">{item.body}</p>
+              </div>
+            ))}
+          </div>
+
+          <CodeBlock title="cli" code={DIFF_COMMANDS} />
+        </section>
+
+        {/* Real TypeScript refactors & expanded coverage */}
+        <section id="examples" className="scroll-mt-8 space-y-5">
+          <div className="space-y-1.5">
+            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+              123 worked examples
+            </p>
+            <h2 className="text-2xl font-semibold tracking-tight text-[#0a0a0a] dark:text-white">
+              Real TypeScript refactors, checked before and after
+            </h2>
+            <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
+              Reproof handles everyday refactors beyond toy arithmetic — lookup tables, synchronous error handling,
+              destructuring loops, and subtle JavaScript truthiness bugs.
+            </p>
+          </div>
+
+          <div className="space-y-3">
+            <Segmented<ExampleId>
+              ariaLabel="TypeScript refactor examples"
+              value={exampleId}
+              onChange={setExampleId}
+              columns={4}
+              options={[
+                { id: "lookup", label: EXAMPLES.lookup.tab },
+                { id: "trycatch", label: EXAMPLES.trycatch.tab },
+                { id: "destructure", label: EXAMPLES.destructure.tab },
+                { id: "truthiness", label: EXAMPLES.truthiness.tab },
+              ]}
+            />
+
+            <div
+              key={activeExample.id}
+              className="grid grid-cols-1 md:grid-cols-2 gap-3 animate-fade-in"
+            >
+              <div className="rounded-2xl border border-neutral-800 bg-[#0a0a0a] overflow-hidden">
+                <div className="px-4 py-2 border-b border-white/10 font-mono-code text-[11px] text-neutral-400">
+                  before.ts
+                </div>
+                <pre className="overflow-x-auto p-4 font-mono-code text-[11px] leading-[1.7] text-neutral-200">
+                  {activeExample.before}
+                </pre>
+              </div>
+              <div className="rounded-2xl border border-neutral-800 bg-[#0a0a0a] overflow-hidden">
+                <div className="px-4 py-2 border-b border-white/10 font-mono-code text-[11px] text-neutral-400">
+                  after.ts
+                </div>
+                <pre className="overflow-x-auto p-4 font-mono-code text-[11px] leading-[1.7] text-neutral-200">
+                  {activeExample.after}
+                </pre>
+              </div>
+            </div>
+
+            <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed px-1">
+              {activeExample.caption}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+            {COVERAGE_ITEMS.map((item) => (
+              <div
+                key={item.title}
+                className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#111111] p-4 space-y-1"
+              >
+                <div className="text-xs font-semibold text-neutral-900 dark:text-white">{item.title}</div>
+                <p className="text-[11px] text-neutral-500 dark:text-neutral-400 leading-relaxed">{item.body}</p>
               </div>
             ))}
           </div>
@@ -435,12 +798,14 @@ export function App() {
         {/* Policy simulator */}
         <section id="policy" className="scroll-mt-8 space-y-3">
           <div className="space-y-1.5">
-            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">Interactive</p>
+            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+              Interactive
+            </p>
             <h2 className="text-2xl font-semibold tracking-tight text-[#0a0a0a] dark:text-white">Try the policy</h2>
             <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
               The same rules <span className="font-mono-code text-[12px]">reproof check</span> enforces in CI, with{" "}
-              <span className="font-mono-code text-[12px]">allowedNonRefactorAuthors = ["uriva", "maintainers-*"]</span>.
-              Pick a change and an author:
+              <span className="font-mono-code text-[12px]">allowedNonRefactorAuthors = ["uriva", "maintainers-*"]</span>
+              . Pick a change and an author:
             </p>
           </div>
 
@@ -517,7 +882,9 @@ export function App() {
                   {verdict.pass ? <Check className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5" />}
                   {verdict.title}
                 </span>
-                <span className="font-mono-code text-[11px] text-neutral-400 dark:text-neutral-500">{verdict.exit}</span>
+                <span className="font-mono-code text-[11px] text-neutral-400 dark:text-neutral-500">
+                  {verdict.exit}
+                </span>
               </div>
               <p className="text-xs text-neutral-600 dark:text-neutral-300 leading-relaxed">{verdict.reason}</p>
               <p className="font-mono-code text-[11px] text-neutral-400 dark:text-neutral-500">
@@ -530,12 +897,19 @@ export function App() {
         {/* CI guide */}
         <section id="ci" className="scroll-mt-8 space-y-6">
           <div className="space-y-1.5">
-            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">CI/CD guide</p>
-            <h2 className="text-2xl font-semibold tracking-tight text-[#0a0a0a] dark:text-white">Fail the build when policy isn't met</h2>
+            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+              CI/CD guide
+            </p>
+            <h2 className="text-2xl font-semibold tracking-tight text-[#0a0a0a] dark:text-white">
+              Fail the build when policy isn't met
+            </h2>
             <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
-              Three steps: declare the policy in a config file committed to your repo, wire one command into CI, and
-              let the exit code do the enforcing. Install reproof as a dev dependency first —{" "}
-              <span className="font-mono-code text-[12px]">npm install -D github:uriva/reproof</span> — and commit the lockfile.
+              Three steps: declare the policy in a config file committed to your repo, wire{" "}
+              <span className="font-mono-code text-[12px]">reproof diff</span> and{" "}
+              <span className="font-mono-code text-[12px]">reproof check</span> into CI, and let the exit code do the
+              enforcing. Install reproof as a dev dependency first —{" "}
+              <span className="font-mono-code text-[12px]">npm install -D github:uriva/reproof</span> — and commit the
+              lockfile.
             </p>
           </div>
 
@@ -546,7 +920,7 @@ export function App() {
             </div>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed pl-7">
               Each check watches one file and one entry function. Proven refactors pass for everyone; anything else —
-              a behaviour change, but also a change reproof cannot prove — passes only for{" "}
+              a behaviour change, or a change reproof cannot prove — passes only for{" "}
               <span className="font-mono-code text-[11px]">allowedNonRefactorAuthors</span>. Patterns are
               case-insensitive and support <span className="font-mono-code text-[11px]">*</span> wildcards; they match
               the PR author's login and email.
@@ -560,8 +934,9 @@ export function App() {
               <h3 className="text-sm font-semibold text-neutral-900 dark:text-white">Wire it into CI</h3>
             </div>
             <p className="text-xs text-neutral-500 dark:text-neutral-400 leading-relaxed pl-7">
-              <span className="font-mono-code text-[11px]">reproof check</span> reads each “before” version from git at
-              the PR's base SHA and compares it with your working tree. Push-to-main variant: use{" "}
+              <span className="font-mono-code text-[11px]">reproof diff</span> summarizes every changed function in the
+              PR, and <span className="font-mono-code text-[11px]">reproof check</span> reads each “before” version
+              from git at the PR's base SHA to enforce authorship rules. Push-to-main variant: use{" "}
               <span className="font-mono-code text-[11px]">{"${{ github.event.before }}"}</span> as the base and the
               head commit's author as <span className="font-mono-code text-[11px]">--author</span>.
             </p>
@@ -578,7 +953,7 @@ export function App() {
                 {
                   what: "Proven pure refactor",
                   verdict: "PASS · exit 0",
-                  detail: "Any author. The Lean kernel checked old = new for all inputs.",
+                  detail: "Any author. The Lean 4 kernel proved old = new for all inputs with zero custom axioms.",
                 },
                 {
                   what: "Behaviour changed — counterexample, signature change, new or deleted file",
@@ -588,7 +963,8 @@ export function App() {
                 {
                   what: "Unproven — inconclusive, or outside the provable subset",
                   verdict: "listed authors only*",
-                  detail: "*Everyone, only if the check sets allowInconclusive: true. That's rollout mode.",
+                  detail:
+                    "*Everyone, only if the check sets allowInconclusive: true. That's rollout mode; nothing is formally proven.",
                 },
                 {
                   what: "Watched file unchanged",
@@ -624,41 +1000,42 @@ export function App() {
           </div>
         </section>
 
-        {/* Semantics / limits */}
-        <section className="space-y-4">
+        {/* Honest proof boundaries */}
+        <section id="scope" className="scroll-mt-8 space-y-4">
           <div className="space-y-1.5">
-            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">Honest scope</p>
+            <p className="text-xs font-medium uppercase tracking-wider text-neutral-400 dark:text-neutral-500">
+              Honest scope
+            </p>
             <h2 className="text-2xl font-semibold tracking-tight text-[#0a0a0a] dark:text-white">
-              What “proven” means — and doesn't
+              What Lean proves — and what stays outside
             </h2>
             <p className="text-sm text-neutral-500 dark:text-neutral-400 leading-relaxed">
-              Proving equivalence of <em>all</em> of JavaScript would mean formalising JavaScript. Reproof instead
-              defines a small subset — pure functions over integers, booleans, strings and tuples — and proves equivalence for that
-              semantics. Inside the boundary the proof is machine-checked; outside it, reproof says so instead of
-              guessing.
+              Proving equivalence of <em>all</em> of JavaScript would mean formalising all of ECMAScript. Reproof
+              instead draws a hard line between machine-checked Lean 4 proofs, adversarial JavaScript testing, and
+              unsupported constructs — and tells you exactly which layer backs every verdict.
             </p>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {[
               {
-                step: "proven",
-                title: "∀ inputs, old = new",
-                body: "Numbers are mathematical integers, not IEEE-754 floats — no NaN, no 2^53 surprises, by design.",
+                step: "formal proof · lean 4",
+                title: "∀ inputs, 0 custom axioms",
+                body: "Inside the supported subset — pure functions, structured loops, records, lookup tables, exact optional truthiness, destructuring, and synchronous try/catch/throw — the Lean 4 kernel checks equivalence for all inputs. Numbers are modelled as mathematical integers.",
               },
               {
-                step: "refuted",
-                title: "A concrete input disagrees",
-                body: "bump(0): 1 ≠ 2 is a real counterexample, evaluated in actual JavaScript. Behaviour really changed.",
+                step: "js fuzzing · not a proof",
+                title: "Adversarial runtime checks",
+                body: "Real JavaScript execution probes floats, -0, NaN, Infinity, sparse arrays, thrown undefined sentinels, and async rejections. Passing fuzz probes finds bugs fast, but is reported separately and never counted as a formal proof.",
               },
               {
-                step: "inconclusive",
-                title: "Rejected loudly, roadmap",
-                body: "% / ÷, floats, mutation, loops and recursion aren't supported yet — they're errors, never silent mistranslations.",
+                step: "unverified · explicit",
+                title: "Every blocker listed",
+                body: "try/finally, prototype-chain key checks on plain objects, floating-point math, external I/O, and unresolved cross-file dependencies are never guessed. reproof diff itemizes every exact reason across both versions.",
               },
             ].map((item) => (
               <div
                 key={item.step}
-                className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#111111] p-3.5 space-y-1"
+                className="rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#111111] p-4 space-y-1.5"
               >
                 <div className="font-mono-code text-[11px] text-neutral-400 dark:text-neutral-500">{item.step}</div>
                 <div className="text-xs font-semibold text-neutral-900 dark:text-white">{item.title}</div>
@@ -667,9 +1044,9 @@ export function App() {
             ))}
           </div>
           <p className="text-xs text-neutral-400 dark:text-neutral-500 leading-relaxed">
-            Thirty-two worked examples — rename, extract/inline, reorder, De Morgan, a refuted behaviour change, real
-            extractions from time-utils, silly-nlp, chord-ear and majesty-game — live in
-            the{" "}
+            123 worked examples — variable renames, helper extraction, lookup tables, optional truthiness checks, array
+            and for-of destructuring, key-membership checks, synchronous try/catch/throw, structured loops, class
+            refactors, and deliberate counterexamples and loud rejections — live in the{" "}
             <a
               href={`${GITHUB_URL}/tree/main/examples`}
               target="_blank"
@@ -683,7 +1060,7 @@ export function App() {
         </section>
       </main>
 
-      <footer className="w-full max-w-2xl mx-auto px-6 py-8 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-3">
+      <footer className="w-full max-w-[820px] mx-auto px-6 py-8 border-t border-neutral-200 dark:border-neutral-800 flex flex-wrap items-center justify-between gap-3">
         <span className="inline-flex items-center gap-2 text-xs text-neutral-400 dark:text-neutral-500">
           <LogoMark className="w-4 h-4 opacity-70" />
           reproof · MIT · Lean v4.36.0
