@@ -33,6 +33,7 @@ export type LeanType =
   | { kind: "prod"; fst: LeanType; snd: LeanType }
   | { kind: "fun"; dom: LeanType; cod: LeanType }
   | { kind: "list"; elem: LeanType }
+  | { kind: "jsSet"; elem: LeanType }
   | { kind: "option"; elem: LeanType }
   | { kind: "nullish"; elem: LeanType }
   | { kind: "async"; elem: LeanType }
@@ -49,6 +50,7 @@ export type LeanType =
 export type ProdLeanType = Extract<LeanType, { kind: "prod" }>;
 export type FunLeanType = Extract<LeanType, { kind: "fun" }>;
 export type ListLeanType = Extract<LeanType, { kind: "list" }>;
+export type JsSetLeanType = Extract<LeanType, { kind: "jsSet" }>;
 export type OptionLeanType = Extract<LeanType, { kind: "option" }>;
 export type NullishLeanType = Extract<LeanType, { kind: "nullish" }>;
 export type AsyncLeanType = Extract<LeanType, { kind: "async" }>;
@@ -73,6 +75,8 @@ export function leanTypeCode(t: LeanType): string {
     case "fun":
       return `(${leanTypeCode(t.dom)} → ${leanTypeCode(t.cod)})`;
     case "list":
+      return `(List ${leanTypeCode(t.elem)})`;
+    case "jsSet":
       return `(List ${leanTypeCode(t.elem)})`;
     case "option":
       return `(Option ${leanTypeCode(t.elem)})`;
@@ -128,6 +132,8 @@ export function typeKey(t: LeanType): string {
       return `fun(${typeKey(t.dom)},${typeKey(t.cod)})`;
     case "list":
       return `list(${typeKey(t.elem)})`;
+    case "jsSet":
+      return `jsSet(${typeKey(t.elem)})`;
     case "option":
       return `option(${typeKey(t.elem)})`;
     case "nullish":
@@ -162,6 +168,7 @@ export function sameLeanType(a: LeanType, b: LeanType): boolean {
 export const prodType = (fst: LeanType, snd: LeanType): LeanType => ({ kind: "prod", fst, snd });
 export const funType = (dom: LeanType, cod: LeanType): LeanType => ({ kind: "fun", dom, cod });
 export const listType = (elem: LeanType): LeanType => ({ kind: "list", elem });
+export const jsSetType = (elem: LeanType): JsSetLeanType => ({ kind: "jsSet", elem });
 export const optionType = (elem: LeanType): LeanType => ({ kind: "option", elem });
 export const nullishType = (elem: LeanType): NullishLeanType => ({ kind: "nullish", elem });
 export const asyncType = (elem: LeanType): LeanType => ({ kind: "async", elem });
@@ -196,6 +203,7 @@ export const charCodeType: LeanType = { kind: "charcode" };
 export const isProdType = (t: LeanType): t is ProdLeanType => typeof t !== "string" && t.kind === "prod";
 export const isFunType = (t: LeanType): t is FunLeanType => typeof t !== "string" && t.kind === "fun";
 export const isListType = (t: LeanType): t is ListLeanType => typeof t !== "string" && t.kind === "list";
+export const isJsSetType = (t: LeanType): t is JsSetLeanType => typeof t !== "string" && t.kind === "jsSet";
 export const isOptionType = (t: LeanType): t is OptionLeanType => typeof t !== "string" && t.kind === "option";
 export const isNullishType = (t: LeanType): t is NullishLeanType => typeof t !== "string" && t.kind === "nullish";
 export const isAsyncType = (t: LeanType): t is AsyncLeanType => typeof t !== "string" && t.kind === "async";
@@ -224,6 +232,7 @@ export function collectOpaqueTypes(t: LeanType, out: Set<string>): void {
       collectOpaqueTypes(t.cod, out);
       return;
     case "list":
+    case "jsSet":
     case "option":
     case "nullish":
     case "async":
