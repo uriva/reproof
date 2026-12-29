@@ -22,12 +22,16 @@ import { parseLeanAxioms } from "../dist/proof.js";
 import { findLeanCwd, provePair } from "../dist/prove.js";
 import {
   CrossFileTypeLoader,
+  inferWorkspaceRoot,
+  isPathWithinRoot,
   resolveAmbientGlobalDecls,
   resolveConstInitCrossFile,
   resolveEnumCrossFile,
   resolveLocalImportExport,
   resolveNamespaceMemberTypeCrossFile,
   resolvePackageDtsExport,
+  resolveTsConfigPathTargets,
+  resolveTsModuleFile,
 } from "../dist/resolve-types.js";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -4542,6 +4546,342 @@ export function computeSum(x: number): number {
     assert.equal(bug.status, 2, `expected exit 2 for bug in src/test-runner/, got ${bug.status}\n${bug.stdout}`);
     const bugReport = JSON.parse(bug.stdout);
     assert.ok(bugReport.counts.semanticChange >= 1, "expected bug in src/test-runner/w4a-run.ts to be flagged semantic-change");
+  });
+
+  // ---- Wave 4B Item 3: Monorepo tsconfig.json extends/paths/baseUrl/${configDir}/JSONC/cycles/containment ----
+  await test("unit: Wave 4B monorepo tsconfig extends (JSONC, ${configDir}, diamond, cycles, node_modules pkg) & strict workspace-root containment", () => {
+    const outerTmp = mkdtempSync(join(tmpdir(), "reproof-w4b-mono-"));
+    try {
+      const wsRoot = join(outerTmp, "workspace");
+      const outsideDir = join(outerTmp, "outside");
+      mkdirSync(outsideDir, { recursive: true });
+      writeFileSync(join(outsideDir, "secret.ts"), `export type Secret = "LEAK";\n`);
+      writeFileSync(
+        join(outsideDir, "outside-tsconfig.json"),
+        JSON.stringify({ compilerOptions: { paths: { "@leak/*": ["./*"] } } }),
+      );
+
+      mkdirSync(join(wsRoot, "packages", "shared", "src"), { recursive: true });
+      mkdirSync(join(wsRoot, "packages", "app", "src"), { recursive: true });
+      mkdirSync(join(wsRoot, "packages", "diamond", "src"), { recursive: true });
+      mkdirSync(join(wsRoot, "packages", "cycle", "src"), { recursive: true });
+      mkdirSync(join(wsRoot, "packages", "pkg-ext", "src"), { recursive: true });
+      mkdirSync(join(wsRoot, "node_modules", "@mono", "tsconfig"), { recursive: true });
+
+      writeFileSync(join(wsRoot, "pnpm-workspace.yaml"), `packages:\n  - "packages/*"\n`);
+      writeFileSync(
+        join(wsRoot, "tsconfig.base.json"),
+        `{
+  // Base monorepo config with JSONC comments and trailing commas
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["\${configDir}/src/*"],
+      "@mono/shared": ["./packages/shared/src/index.ts"],
+      "@escape/*": ["../outside/*"],
+    },
+  },
+}
+`,
+      );
+      writeFileSync(join(wsRoot, "packages", "shared", "src", "index.ts"), `export interface SharedItem { id: number; }\n`);
+      writeFileSync(join(wsRoot, "packages", "app", "src", "local.ts"), `export type AppMode = "fast" | "slow";\n`);
+      symlinkSync(join(outsideDir, "secret.ts"), join(wsRoot, "packages", "app", "src", "sym-escape.ts"));
+      writeFileSync(
+        join(wsRoot, "packages", "app", "tsconfig.json"),
+        `{
+  /* App config extending base */
+  "extends": "../../tsconfig.base.json",
+}
+`,
+      );
+
+      // 1. Workspace root inference & JSONC + ${configDir} + cross-package resolution
+      assert.equal(inferWorkspaceRoot(join(wsRoot, "packages", "app", "src")), wsRoot);
+      const appSrcDir = join(wsRoot, "packages", "app", "src");
+      const loader = new CrossFileTypeLoader([appSrcDir]);
+      const sharedEnv = loader.loadModule(appSrcDir, "@mono/shared");
+      assert.ok(sharedEnv && sharedEnv.interfaces.has("SharedItem"), "expected @mono/shared to resolve via extends");
+      const localEnv = loader.loadModule(appSrcDir, "@/local");
+      assert.ok(localEnv && localEnv.typeAliases.has("AppMode"), "expected @/local to resolve via ${configDir}");
+
+      // 2. Containment blocks `../outside/*` path alias AND symlink pointing outside workspace root
+      const escTargets = resolveTsConfigPathTargets(appSrcDir, "@escape/secret");
+      assert.equal(escTargets.pathTargets.length, 0, "paths target escaping workspace root must be blocked");
+      const symHit = resolveTsModuleFile([appSrcDir], "@/sym-escape", undefined, { allowDeclFiles: true });
+      assert.equal(symHit, undefined, "symlink escaping workspace root must be blocked");
+      assert.equal(isPathWithinRoot(wsRoot, join(outsideDir, "secret.ts")), false);
+
+      // 3. Extending a tsconfig outside workspace root must be blocked
+      mkdirSync(join(wsRoot, "packages", "esc-ext", "src"), { recursive: true });
+      writeFileSync(
+        join(wsRoot, "packages", "esc-ext", "tsconfig.json"),
+        JSON.stringify({ extends: "../../../outside/outside-tsconfig.json" }),
+      );
+      const escExtTargets = resolveTsConfigPathTargets(join(wsRoot, "packages", "esc-ext", "src"), "@leak/secret");
+      assert.equal(escExtTargets.pathTargets.length, 0, "extends escaping workspace root must be blocked");
+
+      // 4. Diamond `extends` array (`[base1, base2]`, both -> `common`) resolves cleanly without false cycle
+      writeFileSync(
+        join(wsRoot, "packages", "diamond", "common.json"),
+        JSON.stringify({ compilerOptions: { baseUrl: "./src" } }),
+      );
+      writeFileSync(
+        join(wsRoot, "packages", "diamond", "base1.json"),
+        JSON.stringify({ extends: "./common.json" }),
+      );
+      writeFileSync(
+        join(wsRoot, "packages", "diamond", "base2.json"),
+        JSON.stringify({ extends: "./common.json", compilerOptions: { paths: { "@dia/*": ["./*"] } } }),
+      );
+      writeFileSync(
+        join(wsRoot, "packages", "diamond", "tsconfig.json"),
+        JSON.stringify({ extends: ["./base1.json", "./base2.json"] }),
+      );
+      writeFileSync(join(wsRoot, "packages", "diamond", "src", "item.ts"), `export type Dia = "ok";\n`);
+      const diaHit = resolveTsModuleFile([join(wsRoot, "packages", "diamond", "src")], "@dia/item");
+      assert.ok(diaHit && diaHit.filePath.endsWith("item.ts"), "diamond extends array should resolve cleanly");
+
+      // 5. True cycle (`cyc-a <-> cyc-b`) terminates safely without stack overflow
+      writeFileSync(
+        join(wsRoot, "packages", "cycle", "tsconfig.json"),
+        JSON.stringify({ extends: "./cyc-b.json", compilerOptions: { paths: { "@cyc/*": ["./src/*"] } } }),
+      );
+      writeFileSync(
+        join(wsRoot, "packages", "cycle", "cyc-b.json"),
+        JSON.stringify({ extends: "./tsconfig.json" }),
+      );
+      const cycTargets = resolveTsConfigPathTargets(join(wsRoot, "packages", "cycle", "src"), "@cyc/foo");
+      assert.equal(cycTargets.pathTargets.length, 1, "cyclic extends must terminate safely and keep own paths");
+
+      // 6. Package-based `extends` via `node_modules/@mono/tsconfig` `package.json` `exports`
+      //    (including wildcard specificity, null-blocked subpaths, and `${configDir}` in `include`)
+      writeFileSync(
+        join(wsRoot, "node_modules", "@mono", "tsconfig", "package.json"),
+        JSON.stringify({
+          name: "@mono/tsconfig",
+          exports: {
+            "./base": "./configs/base.json",
+            "./*": "./configs/*.json",
+            "./internal/*": null,
+          },
+        }),
+      );
+      mkdirSync(join(wsRoot, "node_modules", "@mono", "tsconfig", "configs", "internal"), { recursive: true });
+      writeFileSync(
+        join(wsRoot, "node_modules", "@mono", "tsconfig", "configs", "base.json"),
+        JSON.stringify({
+          include: ["${configDir}/src"],
+          compilerOptions: { paths: { "@pkg/*": ["${configDir}/src/*"] } },
+        }),
+      );
+      writeFileSync(
+        join(wsRoot, "node_modules", "@mono", "tsconfig", "configs", "internal", "secret.json"),
+        JSON.stringify({ compilerOptions: { paths: { "@blocked/*": ["${configDir}/src/*"] } } }),
+      );
+      writeFileSync(
+        join(wsRoot, "packages", "pkg-ext", "tsconfig.json"),
+        JSON.stringify({ extends: "@mono/tsconfig/base" }),
+      );
+      writeFileSync(join(wsRoot, "packages", "pkg-ext", "src", "mod.ts"), `export type PkgT = "yes";\n`);
+      const pkgExtHit = resolveTsModuleFile([join(wsRoot, "packages", "pkg-ext", "src")], "@pkg/mod");
+      assert.ok(pkgExtHit && pkgExtHit.filePath.endsWith("mod.ts"), "package-based extends with exports + ${configDir} should resolve");
+
+      mkdirSync(join(wsRoot, "packages", "pkg-blocked", "src"), { recursive: true });
+      writeFileSync(
+        join(wsRoot, "packages", "pkg-blocked", "tsconfig.json"),
+        JSON.stringify({ extends: "@mono/tsconfig/internal/secret" }),
+      );
+      const blockedTargets = resolveTsConfigPathTargets(join(wsRoot, "packages", "pkg-blocked", "src"), "@blocked/x");
+      assert.equal(blockedTargets.pathTargets.length, 0, "null-blocked package exports subpath in extends must fail closed without disk fallback");
+    } finally {
+      rmSync(outerTmp, { recursive: true, force: true });
+    }
+  });
+
+  // ---- Wave 4B Item 1: Class-method & static-method diffing & override-sound congruence ----
+  await test("unit: Wave 4B class/static-method extraction, external static propagation, and override-sound congruence", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-w4b-cls-"));
+    try {
+      // 1. Static arrow property & external static caller propagation in extractChangedCallables
+      const staticBefore = `export class Util {
+  static helper = (n: number): number => n + 1;
+  static unrelated(n: number): number { return n * 2; }
+  instMethod(n: number): number { return n + 10; }
+}
+export function extCaller(n: number): number { return Util.helper(n); }
+`;
+      const staticAfter = `export class Util {
+  static helper = (n: number): number => n + 2;
+  static unrelated(n: number): number { return n * 2; }
+  instMethod(n: number): number { return n + 10; }
+}
+export function extCaller(n: number): number { return Util.helper(n); }
+`;
+      const staticPairs = extractChangedCallables({
+        status: "M",
+        beforePath: "src/util.ts",
+        afterPath: "src/util.ts",
+        beforeText: staticBefore,
+        afterText: staticAfter,
+      });
+      const staticNames = staticPairs.map((p) => p.afterName ?? p.beforeName);
+      assert.ok(staticNames.includes("Util__helper"), "modified static arrow property must be extracted");
+      assert.ok(staticNames.includes("extCaller"), "external caller of modified static method must be transitively extracted");
+      assert.equal(staticNames.includes("Util__unrelated"), false, "unrelated sibling static method must NOT be dragged in");
+      assert.equal(staticNames.includes("Util__instMethod"), false, "unrelated sibling instance method must NOT be dragged in");
+
+      // 2. Congruence: static caller of proven static helper succeeds even with unrelated unproven instance method,
+      //    while a caller doing `new Util()` is still blocked!
+      const congStaticBefore = `export class Svc {
+  static good(n: number): number { return n + 1; }
+  static caller(n: number): string { return JSON.stringify(Svc.good(n)); }
+  static maker(n: number): number { return new Svc().badInst(n) + Svc.good(n); }
+  badInst(n: number): number { return n + 5; }
+}
+`;
+      const congStaticAfter = `export class Svc {
+  static good(n: number): number { return 1 + n; }
+  static caller(n: number): string { return JSON.stringify(Svc.good(n)); }
+  static maker(n: number): number { return new Svc().badInst(n) + Svc.good(n); }
+  badInst(n: number): number { return n + 6; }
+}
+`;
+      const congStaticRes = computeCongruentUnchangedCallers(
+        [{ status: "M", beforePath: "src/svc.ts", afterPath: "src/svc.ts", beforeText: congStaticBefore, afterText: congStaticAfter }],
+        [
+          { file: "src/svc.ts", name: "Svc__good", displayName: "Svc.good", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/svc.ts", name: "Svc__badInst", displayName: "Svc.badInst", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/svc.ts", name: "Svc__caller", displayName: "Svc.caller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/svc.ts", name: "Svc__maker", displayName: "Svc.maker", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(congStaticRes.has("src/svc.ts::Svc__caller"), true, "unchanged static caller of proven Svc.good should prove via congruence");
+      assert.equal(congStaticRes.has("src/svc.ts::Svc__maker"), false, "static method calling new Svc() must remain blocked when Svc.badInst is unproven");
+
+      // 3. Override soundness: Base.run calling `this.helper()` MUST NOT prove via congruence when
+      //    same-file `Sub extends Base` overrides `helper` with an unproven/changed implementation!
+      const ovBefore = `export class Base {
+  helper(n: number): number { return n + 1; }
+  run(n: number): string { return JSON.stringify(this.helper(n)); }
+}
+export class Sub extends Base {
+  override helper(n: number): number { return n + 10; }
+}
+`;
+      const ovAfter = `export class Base {
+  helper(n: number): number { return 1 + n; }
+  run(n: number): string { return JSON.stringify(this.helper(n)); }
+}
+export class Sub extends Base {
+  override helper(n: number): number { return n + 99; }
+}
+`;
+      const ovCong = computeCongruentUnchangedCallers(
+        [{ status: "M", beforePath: "src/ov.ts", afterPath: "src/ov.ts", beforeText: ovBefore, afterText: ovAfter }],
+        [
+          { file: "src/ov.ts", name: "Base__helper", displayName: "Base.helper", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/ov.ts", name: "Sub__helper", displayName: "Sub.helper", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/ov.ts", name: "Base__run", displayName: "Base.run", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(ovCong.has("src/ov.ts::Base__run"), false, "Base.run calling overridden this.helper() MUST NOT prove when Sub.helper is unproven");
+
+      // 4. Positive `super.helper()` propagation & congruence when Base.helper is proven and Sub has no unproven overrides
+      const supBefore = `export class SuperBase {
+  helper(n: number): number { return n + 1; }
+}
+export class SuperChild extends SuperBase {
+  work(n: number): string { return JSON.stringify(super.helper(n)); }
+}
+`;
+      const supAfter = `export class SuperBase {
+  helper(n: number): number { return 1 + n; }
+}
+export class SuperChild extends SuperBase {
+  work(n: number): string { return JSON.stringify(super.helper(n)); }
+}
+`;
+      const supPairs = extractChangedCallables({
+        status: "M",
+        beforePath: "src/sup.ts",
+        afterPath: "src/sup.ts",
+        beforeText: supBefore,
+        afterText: supAfter,
+      });
+      assert.ok(supPairs.some((p) => p.afterName === "SuperChild__work"), "SuperChild.work calling super.helper() must be extracted when SuperBase.helper changes");
+      const supCong = computeCongruentUnchangedCallers(
+        [{ status: "M", beforePath: "src/sup.ts", afterPath: "src/sup.ts", beforeText: supBefore, afterText: supAfter }],
+        [
+          { file: "src/sup.ts", name: "SuperBase__helper", displayName: "SuperBase.helper", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/sup.ts", name: "SuperChild__work", displayName: "SuperChild.work", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(supCong.has("src/sup.ts::SuperChild__work"), true, "unchanged SuperChild.work calling proven super.helper() should prove via congruence");
+
+      // 5. Same-name static + instance member disambiguation & root override taint guard
+      const dualBefore = `export class Dual {
+  static calc(n: number): number { return n + 1; }
+  static useStatic(n: number): number { return this.calc(n); }
+  calc(n: number): number { return n * 2; }
+  useInst(n: number): number { return this.calc(n); }
+  useClassStatic(n: number): number { return Dual.calc(n); }
+}
+`;
+      const dualAfter = `export class Dual {
+  static calc(n: number): number { return n + 2; }
+  static useStatic(n: number): number { return this.calc(n); }
+  calc(n: number): number { return n * 2; }
+  useInst(n: number): number { return this.calc(n); }
+  useClassStatic(n: number): number { return Dual.calc(n); }
+}
+`;
+      const dualPairs = extractChangedCallables({
+        status: "M",
+        beforePath: "src/dual.ts",
+        afterPath: "src/dual.ts",
+        beforeText: dualBefore,
+        afterText: dualAfter,
+      });
+      const dualNames = dualPairs.map((p) => p.afterName ?? p.beforeName);
+      assert.ok(dualNames.includes("Dual__static__calc"), "disambiguated static calc must be extracted");
+      assert.ok(dualNames.includes("Dual__useStatic"), "static caller calling this.calc() must track Dual__static__calc");
+      assert.ok(dualNames.includes("Dual__useClassStatic"), "instance caller calling Dual.calc() must track Dual__static__calc");
+      assert.equal(dualNames.includes("Dual__useInst"), false, "instance caller calling this.calc() must NOT be dragged in by static calc");
+
+      // Root-entry override taint: unchanged Base.wrap calling proven helper h() MUST NOT prove
+      // via congruence when Sub extends Base overrides wrap() with an unproven edit.
+      const rootOvBefore = `export function h(n: number): number { return n + 1; }
+export class RootBase {
+  wrap(n: number): number { return h(n); }
+}
+export class RootSub extends RootBase {
+  override wrap(n: number): number { return n + 10; }
+}
+`;
+      const rootOvAfter = `export function h(n: number): number { return 1 + n; }
+export class RootBase {
+  wrap(n: number): number { return h(n); }
+}
+export class RootSub extends RootBase {
+  override wrap(n: number): number { return n + 20; }
+}
+`;
+      const rootOvCong = computeCongruentUnchangedCallers(
+        [{ status: "M", beforePath: "src/root-ov.ts", afterPath: "src/root-ov.ts", beforeText: rootOvBefore, afterText: rootOvAfter }],
+        [
+          { file: "src/root-ov.ts", name: "h", displayName: "h", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/root-ov.ts", name: "RootSub__wrap", displayName: "RootSub.wrap", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/root-ov.ts", name: "RootBase__wrap", displayName: "RootBase.wrap", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(rootOvCong.has("src/root-ov.ts::RootBase__wrap"), false, "unchanged RootBase.wrap MUST stay unverified when RootSub.wrap override is unproven");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 } finally {
   rmSync(work, { recursive: true, force: true });

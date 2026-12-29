@@ -1791,6 +1791,584 @@ export enum DynTag { First = Math.floor(1.5), Second = "sec" }
     2,
     "1",
   );
+
+  // 56. Wave 4B Item 1: Direct class-method & static-method `this` synthesis + fail-closed guards
+  //     (classes with `[Symbol.toStringTag]` / setters / static mutable fields that `desugarClasses` skips,
+  //      exercising prototype-wired `Object.create(C.prototype)` synthesis & static dispatch directly)
+  writeFileSync(
+    join(tmp, "ext_db_stub.ts"),
+    `export class ExtDb { connect(): void {} query(sql: string): string { return sql; } }\n`,
+  );
+  check(
+    "direct-class-this-synth-impure-ctor-pass",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class Formatter {
+      readonly [Symbol.toStringTag] = "Formatter";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) {
+        db.connect();
+        this.db = db;
+        this.prefix = prefix;
+      }
+      private wrap(s: string): string { return this.prefix + s; }
+      public format(s: string): string { return this.wrap(s.trim()); }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class Formatter {
+      readonly [Symbol.toStringTag] = "Formatter";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) {
+        db.connect();
+        this.db = db;
+        this.prefix = prefix;
+      }
+      private wrap(s: string): string { return this.prefix + s; }
+      public format(s: string): string { const cleaned = s.trim(); return this.wrap(cleaned); }
+    }`,
+    "Formatter__format",
+    0,
+  );
+  check(
+    "direct-class-this-synth-impure-ctor-catch-bug",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class Formatter {
+      readonly [Symbol.toStringTag] = "Formatter";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) {
+        db.connect();
+        this.db = db;
+        this.prefix = prefix;
+      }
+      private wrap(s: string): string { return this.prefix + s; }
+      public format(s: string): string { return this.wrap(s.trim()); }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class Formatter {
+      readonly [Symbol.toStringTag] = "Formatter";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) {
+        db.connect();
+        this.db = db;
+        this.prefix = prefix;
+      }
+      private wrap(s: string): string { return this.prefix + s; }
+      public format(s: string): string { return this.wrap(s + "!"); }
+    }`,
+    "Formatter__format",
+    2,
+  );
+  check(
+    "direct-class-this-synth-void-mutation-catch-bug",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CounterSvc {
+      readonly [Symbol.toStringTag] = "CounterSvc";
+      private db: ExtDb;
+      private count = 0;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      public bump(n: number): void { this.count += n; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CounterSvc {
+      readonly [Symbol.toStringTag] = "CounterSvc";
+      private db: ExtDb;
+      private count = 0;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      public bump(n: number): void { this.count += n + 1; }
+    }`,
+    "CounterSvc__bump",
+    2,
+    "[this]",
+  );
+  check(
+    "direct-class-static-method-pass",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CodecSvc {
+      readonly [Symbol.toStringTag] = "CodecSvc";
+      private db: ExtDb;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      static clean(s: string): string { return s.trim(); }
+      static encode(s: string): string { return this.clean(s) + "!"; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CodecSvc {
+      readonly [Symbol.toStringTag] = "CodecSvc";
+      private db: ExtDb;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      static clean(s: string): string { return s.trim(); }
+      static encode(s: string): string { const c = CodecSvc.clean(s); return c + "!"; }
+    }`,
+    "CodecSvc__encode",
+    0,
+  );
+  check(
+    "direct-class-static-method-catch-bug",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CodecSvc {
+      readonly [Symbol.toStringTag] = "CodecSvc";
+      private db: ExtDb;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      static clean(s: string): string { return s.trim(); }
+      static encode(s: string): string { return this.clean(s) + "!"; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CodecSvc {
+      readonly [Symbol.toStringTag] = "CodecSvc";
+      private db: ExtDb;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      static clean(s: string): string { return s.trim(); }
+      static encode(s: string): string { return this.clean(s) + "?"; }
+    }`,
+    "CodecSvc__encode",
+    2,
+  );
+  check(
+    "direct-class-static-mutation-catch-bug",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class StaticMeter {
+      readonly [Symbol.toStringTag] = "StaticMeter";
+      private db: ExtDb;
+      static total = 0;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      static add(n: number): void { this.total += n; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class StaticMeter {
+      readonly [Symbol.toStringTag] = "StaticMeter";
+      private db: ExtDb;
+      static total = 0;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      static add(n: number): void { this.total += n + 1; }
+    }`,
+    "StaticMeter__add",
+    2,
+    "[static state]",
+  );
+  // Negative fail-closed soundness guards for direct `this` synthesis:
+  check(
+    "direct-class-ctor-invariant-if-throw-blocked",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class PosBucket {
+      readonly [Symbol.toStringTag] = "PosBucket";
+      private db: ExtDb;
+      private size: number;
+      constructor(db: ExtDb, n: number) {
+        db.connect();
+        if (n <= 0) throw new Error("must be positive");
+        this.db = db;
+        this.size = n;
+      }
+      public scale(x: number): number { return x / this.size; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class PosBucket {
+      readonly [Symbol.toStringTag] = "PosBucket";
+      private db: ExtDb;
+      private size: number;
+      constructor(db: ExtDb, n: number) {
+        db.connect();
+        if (n <= 0) throw new Error("must be positive");
+        this.db = db;
+        this.size = n;
+      }
+      public scale(x: number): number { return x / this.size; }
+    }`,
+    "PosBucket__scale",
+    1,
+    "constructor enforces invariants",
+  );
+  check(
+    "direct-class-ctor-invariant-aliased-param-blocked",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class AliasedBucket {
+      readonly [Symbol.toStringTag] = "AliasedBucket";
+      private db: ExtDb;
+      private size: number;
+      constructor(db: ExtDb, n: number) {
+        db.connect();
+        const checked = n;
+        if (checked <= 0) throw new Error("bad");
+        this.db = db;
+        this.size = n;
+      }
+      public scale(x: number): number { return x / this.size; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class AliasedBucket {
+      readonly [Symbol.toStringTag] = "AliasedBucket";
+      private db: ExtDb;
+      private size: number;
+      constructor(db: ExtDb, n: number) {
+        db.connect();
+        const checked = n;
+        if (checked <= 0) throw new Error("bad");
+        this.db = db;
+        this.size = n;
+      }
+      public scale(x: number): number { return x / this.size; }
+    }`,
+    "AliasedBucket__scale",
+    1,
+    "constructor enforces invariants",
+  );
+  check(
+    "direct-class-ctor-this-method-call-blocked",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class BootSvc {
+      readonly [Symbol.toStringTag] = "BootSvc";
+      private db: ExtDb;
+      private tag: string;
+      constructor(db: ExtDb, tag: string) {
+        db.connect();
+        this.db = db;
+        this.tag = tag;
+        this.boot();
+      }
+      private boot(): void { this.tag = "BOOT:" + this.tag; }
+      public read(): string { return this.tag; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class BootSvc {
+      readonly [Symbol.toStringTag] = "BootSvc";
+      private db: ExtDb;
+      private tag: string;
+      constructor(db: ExtDb, tag: string) {
+        db.connect();
+        this.db = db;
+        this.tag = tag;
+        this.boot();
+      }
+      private boot(): void { this.tag = "BOOT:" + this.tag; }
+      public read(): string { return this.tag; }
+    }`,
+    "BootSvc__read",
+    1,
+    "constructor invokes methods on or escapes 'this'",
+  );
+  check(
+    "direct-class-ctor-changed-blocked",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CtorDiffSvc {
+      readonly [Symbol.toStringTag] = "CtorDiffSvc";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) { db.connect(); this.db = db; this.prefix = prefix; }
+      public fmt(s: string): string { return this.prefix + s; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class CtorDiffSvc {
+      readonly [Symbol.toStringTag] = "CtorDiffSvc";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) { db.connect(); db.connect(); this.db = db; this.prefix = prefix; }
+      public fmt(s: string): string { return this.prefix + s; }
+    }`,
+    "CtorDiffSvc__fmt",
+    1,
+    "constructor changed",
+  );
+  check(
+    "direct-class-private-hash-blocked",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class HashPrivSvc {
+      readonly [Symbol.toStringTag] = "HashPrivSvc";
+      private db: ExtDb;
+      #secret = 1;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      public read(x: number): number { return x + this.#secret; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class HashPrivSvc {
+      readonly [Symbol.toStringTag] = "HashPrivSvc";
+      private db: ExtDb;
+      #secret = 1;
+      constructor(db: ExtDb) { db.connect(); this.db = db; }
+      public read(x: number): number { return x + this.#secret; }
+    }`,
+    "HashPrivSvc__read",
+    1,
+    "private '#'",
+  );
+  check(
+    "direct-class-opaque-field-blocked",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class OpaqueSvc {
+      readonly [Symbol.toStringTag] = "OpaqueSvc";
+      constructor(private db: ExtDb) {}
+      public run(q: string): string { return this.db.query(q); }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class OpaqueSvc {
+      readonly [Symbol.toStringTag] = "OpaqueSvc";
+      constructor(private db: ExtDb) {}
+      public run(q: string): string { return this.db.query(q); }
+    }`,
+    "OpaqueSvc__run",
+    1,
+    "cannot synthesize opaque class field",
+  );
+  check(
+    "direct-class-subclass-override-blocked",
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class BaseFmt {
+      readonly [Symbol.toStringTag] = "BaseFmt";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) { db.connect(); this.db = db; this.prefix = prefix; }
+      protected wrap(s: string): string { return this.prefix + s; }
+      public format(s: string): string { return this.wrap(s); }
+    }
+    export class SubFmt extends BaseFmt {
+      protected override wrap(s: string): string { return "SUB:" + s; }
+    }`,
+    `import { ExtDb } from "./ext_db_stub.js";
+    export class BaseFmt {
+      readonly [Symbol.toStringTag] = "BaseFmt";
+      private db: ExtDb;
+      private prefix: string;
+      constructor(db: ExtDb, prefix: string) { db.connect(); this.db = db; this.prefix = prefix; }
+      protected wrap(s: string): string { return this.prefix + s; }
+      public format(s: string): string { return this.wrap(s); }
+    }
+    export class SubFmt extends BaseFmt {
+      protected override wrap(s: string): string { return "SUB:" + s; }
+    }`,
+    "BaseFmt__format",
+    1,
+    "overrides called member",
+  );
+
+  // 57. Wave 4B Item 2: Generic function fuzzing (`<T>`, `<T extends ...>`, `<T, U>`, `T[]`, `Record<K, V>`, generic aliases)
+  check(
+    "generic-unconstrained-nullability-catch-bug",
+    `export function labelOrDefault<T>(x: T): string {
+      return x !== undefined ? String(x) : "none";
+    }`,
+    `export function labelOrDefault<T>(x: T): string {
+      return x != null ? String(x) : "none";
+    }`,
+    "labelOrDefault",
+    2,
+    "null",
+  );
+  check(
+    "generic-unconstrained-object-variety-catch-bug",
+    `export function isPlainVal<T>(x: T): boolean {
+      return x !== null && typeof x === "object" && !Array.isArray(x);
+    }`,
+    `export function isPlainVal<T>(x: T): boolean {
+      return typeof x === "object" && !Array.isArray(x);
+    }`,
+    "isPlainVal",
+    2,
+    "null",
+  );
+  check(
+    "generic-constrained-record-catch-bug",
+    `export function pickId<T extends { id: number }>(item: T): number {
+      return item.id > 0 ? item.id : 0;
+    }`,
+    `export function pickId<T extends { id: number }>(item: T): number {
+      return item.id > 0 ? item.id + 1 : 0;
+    }`,
+    "pickId",
+    2,
+  );
+  check(
+    "generic-constrained-array-catch-bug",
+    `export function sumIds<T extends { id: number }>(xs: T[]): number {
+      let s = 0;
+      for (const x of xs) if (x.id > 0) s += x.id;
+      return s;
+    }`,
+    `export function sumIds<T extends { id: number }>(xs: T[]): number {
+      let s = 0;
+      for (const x of xs) if (x.id > 0) s += x.id * 2;
+      return s;
+    }`,
+    "sumIds",
+    2,
+  );
+  check(
+    "generic-constrained-literal-union-catch-bug",
+    `export function tagWeight<T extends "alpha" | "beta">(t: T): number {
+      return t === "beta" ? 2 : 1;
+    }`,
+    `export function tagWeight<T extends "alpha" | "beta">(t: T): number {
+      return t === "beta" ? 9 : 1;
+    }`,
+    "tagWeight",
+    2,
+    "beta",
+  );
+  check(
+    "generic-record-kv-catch-bug",
+    `export function readScore<K extends string, V extends number>(rec: Record<K, V>, key: K): number {
+      const v = rec[key];
+      return typeof v === "number" ? v : -1;
+    }`,
+    `export function readScore<K extends string, V extends number>(rec: Record<K, V>, key: K): number {
+      const v = rec[key];
+      return typeof v === "number" ? v + 10 : -1;
+    }`,
+    "readScore",
+    2,
+  );
+  check(
+    "generic-multi-param-pass",
+    `export function pairWithKey<T extends { id: number }, U extends string>(item: T, tag: U): string {
+      return tag + ":" + String(item.id);
+    }`,
+    `export function pairWithKey<T extends { id: number }, U extends string>(item: T, tag: U): string {
+      const idStr = String(item.id);
+      return tag + ":" + idStr;
+    }`,
+    "pairWithKey",
+    0,
+  );
+  check(
+    "generic-multi-param-catch-bug",
+    `export function pairWithKey<T extends { id: number }, U extends string>(item: T, tag: U): string {
+      return tag + ":" + String(item.id);
+    }`,
+    `export function pairWithKey<T extends { id: number }, U extends string>(item: T, tag: U): string {
+      return tag + "-" + String(item.id);
+    }`,
+    "pairWithKey",
+    2,
+  );
+  writeFileSync(
+    join(tmp, "generic_box_types.ts"),
+    `export interface ValueBox<X> { value: X; active: boolean; }\n`,
+  );
+  check(
+    "generic-imported-alias-box-catch-bug",
+    `import type { ValueBox } from "./generic_box_types.js";
+    export function readBoxId<T extends { id: number }>(box: ValueBox<T>): number {
+      return box.active ? box.value.id : 0;
+    }`,
+    `import type { ValueBox } from "./generic_box_types.js";
+    export function readBoxId<T extends { id: number }>(box: ValueBox<T>): number {
+      return box.active ? box.value.id + 5 : 0;
+    }`,
+    "readBoxId",
+    2,
+  );
+
+  // 58. Wave 4B Item 3: Monorepo tsconfig.json `extends` + `paths` + `${configDir}` + JSONC in fuzz type resolution
+  const monoRoot = join(tmp, "mono_ws");
+  mkdirSync(join(monoRoot, "packages", "shared", "src"), { recursive: true });
+  mkdirSync(join(monoRoot, "packages", "pkg-a", "src"), { recursive: true });
+  writeFileSync(join(monoRoot, "pnpm-workspace.yaml"), `packages:\n  - "packages/*"\n`);
+  writeFileSync(
+    join(monoRoot, "tsconfig.base.json"),
+    `{
+  // JSONC monorepo base config with trailing commas and \${configDir}
+  "compilerOptions": {
+    /* path aliases across packages */
+    "paths": {
+      "@/*": ["\${configDir}/src/*"],
+      "@mono/shared": ["./packages/shared/src/index.ts"],
+    },
+  },
+}
+`,
+  );
+  writeFileSync(
+    join(monoRoot, "packages", "shared", "src", "index.ts"),
+    `export type SharedTier = "gold" | "silver";\n`,
+  );
+  writeFileSync(
+    join(monoRoot, "packages", "pkg-a", "tsconfig.json"),
+    `{
+  /* extends base config */
+  "extends": "../../tsconfig.base.json",
+}
+`,
+  );
+  writeFileSync(
+    join(monoRoot, "packages", "pkg-a", "src", "local_types.ts"),
+    `export type LocalFlag = "on" | "off";\n`,
+  );
+  {
+    const bPath = join(monoRoot, "packages", "pkg-a", "src", "mono_before.ts");
+    const aPath = join(monoRoot, "packages", "pkg-a", "src", "mono_after.ts");
+    writeFileSync(
+      bPath,
+      `import type { SharedTier } from "@mono/shared";
+import type { LocalFlag } from "@/local_types";
+export function tierScore(t: SharedTier, f: LocalFlag): number {
+  return (t === "silver" ? 2 : 1) + (f === "off" ? 10 : 0);
+}
+`,
+    );
+    writeFileSync(
+      aPath,
+      `import type { SharedTier } from "@mono/shared";
+import type { LocalFlag } from "@/local_types";
+export function tierScore(t: SharedTier, f: LocalFlag): number {
+  return (t === "silver" ? 99 : 1) + (f === "off" ? 10 : 0);
+}
+`,
+    );
+    const res = spawnSync("node", [cli, "fuzz", bPath, aPath, "--entry", "tierScore", "--timeout-ms", "150"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const out = `${res.stdout ?? ""}${res.stderr ?? ""}`;
+    if (res.status === 2 && out.includes("silver")) {
+      console.log(`PASS (monorepo-tsconfig-extends-configdir-fuzz-catch-bug) — exit ${res.status}, expected 2`);
+    } else {
+      failures += 1;
+      console.log(`FAIL (monorepo-tsconfig-extends-configdir-fuzz-catch-bug) — exit ${res.status}, expected 2\n${out}`);
+    }
+  }
+
+  // 59. Wave 4B Item 1: Direct class invocation with same-name static + instance method disambiguates instance target cleanly
+  check(
+    "direct-class-same-name-static-and-instance-disambig",
+    `export class DualProbe {
+      readonly [Symbol.toStringTag] = "DualProbe";
+      constructor(private base: number) {}
+      static compute(n: number): number { return n + 100; }
+      compute(n: number): number { return this.base + n; }
+    }`,
+    `export class DualProbe {
+      readonly [Symbol.toStringTag] = "DualProbe";
+      constructor(private base: number) {}
+      static compute(n: number): number { return n + 100; }
+      compute(n: number): number { return this.base + n + 7; }
+    }`,
+    "DualProbe__compute",
+    2,
+  );
+
+  // 60. Wave 4B Item 1: Direct class instance mutation-before-throw discrepancy is caught via post-call [this] state check
+  check(
+    "direct-class-mutate-before-throw-caught",
+    `export class MutThrow {
+      readonly [Symbol.toStringTag] = "MutThrow";
+      constructor(public count: number) {}
+      fail(n: number): number {
+        this.count += n;
+        throw new Error("boom");
+      }
+    }`,
+    `export class MutThrow {
+      readonly [Symbol.toStringTag] = "MutThrow";
+      constructor(public count: number) {}
+      fail(n: number): number {
+        this.count += n + 1;
+        throw new Error("boom");
+      }
+    }`,
+    "MutThrow__fail",
+    2,
+    "[this]",
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
