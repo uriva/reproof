@@ -277,6 +277,82 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "def tsListGet {α : Type} (xs : List α) (i : Int) : Option α :=",
     "  if i < 0 then none else xs[i.toNat]?",
     "",
+    "theorem tsListGet_nil {α : Type} (i : Int) : tsListGet ([] : List α) i = none := by",
+    "  unfold tsListGet; split <;> simp",
+    "",
+    "theorem tsListGet_cons {α : Type} (a : α) (as : List α) (i : Int) :",
+    "    tsListGet (a :: as) i = if i = 0 then some a else if i < 0 then none else tsListGet as (i - 1) := by",
+    "  unfold tsListGet",
+    "  by_cases h0 : i = 0",
+    "  · subst h0; simp",
+    "  · by_cases hneg : i < 0",
+    "    · simp [h0, hneg]",
+    "    · have hsub : ¬(i - 1 < 0) := by omega",
+    "      have hnat : i.toNat = (i - 1).toNat + 1 := by omega",
+    "      simp only [h0, hneg, hsub, ↓reduceIte]; rw [hnat]; rfl",
+    "",
+    "theorem tsFoldl_early_map_inv {α β γ σ : Type}",
+    "    (inv : σ → Prop)",
+    "    (step1 : Option β × σ → α → Option β × σ)",
+    "    (step2 : Option γ × σ → α → Option γ × σ)",
+    "    (post : γ → β)",
+    "    (h_stop1 : ∀ r s x, step1 (some r, s) x = (some r, s))",
+    "    (h_stop2 : ∀ r s x, step2 (some r, s) x = (some r, s))",
+    "    (h_step : ∀ s x, inv s →",
+    "      (∀ r, (step2 (none, s) x).1 = some r → (step1 (none, s) x).1 = some (post r)) ∧",
+    "      ((step2 (none, s) x).1 = none → (step1 (none, s) x).1 = none ∧ (step1 (none, s) x).2 = (step2 (none, s) x).2 ∧ inv (step2 (none, s) x).2))",
+    "    (xs : List α) :",
+    "    ∀ (s : σ), inv s →",
+    "      (List.foldl step1 (none, s) xs).1 =",
+    "      ((List.foldl step2 (none, s) xs).1).map post := by",
+    "  induction xs with",
+    "  | nil => intro s _; rfl",
+    "  | cons x xs ih =>",
+    "    intro s hs",
+    "    simp only [List.foldl_cons]",
+    "    have ⟨h_some, h_none⟩ := h_step s x hs",
+    "    cases h2 : (step2 (none, s) x).1 with",
+    "    | none =>",
+    "      have ⟨h1_none, h1_s, hs2⟩ := h_none h2",
+    "      have h1_eq : step1 (none, s) x = (none, (step2 (none, s) x).2) := Prod.ext h1_none h1_s",
+    "      have h2_eq : step2 (none, s) x = (none, (step2 (none, s) x).2) := Prod.ext h2 rfl",
+    "      rw [h1_eq, h2_eq]",
+    "      exact ih (step2 (none, s) x).2 hs2",
+    "    | some r =>",
+    "      have h_const1 : ∀ (ys : List α) (b : β) (st : σ),",
+    "          (List.foldl step1 (some b, st) ys).1 = some b := by",
+    "        intro ys; induction ys with",
+    "        | nil => intro _ _; rfl",
+    "        | cons _ _ ihy => intro b st; simp only [List.foldl_cons, h_stop1]; exact ihy b st",
+    "      have h_const2 : ∀ (ys : List α) (c : γ) (st : σ),",
+    "          (List.foldl step2 (some c, st) ys).1 = some c := by",
+    "        intro ys; induction ys with",
+    "        | nil => intro _ _; rfl",
+    "        | cons _ _ ihy => intro c st; simp only [List.foldl_cons, h_stop2]; exact ihy c st",
+    "      have h1_eq : step1 (none, s) x = (some (post r), (step1 (none, s) x).2) := Prod.ext (h_some r h2) rfl",
+    "      have h2_eq : step2 (none, s) x = (some r, (step2 (none, s) x).2) := Prod.ext h2 rfl",
+    "      rw [h1_eq, h2_eq, h_const1, h_const2]",
+    "      rfl",
+    "",
+    "theorem tsFoldl_early_join_elim_inv {α β γ σ : Type}",
+    "    (inv : σ → Prop)",
+    "    (step1 : Option (Option β) × σ → α → Option (Option β) × σ)",
+    "    (step2 : Option (Option γ) × σ → α → Option (Option γ) × σ)",
+    "    (f : γ → Option β)",
+    "    (h_stop1 : ∀ r s x, step1 (some r, s) x = (some r, s))",
+    "    (h_stop2 : ∀ r s x, step2 (some r, s) x = (some r, s))",
+    "    (h_step : ∀ s x, inv s →",
+    "      (∀ r, (step2 (none, s) x).1 = some r → (step1 (none, s) x).1 = some (Option.elim r none f)) ∧",
+    "      ((step2 (none, s) x).1 = none → (step1 (none, s) x).1 = none ∧ (step1 (none, s) x).2 = (step2 (none, s) x).2 ∧ inv (step2 (none, s) x).2))",
+    "    (xs : List α) (s : σ) (hs : inv s) :",
+    "    (Option.elim (List.foldl step1 (none, s) xs).1 none (fun r => r)) =",
+    "    Option.elim (Option.elim (List.foldl step2 (none, s) xs).1 none (fun r => r)) none f := by",
+    "  have hm := tsFoldl_early_map_inv inv step1 step2 (fun o => Option.elim o none f) h_stop1 h_stop2 h_step xs s hs",
+    "  rw [hm]",
+    "  cases (List.foldl step2 (none, s) xs).1 with",
+    "  | none => rfl",
+    "  | some v => rfl",
+    "",
     "theorem tsListGetD_eq_getD_tsListGet {α : Type} :",
     "    ∀ (xs : List α) (i : Int) (dflt : α), tsListGetD xs i dflt = (tsListGet xs i).getD dflt",
     "  | [], i, dflt => by unfold tsListGetD tsListGet; split <;> rfl",
@@ -1383,6 +1459,14 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     );
   }
 
+  const listGetCandidates: string[] = [];
+  if (/\btsListGet\b/.test(oldUnit.defsCode) || /\btsListGet\b/.test(newUnit.defsCode)) {
+    const listGetDefs = defsList.filter((d) => d !== "tsListGet").join(", ");
+    listGetCandidates.push(
+      `by ${intro}simp only [${listGetDefs}, tsListGet_cons, tsListGet_nil]; grind (splits := 32)`,
+    );
+  }
+
   const foldlBodyCandidates: string[] = [];
   if (oldUnit.defsCode.includes("List.foldl") && newUnit.defsCode.includes("List.foldl")) {
     const foldFnDefs = [
@@ -1397,6 +1481,13 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     foldlBodyCandidates.push(
       `by ${intro}dsimp only [${foldFnDefs}]; (first | (congr 1; congr 1; congr 1; congr 1; funext _a _x) | (congr 1; congr 1; congr 1; funext _a _x)); simp [${foldSimp}]; grind (splits := 64)`,
     );
+    if (bothSrc.includes("Option.elim")) {
+      const stepCloser =
+        "(intro _ _ _; rfl); (intro _ _ _; rfl); (intro _s _x _hs; dsimp only; constructor; (intro _r _h; grind (splits := 32)); (intro _h; grind (splits := 32)))";
+      foldlBodyCandidates.push(
+        `by ${intro}dsimp only [${foldFnDefs}]; (first | (apply tsFoldl_early_join_elim_inv (inv := fun _ => True); ${stepCloser}; trivial) | (symm; apply tsFoldl_early_join_elim_inv (inv := fun _ => True); ${stepCloser}; trivial) | (apply tsFoldl_early_join_elim_inv (inv := fun (n : Int) => 0 ≤ n); ${stepCloser}; omega) | (symm; apply tsFoldl_early_join_elim_inv (inv := fun (n : Int) => 0 ≤ n); ${stepCloser}; omega))`,
+      );
+    }
   }
 
   const stringPrefixCandidates: string[] = [];
@@ -1422,6 +1513,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     ...findCandidates,
     ...startsWithCandidates,
     ...rangeShiftCandidates,
+    ...listGetCandidates,
     ...foldlBodyCandidates,
     ...stringPrefixCandidates,
     `by ${intro}simp [${richDefs}]`,

@@ -273,6 +273,17 @@ const cases = [
   { dir: "220-dts-paren-mutarray-reject", entry: "touchTwice", expect: 1, mockPkg: "mock-ver-lib" },
   { dir: "221-shadowed-enum-tag-refute", entry: "pickKind", expect: 2 },
   { dir: "222-ternary-set-or-undef-equiv", entry: "buildOptionalSet", expect: 0 },
+  { dir: "223-list-get-table-switch-equiv", entry: "lookupYear", expect: 0 },
+  { dir: "224-nested-loop-early-return-switch-equiv", entry: "trimBalancedTail", expect: 0 },
+  { dir: "225-switch-nested-break-fallthrough-reject", entry: "classifyTag", expect: 1 },
+  { dir: "226-direct-option-nullable-return-refute", entry: "firstNonZero", expect: 2 },
+  { dir: "227-nested-loop-early-return-no-false-proof", entry: "scanMatrix", expect: 3 },
+  { dir: "228-dts-reexport-alias-and-optchain-equiv", entry: "describeHolder", expect: 0, mockPkg: "mock-chunk-lib" },
+  { dir: "229-dts-optchain-after-call-mutation-reject", entry: "checkTagsAfterMutate", expect: 1, mockPkg: "mock-chunk-lib" },
+  { dir: "230-switch-loop-break-isolation-refute", entry: "sumWithSwitchLoop", expect: 2 },
+  { dir: "231-switch-break-local-shadow-reject", entry: "pickShadowed", expect: 1 },
+  { dir: "232-nested-switch-try-catch-break-refute", entry: "nestedSwitchBreak", expect: 2 },
+  { dir: "233-opaque-optchain-nullable-prop-reject", entry: "isMissingLabel", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
