@@ -950,7 +950,7 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
           collectReferencedIds(m, headerRefs, undefined, clsName);
         } else if (ts.isPropertyDeclaration(m) && !(m.initializer && ts.isArrowFunction(m.initializer))) {
           const propName = propMemberName(m.name);
-          if (propName) {
+          if (propName && !hasModifier(m, ts.SyntaxKind.AccessorKeyword)) {
             map.set(`${clsName}__${propName}`, {
               tokens: scanNormalizedTokens(m.getText(sf)),
               referencedIds: collectReferencedIds(m, undefined, undefined, clsName),
@@ -960,6 +960,16 @@ function collectTopLevelNonFnDecls(sourceText: string, fileName: string): TopLev
             headerParts.push(m.getText(sf));
             collectReferencedIds(m, headerRefs, undefined, clsName);
           }
+        } else if (
+          (ts.isMethodDeclaration(m) && m.body && ts.isIdentifier(m.name)) ||
+          (ts.isGetAccessorDeclaration(m) && m.body && ts.isIdentifier(m.name)) ||
+          (ts.isPropertyDeclaration(m) && ts.isIdentifier(m.name) && m.initializer && ts.isArrowFunction(m.initializer))
+        ) {
+          // Extracted separately as CallableUnit(s) in `extractCallables`.
+        } else {
+          // Setters, computed-name methods/getters/arrows, auto-accessors, etc.
+          headerParts.push(m.getText(sf));
+          collectReferencedIds(m, headerRefs, undefined, clsName);
         }
       }
       map.set(clsName, { tokens: scanNormalizedTokens(headerParts.join("\n")), referencedIds: headerRefs });
@@ -1836,6 +1846,41 @@ function collectExportedClassMap(sourceText: string, fileName: string): Map<stri
   return map;
 }
 
+function collectExportedObjectLiteralMap(sourceText: string, fileName: string): Map<string, string> {
+  const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
+  const objNames = new Set<string>();
+  const map = new Map<string, string>();
+  for (const stmt of sf.statements) {
+    if (hasModifier(stmt, ts.SyntaxKind.DeclareKeyword) || !ts.isVariableStatement(stmt)) continue;
+    const stmtExported = hasExportModifier(stmt);
+    for (const decl of stmt.declarationList.declarations) {
+      const objInfo = analyzeConstObjectLiteral(stmt, decl);
+      if (!objInfo) continue;
+      objNames.add(objInfo.objName);
+      if (stmtExported) map.set(objInfo.objName, objInfo.objName);
+    }
+  }
+  for (const stmt of sf.statements) {
+    if (ts.isExportAssignment(stmt) && !stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
+      if (objNames.has(stmt.expression.text)) map.set("default", stmt.expression.text);
+    } else if (
+      ts.isExportDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      !stmt.moduleSpecifier &&
+      stmt.exportClause &&
+      ts.isNamedExports(stmt.exportClause)
+    ) {
+      for (const el of stmt.exportClause.elements) {
+        if (el.isTypeOnly) continue;
+        const exported = el.name.text;
+        const local = el.propertyName ? el.propertyName.text : exported;
+        if (objNames.has(local)) map.set(exported, local);
+      }
+    }
+  }
+  return map;
+}
+
 function collectCallableAstNodes(sourceText: string, fileName: string): Map<string, ts.Node> {
   const sf = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true);
   const nodes = new Map<string, ts.Node>();
@@ -2018,12 +2063,51 @@ export function computeCrossFileCoveredAddedCallables(
     if (!hasNoAddedTopLevelEffects(f.afterText, f.afterPath, f.beforeText)) continue;
     const addedExportNames = new Set<string>();
     const targetExports = exportsByAbs.get(abs);
-    if (targetExports) {
-      for (const [expName, unitName] of targetExports) {
-        if (addedUnits.has(unitName)) addedExportNames.add(expName);
+    const targetClasses = collectExportedClassMap(f.afterText, f.afterPath);
+    const targetObjLits = collectExportedObjectLiteralMap(f.afterText, f.afterPath);
+    const targetUnits = unitsByAbs.get(abs);
+    let hasUnmappedExport = false;
+    for (const unitName of addedUnits) {
+      let mapped = false;
+      if (targetExports) {
+        for (const [expName, uName] of targetExports) {
+          if (uName === unitName) {
+            addedExportNames.add(expName);
+            mapped = true;
+          }
+        }
+      }
+      const sepIdx = unitName.indexOf("__");
+      if (sepIdx > 0) {
+        const owner = unitName.slice(0, sepIdx);
+        for (const [expName, clsName] of targetClasses) {
+          if (clsName === owner) {
+            addedExportNames.add(expName);
+            mapped = true;
+          }
+        }
+        for (const [expName, objName] of targetObjLits) {
+          if (objName === owner) {
+            addedExportNames.add(expName);
+            mapped = true;
+          }
+        }
+      }
+      if (!mapped && targetUnits?.get(unitName)?.exported) {
+        hasUnmappedExport = true;
       }
     }
-    if (isFilePubliclyExposed(abs, normCwd, repoTsFiles, reader, addedExportNames)) continue;
+    if (
+      isFilePubliclyExposed(
+        abs,
+        normCwd,
+        repoTsFiles,
+        reader,
+        hasUnmappedExport ? undefined : addedExportNames,
+      )
+    ) {
+      continue;
+    }
     eligibleTargetAbs.add(abs);
   }
   if (eligibleTargetAbs.size === 0) return covered;
@@ -2559,20 +2643,40 @@ function isSafeExternalNpmSpecifier(
   return false;
 }
 
+type DirectRuntimeImportEntry =
+  | { kind: "local"; key: string; abs: string }
+  | { kind: "external"; key: string; spec: string };
+
 function collectDirectRuntimeImports(
   sourceText: string,
   absFile: string,
   reader: VirtualFileReader,
-): { local: Set<string>; externalSpecs: Set<string> } {
+): { local: Set<string>; externalSpecs: Set<string>; ordered: DirectRuntimeImportEntry[] } {
   const sf = ts.createSourceFile(absFile, sourceText, ts.ScriptTarget.Latest, true);
   const local = new Set<string>();
   const externalSpecs = new Set<string>();
+  const ordered: DirectRuntimeImportEntry[] = [];
+  const seenKeys = new Set<string>();
   const dir = dirname(absFile);
 
   const recordSpec = (spec: string): void => {
     const hit = resolveTsModuleFile([dir], spec, reader);
-    if (hit) local.add(resolve(hit.filePath));
-    else externalSpecs.add(spec);
+    if (hit) {
+      const targetAbs = resolve(hit.filePath);
+      local.add(targetAbs);
+      const key = `local:${targetAbs}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        ordered.push({ kind: "local", key, abs: targetAbs });
+      }
+    } else {
+      externalSpecs.add(spec);
+      const key = `ext:${spec}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        ordered.push({ kind: "external", key, spec });
+      }
+    }
   };
 
   for (const stmt of sf.statements) {
@@ -2592,6 +2696,13 @@ function collectDirectRuntimeImports(
         }
       }
       recordSpec(stmt.moduleSpecifier.text);
+    } else if (
+      ts.isImportEqualsDeclaration(stmt) &&
+      !stmt.isTypeOnly &&
+      ts.isExternalModuleReference(stmt.moduleReference) &&
+      ts.isStringLiteral(stmt.moduleReference.expression)
+    ) {
+      recordSpec(stmt.moduleReference.expression.text);
     } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       if (stmt.isTypeOnly) continue;
       if (
@@ -2605,16 +2716,17 @@ function collectDirectRuntimeImports(
       recordSpec(stmt.moduleSpecifier.text);
     }
   }
-  return { local, externalSpecs };
+  return { local, externalSpecs, ordered };
 }
 
 function collectTransitiveRuntimeImports(
   startAbs: string,
   startText: string,
   reader: VirtualFileReader,
-): { local: Set<string>; externalSpecs: Set<string> } {
+): { local: Set<string>; externalSpecs: Set<string>; hasUnreadable: boolean } {
   const local = new Set<string>();
   const externalSpecs = new Set<string>();
+  let hasUnreadable = false;
   const visited = new Set<string>([startAbs]);
   const queue: Array<{ abs: string; text: string }> = [{ abs: startAbs, text: startText }];
 
@@ -2628,16 +2740,19 @@ function collectTransitiveRuntimeImports(
       visited.add(nextAbs);
       const nextText = reader(nextAbs);
       if (nextText !== null) queue.push({ abs: nextAbs, text: nextText });
+      else hasUnreadable = true;
     }
   }
-  return { local, externalSpecs };
+  return { local, externalSpecs, hasUnreadable };
 }
 
 /** Verify that importing a replaced private helper from `targetAbs` inside `consumerAbs`
- *  cannot introduce circular ESM initialization/TDZ or new module-load side effects. */
+ *  cannot introduce circular ESM initialization/TDZ, reorder pre-existing module-load
+ *  side effects, or introduce new module-load side effects. */
 function isImportReplacementTargetSafe(
   consumerAbs: string,
   consumerBeforeText: string,
+  consumerAfterText: string,
   targetAbs: string,
   targetAfterText: string,
   targetBeforeText: string | null,
@@ -2646,65 +2761,132 @@ function isImportReplacementTargetSafe(
 ): boolean {
   if (consumerAbs === targetAbs) return false;
 
-  // 1. Reject any cycle from `targetAbs` back to `consumerAbs` in the after-graph.
+  // 1. Fail closed on unreadable transitive deps or any cycle from `targetAbs` back to `consumerAbs`.
   const targetClosure = collectTransitiveRuntimeImports(targetAbs, targetAfterText, afterReader);
-  if (targetClosure.local.has(consumerAbs)) return false;
+  if (targetClosure.hasUnreadable || targetClosure.local.has(consumerAbs)) return false;
 
-  // 2. Compute `consumerAbs`'s existing runtime module graph in `before`.
-  const beforeClosure = collectTransitiveRuntimeImports(consumerAbs, consumerBeforeText, beforeReader);
+  // 2. Compare direct runtime import order in `consumer` before vs after.
+  //    Allow pre-existing top-level side effects on `targetAbs` ONLY if:
+  //    (a) `consumer` already directly imported `targetAbs` in `before` with no relative
+  //        evaluation-order inversion against pre-existing direct imports, OR
+  //    (b) `targetAbs` was already evaluated inside a pre-existing direct import that
+  //        strictly precedes `targetAbs` in `after` (and in `before`).
+  const beforeDirect = collectDirectRuntimeImports(consumerBeforeText, consumerAbs, beforeReader);
+  const afterDirect = collectDirectRuntimeImports(consumerAfterText, consumerAbs, afterReader);
+  const targetKey = `local:${targetAbs}`;
+  const beforePos = new Map<string, number>();
+  beforeDirect.ordered.forEach((e, idx) => beforePos.set(e.key, idx));
+  const afterPos = new Map<string, number>();
+  afterDirect.ordered.forEach((e, idx) => afterPos.set(e.key, idx));
+  const bIdx = beforePos.get(targetKey) ?? -1;
+  const aIdx = afterPos.get(targetKey) ?? -1;
+  if (aIdx < 0) return false;
 
-  if (beforeClosure.local.has(targetAbs)) {
-    // `targetAbs` was already loaded before `consumerAbs`; ensure it added no new
-    // top-level side effects and any newly added runtime imports are pure & local.
+  let sameDirectOrder = false;
+  if (bIdx >= 0) {
+    sameDirectOrder = true;
+    for (let i = 0; i < bIdx; i++) {
+      const prevKey = beforeDirect.ordered[i]!.key;
+      const newPos = afterPos.get(prevKey);
+      if (newPos === undefined || newPos > aIdx) {
+        sameDirectOrder = false;
+        break;
+      }
+    }
+    if (sameDirectOrder) {
+      for (let i = 0; i < aIdx; i++) {
+        const curKey = afterDirect.ordered[i]!.key;
+        const oldPos = beforePos.get(curKey);
+        if (oldPos !== undefined && oldPos > bIdx) {
+          sameDirectOrder = false;
+          break;
+        }
+      }
+    }
+  }
+
+  // Compute modules guaranteed to have already evaluated strictly BEFORE `targetAbs` in
+  // BOTH `before` and `after`: transitive deps present in BOTH the before- and after-closures
+  // of direct imports that already existed before `targetAbs` (or during consumer load when
+  // `targetAbs` was not directly imported in `before`) and still precede `aIdx` in `after`.
+  const strictlyPrecedingLocal = new Set<string>();
+  const strictlyPrecedingExternal = new Set<string>();
+  for (let i = 0; i < aIdx; i++) {
+    const entry = afterDirect.ordered[i]!;
+    const oldPos = beforePos.get(entry.key);
+    if (oldPos === undefined) continue;
+    if (bIdx >= 0 && oldPos >= bIdx) continue;
+    if (entry.kind === "external") {
+      strictlyPrecedingExternal.add(entry.spec);
+      continue;
+    }
+    const bTxt = beforeReader(entry.abs);
+    const aTxt = afterReader(entry.abs);
+    if (bTxt === null || aTxt === null) continue;
+    const bCl = collectTransitiveRuntimeImports(entry.abs, bTxt, beforeReader);
+    const aCl = collectTransitiveRuntimeImports(entry.abs, aTxt, afterReader);
+    strictlyPrecedingLocal.add(entry.abs);
+    for (const m of aCl.local) {
+      if (bCl.local.has(m)) strictlyPrecedingLocal.add(m);
+    }
+    for (const ext of aCl.externalSpecs) {
+      if (bCl.externalSpecs.has(ext)) strictlyPrecedingExternal.add(ext);
+    }
+  }
+
+  if (sameDirectOrder || strictlyPrecedingLocal.has(targetAbs)) {
+    // `targetAbs` already evaluated at this point (or earlier inside an unchanged preceding
+    // direct import) in both `before` and `after`; ensure it added no new top-level side
+    // effects and any newly added runtime imports are strictly pure.
     if (!hasNoAddedTopLevelEffects(targetAfterText, targetAbs, targetBeforeText)) return false;
     const targetDirectAfter = collectDirectRuntimeImports(targetAfterText, targetAbs, afterReader);
     const targetDirectBefore =
       targetBeforeText !== null
         ? collectDirectRuntimeImports(targetBeforeText, targetAbs, beforeReader)
-        : { local: new Set<string>(), externalSpecs: new Set<string>() };
+        : { local: new Set<string>(), externalSpecs: new Set<string>(), ordered: [] };
     for (const ext of targetDirectAfter.externalSpecs) {
-      if (!targetDirectBefore.externalSpecs.has(ext) && !beforeClosure.externalSpecs.has(ext)) {
+      if (!targetDirectBefore.externalSpecs.has(ext) && !strictlyPrecedingExternal.has(ext)) {
         return false;
       }
     }
     const checkQueue: string[] = [];
     const checked = new Set<string>([targetAbs]);
     for (const depAbs of targetDirectAfter.local) {
-      if (!beforeClosure.local.has(depAbs) && !targetDirectBefore.local.has(depAbs)) {
+      if (!strictlyPrecedingLocal.has(depAbs) && !targetDirectBefore.local.has(depAbs)) {
         checkQueue.push(depAbs);
       }
     }
     while (checkQueue.length > 0) {
       const depAbs = checkQueue.pop()!;
-      if (checked.has(depAbs) || beforeClosure.local.has(depAbs)) continue;
+      if (checked.has(depAbs) || strictlyPrecedingLocal.has(depAbs)) continue;
       checked.add(depAbs);
       const depText = afterReader(depAbs);
       if (depText === null || !hasNoAddedTopLevelEffects(depText, depAbs, null)) return false;
       const depDirect = collectDirectRuntimeImports(depText, depAbs, afterReader);
       for (const ext of depDirect.externalSpecs) {
-        if (!beforeClosure.externalSpecs.has(ext)) return false;
+        if (!strictlyPrecedingExternal.has(ext)) return false;
       }
       for (const nxt of depDirect.local) checkQueue.push(nxt);
     }
     return true;
   }
 
-  // 3. `targetAbs` is newly introduced into `consumerAbs`'s runtime import graph:
-  //    every newly reached local module must have zero top-level side effects, and
-  //    no new external runtime dependency may be introduced.
+  // 3. `targetAbs` is newly directly imported (or moved ahead of an earlier direct import):
+  //    every module in `targetAbs`'s runtime closure that was NOT already strictly preceding
+  //    must have zero top-level side effects and introduce no new external runtime imports.
   const checked = new Set<string>();
   const queue: Array<{ abs: string; text: string }> = [{ abs: targetAbs, text: targetAfterText }];
   while (queue.length > 0) {
     const cur = queue.pop()!;
-    if (checked.has(cur.abs) || beforeClosure.local.has(cur.abs)) continue;
+    if (checked.has(cur.abs) || strictlyPrecedingLocal.has(cur.abs)) continue;
     checked.add(cur.abs);
     if (!hasNoAddedTopLevelEffects(cur.text, cur.abs, null)) return false;
     const direct = collectDirectRuntimeImports(cur.text, cur.abs, afterReader);
     for (const ext of direct.externalSpecs) {
-      if (!beforeClosure.externalSpecs.has(ext)) return false;
+      if (!strictlyPrecedingExternal.has(ext)) return false;
     }
     for (const nextAbs of direct.local) {
-      if (checked.has(nextAbs) || beforeClosure.local.has(nextAbs)) continue;
+      if (checked.has(nextAbs) || strictlyPrecedingLocal.has(nextAbs)) continue;
       const nextText = afterReader(nextAbs);
       if (nextText === null) return false;
       queue.push({ abs: nextAbs, text: nextText });
@@ -2886,6 +3068,7 @@ export function resolveCrossFileImportReplacements(
         !isImportReplacementTargetSafe(
           absF,
           f.beforeText,
+          f.afterText,
           targetAbs,
           targetInfo.text,
           targetInfo.beforeText,
@@ -2941,9 +3124,18 @@ function areImpureTopRefsClean(
     if (arr) arr.push(key);
     else classFieldsByOwner.set(info.classFieldOwner, [key]);
   }
+  const classCallablesByOwner = new Map<string, string[]>();
+  for (const [name, u] of afterMap) {
+    const cls = classPrefixOf(u);
+    if (!cls) continue;
+    const arr = classCallablesByOwner.get(cls);
+    if (arr) arr.push(name);
+    else classCallablesByOwner.set(cls, [name]);
+  }
   const visitedCallables = new Set<string>();
   const visitedNonFns = new Set<string>();
-  const stack: Array<{ kind: "callable" | "nonfn"; name: string }> = [];
+  const visitedClassMembers = new Set<string>();
+  const stack: Array<{ kind: "callable" | "nonfn"; name: string; ownClassOnly?: boolean }> = [];
 
   const checkRef = (r: string): boolean => {
     if (taintedSymbols.has(r) || taintedClassRefs.has(r) || semanticChangeNames.has(r)) return false;
@@ -2951,8 +3143,10 @@ function areImpureTopRefsClean(
     if (afterMap.has(r)) {
       if (directlyModified.has(r)) return false;
       if (!visitedCallables.has(r)) stack.push({ kind: "callable", name: r });
-    } else if (afterNonFns.has(r) && !visitedNonFns.has(r)) {
-      stack.push({ kind: "nonfn", name: r });
+    } else if (afterNonFns.has(r)) {
+      if (!visitedNonFns.has(r) || (classCallablesByOwner.has(r) && !visitedClassMembers.has(r))) {
+        stack.push({ kind: "nonfn", name: r });
+      }
     }
     return true;
   };
@@ -2969,27 +3163,36 @@ function areImpureTopRefsClean(
       if (!u) return false;
       const cls = classPrefixOf(u);
       if (cls && taintedSymbols.has(cls)) return false;
-      if (cls && afterNonFns.has(cls) && !visitedNonFns.has(cls)) stack.push({ kind: "nonfn", name: cls });
+      if (cls && afterNonFns.has(cls) && !visitedNonFns.has(cls)) {
+        stack.push({ kind: "nonfn", name: cls, ownClassOnly: true });
+      }
       for (const r of u.referencedIds) {
         if (r !== item.name && !checkRef(r)) return false;
       }
     } else {
-      if (visitedNonFns.has(item.name)) continue;
-      visitedNonFns.add(item.name);
-      const nf = afterNonFns.get(item.name);
-      if (nf) {
-        for (const r of nf.referencedIds) {
-          if (r !== item.name && !checkRef(r)) return false;
+      if (!visitedNonFns.has(item.name)) {
+        visitedNonFns.add(item.name);
+        const nf = afterNonFns.get(item.name);
+        if (nf) {
+          for (const r of nf.referencedIds) {
+            if (r !== item.name && !checkRef(r)) return false;
+          }
+        }
+        const ctor = afterNonFnCol.constructors.get(item.name);
+        if (ctor) {
+          for (const r of ctor.referencedIds) {
+            if (r !== item.name && !checkRef(r)) return false;
+          }
+        }
+        for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
+          if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
         }
       }
-      const ctor = afterNonFnCol.constructors.get(item.name);
-      if (ctor) {
-        for (const r of ctor.referencedIds) {
-          if (r !== item.name && !checkRef(r)) return false;
+      if (!item.ownClassOnly && !visitedClassMembers.has(item.name)) {
+        visitedClassMembers.add(item.name);
+        for (const mName of classCallablesByOwner.get(item.name) ?? []) {
+          if (!checkRef(mName)) return false;
         }
-      }
-      for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
-        if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
       }
     }
   }
@@ -3324,7 +3527,7 @@ export function computeCongruentUnchangedCallers(
                   au.name === bu.name &&
                   au.kind === bu.kind &&
                   sameForm &&
-                  isImportReplacementTargetSafe(targetAbs, beforeText, resolvedTargetAbs, tText, tBeforeText, beforeReader, afterReader)
+                  isImportReplacementTargetSafe(targetAbs, beforeText, afterText, resolvedTargetAbs, tText, tBeforeText, beforeReader, afterReader)
                 ) {
                   tTainted.delete(e.name);
                   tDirectProven.set(e.name, e);
@@ -3392,13 +3595,25 @@ export function computeCongruentUnchangedCallers(
         if (arr) arr.push(key);
         else tClassFieldsByOwner.set(info.classFieldOwner, [key]);
       }
+      const tClassCallablesByOwner = new Map<string, string[]>();
+      for (const [name, u] of aMap) {
+        const cls = classPrefixOf(u);
+        if (!cls) continue;
+        const arr = tClassCallablesByOwner.get(cls);
+        if (arr) arr.push(name);
+        else tClassCallablesByOwner.set(cls, [name]);
+      }
 
       // Check whether an unchanged callable or non-fn/class root inside `targetAbs`
-      // has a 100% clean reachable closure (no tainted/unproven/semantic-change refs).
+      // has a 100% clean reachable closure (no tainted/unproven/semantic-change refs,
+      // including all methods/getters of any referenced class).
       const isTargetSymbolClean = (rootKind: "callable" | "nonfn", rootName: string): boolean => {
         const vCall = new Set<string>();
         const vNon = new Set<string>();
-        const st: Array<{ kind: "callable" | "nonfn"; name: string }> = [{ kind: rootKind, name: rootName }];
+        const vClsMembers = new Set<string>();
+        const st: Array<{ kind: "callable" | "nonfn"; name: string; ownClassOnly?: boolean }> = [
+          { kind: rootKind, name: rootName },
+        ];
         const checkR = (r: string, owner: string): boolean => {
           if (r === owner) return true;
           if (tTainted.has(r) || tTaintedClasses.has(r) || tSemChange.has(r)) return false;
@@ -3406,8 +3621,10 @@ export function computeCongruentUnchangedCallers(
           if (aMap.has(r)) {
             if (tDirectlyMod.has(r)) return false;
             if (!vCall.has(r)) st.push({ kind: "callable", name: r });
-          } else if (tAfterNonFns.has(r) && !vNon.has(r)) {
-            st.push({ kind: "nonfn", name: r });
+          } else if (tAfterNonFns.has(r)) {
+            if (!vNon.has(r) || (tClassCallablesByOwner.has(r) && !vClsMembers.has(r))) {
+              st.push({ kind: "nonfn", name: r });
+            }
           }
           return true;
         };
@@ -3421,27 +3638,36 @@ export function computeCongruentUnchangedCallers(
             if (!u) return false;
             const cls = classPrefixOf(u);
             if (cls && tTainted.has(cls)) return false;
-            if (cls && tAfterNonFns.has(cls) && !vNon.has(cls)) st.push({ kind: "nonfn", name: cls });
+            if (cls && tAfterNonFns.has(cls) && !vNon.has(cls)) {
+              st.push({ kind: "nonfn", name: cls, ownClassOnly: true });
+            }
             for (const r of u.referencedIds) {
               if (!checkR(r, item.name)) return false;
             }
           } else {
-            if (vNon.has(item.name)) continue;
-            vNon.add(item.name);
-            const nf = tAfterNonFns.get(item.name);
-            if (nf) {
-              for (const r of nf.referencedIds) {
-                if (!checkR(r, item.name)) return false;
+            if (!vNon.has(item.name)) {
+              vNon.add(item.name);
+              const nf = tAfterNonFns.get(item.name);
+              if (nf) {
+                for (const r of nf.referencedIds) {
+                  if (!checkR(r, item.name)) return false;
+                }
+              }
+              const ctor = delta.afterNonFnCol.constructors.get(item.name);
+              if (ctor) {
+                for (const r of ctor.referencedIds) {
+                  if (!checkR(r, item.name)) return false;
+                }
+              }
+              for (const fk of tClassFieldsByOwner.get(item.name) ?? []) {
+                if (!vNon.has(fk)) st.push({ kind: "nonfn", name: fk });
               }
             }
-            const ctor = delta.afterNonFnCol.constructors.get(item.name);
-            if (ctor) {
-              for (const r of ctor.referencedIds) {
-                if (!checkR(r, item.name)) return false;
+            if (!item.ownClassOnly && !vClsMembers.has(item.name)) {
+              vClsMembers.add(item.name);
+              for (const mName of tClassCallablesByOwner.get(item.name) ?? []) {
+                if (!checkR(mName, item.name)) return false;
               }
-            }
-            for (const fk of tClassFieldsByOwner.get(item.name) ?? []) {
-              if (!vNon.has(fk)) st.push({ kind: "nonfn", name: fk });
             }
           }
         }
@@ -3654,6 +3880,7 @@ export function computeCongruentUnchangedCallers(
                 isImportReplacementTargetSafe(
                   absF,
                   f.beforeText,
+                  f.afterText,
                   resolvedTargetAbs,
                   targetText,
                   targetBeforeText,
@@ -3729,6 +3956,15 @@ export function computeCongruentUnchangedCallers(
       continue;
     }
 
+    const classCallablesByOwner = new Map<string, string[]>();
+    for (const [name, u] of afterMap) {
+      const cls = classPrefixOf(u);
+      if (!cls) continue;
+      const arr = classCallablesByOwner.get(cls);
+      if (arr) arr.push(name);
+      else classCallablesByOwner.set(cls, [name]);
+    }
+
     for (const e of fileEntries) {
       if (
         e.changeKind !== "modified" ||
@@ -3742,7 +3978,10 @@ export function computeCongruentUnchangedCallers(
 
       const visitedCallables = new Set<string>();
       const visitedNonFns = new Set<string>();
-      const stack: Array<{ kind: "callable" | "nonfn"; name: string }> = [{ kind: "callable", name: e.name }];
+      const visitedClassMembers = new Set<string>();
+      const stack: Array<{ kind: "callable" | "nonfn"; name: string; ownClassOnly?: boolean }> = [
+        { kind: "callable", name: e.name },
+      ];
       const provenCallees = new Set<string>();
       let ok = true;
 
@@ -3760,8 +3999,10 @@ export function computeCongruentUnchangedCallers(
             if (semanticChangeNames.has(r)) return false;
             if (!visitedCallables.has(r)) stack.push({ kind: "callable", name: r });
           }
-        } else if (afterNonFns.has(r) && !visitedNonFns.has(r)) {
-          stack.push({ kind: "nonfn", name: r });
+        } else if (afterNonFns.has(r)) {
+          if (!visitedNonFns.has(r) || (classCallablesByOwner.has(r) && !visitedClassMembers.has(r))) {
+            stack.push({ kind: "nonfn", name: r });
+          }
         }
         return true;
       };
@@ -3786,9 +4027,10 @@ export function computeCongruentUnchangedCallers(
             break;
           }
           // Traverse the owning class's heritage clauses (superclasses) so `Sub extends Base`
-          // inherits taint whenever `Base` has any unproven/changed member.
+          // inherits taint whenever `Base` has any unproven/changed member, without dragging
+          // in unrelated sibling methods of `cls`.
           if (cls && afterNonFns.has(cls) && !visitedNonFns.has(cls)) {
-            stack.push({ kind: "nonfn", name: cls });
+            stack.push({ kind: "nonfn", name: cls, ownClassOnly: true });
           }
           for (const r of u.referencedIds) {
             if (!visitRef(r, item.name)) {
@@ -3797,30 +4039,40 @@ export function computeCongruentUnchangedCallers(
             }
           }
         } else {
-          if (visitedNonFns.has(item.name)) continue;
-          visitedNonFns.add(item.name);
-          const nf = afterNonFns.get(item.name);
-          if (nf) {
-            for (const r of nf.referencedIds) {
-              if (!visitRef(r, item.name)) {
+          if (!visitedNonFns.has(item.name)) {
+            visitedNonFns.add(item.name);
+            const nf = afterNonFns.get(item.name);
+            if (nf) {
+              for (const r of nf.referencedIds) {
+                if (!visitRef(r, item.name)) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (!ok) break;
+            const ctor = afterNonFnCol.constructors.get(item.name);
+            if (ctor) {
+              for (const r of ctor.referencedIds) {
+                if (!visitRef(r, item.name)) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
+            if (!ok) break;
+            for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
+              if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
+            }
+          }
+          if (!item.ownClassOnly && !visitedClassMembers.has(item.name)) {
+            visitedClassMembers.add(item.name);
+            for (const mName of classCallablesByOwner.get(item.name) ?? []) {
+              if (!visitRef(mName, item.name)) {
                 ok = false;
                 break;
               }
             }
-          }
-          if (!ok) break;
-          const ctor = afterNonFnCol.constructors.get(item.name);
-          if (ctor) {
-            for (const r of ctor.referencedIds) {
-              if (!visitRef(r, item.name)) {
-                ok = false;
-                break;
-              }
-            }
-          }
-          if (!ok) break;
-          for (const fieldKey of classFieldsByOwner.get(item.name) ?? []) {
-            if (!visitedNonFns.has(fieldKey)) stack.push({ kind: "nonfn", name: fieldKey });
           }
         }
       }

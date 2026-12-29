@@ -7,7 +7,6 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
-import { collectReferencedIds } from "./desugar-classes.js";
 import { checkUntypedCallers, formatUntypedCallerRefutation } from "./export-check.js";
 import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
 import type { VirtualFileReader } from "./resolve-types.js";
@@ -149,10 +148,32 @@ function collectModuleScopeNames(sf: ts.SourceFile): Set<string> {
       }
     }
   };
+  // Collect top-level declarations plus any function/module-hoisted `var` (or annex-B
+  // block `function`) bindings inside top-level blocks/control-flow (without descending
+  // into functions/classes).
+  const collectHoistedVars = (node: ts.Node): void => {
+    if (ts.isFunctionDeclaration(node)) {
+      if (node.name) names.add(node.name.text);
+      return;
+    }
+    if (
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isClassDeclaration(node) ||
+      ts.isClassExpression(node)
+    ) {
+      return;
+    }
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+      for (const d of node.declarations) addBinding(d.name);
+    }
+    ts.forEachChild(node, collectHoistedVars);
+  };
   for (const stmt of sf.statements) {
     if (ts.isFunctionDeclaration(stmt) && stmt.name) names.add(stmt.name.text);
     else if (ts.isClassDeclaration(stmt) && stmt.name) names.add(stmt.name.text);
     else if (ts.isEnumDeclaration(stmt)) names.add(stmt.name.text);
+    else if (ts.isModuleDeclaration(stmt) && ts.isIdentifier(stmt.name)) names.add(stmt.name.text);
     else if (ts.isVariableStatement(stmt)) {
       for (const d of stmt.declarationList.declarations) addBinding(d.name);
     } else if (ts.isImportDeclaration(stmt) && stmt.importClause && !stmt.importClause.isTypeOnly) {
@@ -166,6 +187,8 @@ function collectModuleScopeNames(sf: ts.SourceFile): Set<string> {
       }
     } else if (ts.isImportEqualsDeclaration(stmt) && !stmt.isTypeOnly) {
       names.add(stmt.name.text);
+    } else {
+      collectHoistedVars(stmt);
     }
   }
   return names;
@@ -203,7 +226,9 @@ function nodeUsesModuleOrThisSyntax(root: ts.Node): boolean {
     if (
       n.kind === ts.SyntaxKind.ThisKeyword ||
       n.kind === ts.SyntaxKind.SuperKeyword ||
-      ts.isMetaProperty(n)
+      n.kind === ts.SyntaxKind.ImportKeyword ||
+      ts.isMetaProperty(n) ||
+      ts.isWithStatement(n)
     ) {
       bad = true;
       return;
@@ -214,9 +239,295 @@ function nodeUsesModuleOrThisSyntax(root: ts.Node): boolean {
   return bad;
 }
 
+/** Block-accurate lexical free-reference check: returns true if `root` contains any
+ *  value-position identifier in `forbidden` that is NOT bound in an enclosing lexical
+ *  scope at the exact point of reference (handling left-to-right parameter defaults,
+ *  block-scoped `let`/`const`, and body-hoisted `var`/`function` without leaking inner
+ *  block bindings into earlier statements or parameter initializers). */
+function hasForbiddenFreeRef(
+  root: ts.Node,
+  forbidden: ReadonlySet<string>,
+  selfName: string,
+): boolean {
+  const scopes: Set<string>[] = [];
+  let found = false;
+
+  const isBound = (name: string): boolean => {
+    if (name === selfName) return true;
+    for (let i = scopes.length - 1; i >= 0; i--) {
+      if (scopes[i]!.has(name)) return true;
+    }
+    return false;
+  };
+
+  const bindPattern = (b: ts.BindingName, scope: Set<string>): void => {
+    if (ts.isIdentifier(b)) {
+      scope.add(b.text);
+    } else if (ts.isObjectBindingPattern(b)) {
+      for (const el of b.elements) {
+        if (el.propertyName && ts.isComputedPropertyName(el.propertyName)) {
+          walk(el.propertyName.expression);
+        }
+        if (el.initializer) walk(el.initializer);
+        bindPattern(el.name, scope);
+      }
+    } else if (ts.isArrayBindingPattern(b)) {
+      for (const el of b.elements) {
+        if (ts.isBindingElement(el)) {
+          if (el.initializer) walk(el.initializer);
+          bindPattern(el.name, scope);
+        }
+      }
+    }
+  };
+
+  // Collect function-body hoisted `var` bindings (recursing through nested blocks,
+  // but NOT into nested functions/classes). Direct block-level `function` declarations
+  // are hoisted only into their own immediate block (strict-mode semantics).
+  const collectFunctionBodyHoistedVars = (node: ts.Node, fnScope: Set<string>): void => {
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isClassDeclaration(node) ||
+      ts.isClassExpression(node)
+    ) {
+      return;
+    }
+    if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) {
+      for (const d of node.declarations) {
+        const addOnlyNames = (b: ts.BindingName): void => {
+          if (ts.isIdentifier(b)) fnScope.add(b.text);
+          else if (ts.isObjectBindingPattern(b)) for (const el of b.elements) addOnlyNames(el.name);
+          else if (ts.isArrayBindingPattern(b)) {
+            for (const el of b.elements) if (ts.isBindingElement(el)) addOnlyNames(el.name);
+          }
+        };
+        addOnlyNames(d.name);
+      }
+    }
+    ts.forEachChild(node, (c) => collectFunctionBodyHoistedVars(c, fnScope));
+  };
+
+  const hoistDirectBlockFunctions = (stmts: readonly ts.Statement[], scope: Set<string>): void => {
+    for (const st of stmts) {
+      if (ts.isFunctionDeclaration(st) && st.name) scope.add(st.name.text);
+    }
+  };
+
+  const walkFunctionLike = (
+    fn: ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration | ts.GetAccessorDeclaration | ts.SetAccessorDeclaration | ts.ConstructorDeclaration,
+  ): void => {
+    const paramScope = new Set<string>();
+    if ((ts.isFunctionExpression(fn) || ts.isFunctionDeclaration(fn)) && fn.name) {
+      paramScope.add(fn.name.text);
+    }
+    scopes.push(paramScope);
+    try {
+      for (const p of fn.parameters) {
+        if (p.initializer) walk(p.initializer);
+        bindPattern(p.name, paramScope);
+      }
+      if (fn.body) {
+        const bodyScope = new Set<string>();
+        collectFunctionBodyHoistedVars(fn.body, bodyScope);
+        if (ts.isBlock(fn.body)) hoistDirectBlockFunctions(fn.body.statements, bodyScope);
+        scopes.push(bodyScope);
+        try {
+          if (ts.isBlock(fn.body)) {
+            for (const st of fn.body.statements) walk(st);
+          } else {
+            walk(fn.body);
+          }
+        } finally {
+          scopes.pop();
+        }
+      }
+    } finally {
+      scopes.pop();
+    }
+  };
+
+  const walkVarList = (list: ts.VariableDeclarationList, targetScope: Set<string>): void => {
+    const isBlockScoped = (list.flags & ts.NodeFlags.BlockScoped) !== 0;
+    for (const d of list.declarations) {
+      if (d.initializer) walk(d.initializer);
+      if (isBlockScoped) bindPattern(d.name, targetScope);
+      else {
+        // Still walk computed keys / default initializers in destructuring patterns for `var`.
+        bindPattern(d.name, targetScope);
+      }
+    }
+  };
+
+  const walk = (n: ts.Node): void => {
+    if (found) return;
+    if (
+      ts.isTypeNode(n) ||
+      ts.isTypeAliasDeclaration(n) ||
+      ts.isInterfaceDeclaration(n) ||
+      ts.isTypeParameterDeclaration(n)
+    ) {
+      return;
+    }
+    if (ts.isAsExpression(n) || ts.isSatisfiesExpression(n) || ts.isTypeAssertionExpression(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (ts.isIdentifier(n)) {
+      if (forbidden.has(n.text) && !isBound(n.text)) found = true;
+      return;
+    }
+    if (ts.isPropertyAccessExpression(n)) {
+      walk(n.expression);
+      return;
+    }
+    if (ts.isPropertyAssignment(n)) {
+      if (ts.isComputedPropertyName(n.name)) walk(n.name.expression);
+      walk(n.initializer);
+      return;
+    }
+    if (ts.isShorthandPropertyAssignment(n)) {
+      walk(n.name);
+      if (n.objectAssignmentInitializer) walk(n.objectAssignmentInitializer);
+      return;
+    }
+    if (ts.isLabeledStatement(n)) {
+      walk(n.statement);
+      return;
+    }
+    if (ts.isBreakOrContinueStatement(n)) {
+      return;
+    }
+    if (
+      ts.isFunctionDeclaration(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isArrowFunction(n) ||
+      ts.isMethodDeclaration(n) ||
+      ts.isGetAccessorDeclaration(n) ||
+      ts.isSetAccessorDeclaration(n) ||
+      ts.isConstructorDeclaration(n)
+    ) {
+      if (
+        (ts.isMethodDeclaration(n) || ts.isGetAccessorDeclaration(n) || ts.isSetAccessorDeclaration(n)) &&
+        ts.isComputedPropertyName(n.name)
+      ) {
+        walk(n.name.expression);
+      }
+      walkFunctionLike(n);
+      return;
+    }
+    if (ts.isBlock(n)) {
+      const blockScope = new Set<string>();
+      hoistDirectBlockFunctions(n.statements, blockScope);
+      scopes.push(blockScope);
+      try {
+        for (const st of n.statements) walk(st);
+      } finally {
+        scopes.pop();
+      }
+      return;
+    }
+    if (ts.isCaseBlock(n)) {
+      const blockScope = new Set<string>();
+      for (const cl of n.clauses) hoistDirectBlockFunctions(cl.statements, blockScope);
+      scopes.push(blockScope);
+      try {
+        for (const cl of n.clauses) {
+          if (ts.isCaseClause(cl)) walk(cl.expression);
+          for (const st of cl.statements) walk(st);
+        }
+      } finally {
+        scopes.pop();
+      }
+      return;
+    }
+    if (ts.isVariableStatement(n)) {
+      const curScope = scopes[scopes.length - 1] ?? new Set<string>();
+      walkVarList(n.declarationList, curScope);
+      return;
+    }
+    if (ts.isForStatement(n)) {
+      const loopScope = new Set<string>();
+      scopes.push(loopScope);
+      try {
+        if (n.initializer) {
+          if (ts.isVariableDeclarationList(n.initializer)) walkVarList(n.initializer, loopScope);
+          else walk(n.initializer);
+        }
+        if (n.condition) walk(n.condition);
+        if (n.incrementor) walk(n.incrementor);
+        walk(n.statement);
+      } finally {
+        scopes.pop();
+      }
+      return;
+    }
+    if (ts.isForInStatement(n) || ts.isForOfStatement(n)) {
+      const loopScope = new Set<string>();
+      scopes.push(loopScope);
+      try {
+        walk(n.expression);
+        if (ts.isVariableDeclarationList(n.initializer)) walkVarList(n.initializer, loopScope);
+        else walk(n.initializer);
+        walk(n.statement);
+      } finally {
+        scopes.pop();
+      }
+      return;
+    }
+    if (ts.isCatchClause(n)) {
+      const catchScope = new Set<string>();
+      scopes.push(catchScope);
+      try {
+        if (n.variableDeclaration) bindPattern(n.variableDeclaration.name, catchScope);
+        walk(n.block);
+      } finally {
+        scopes.pop();
+      }
+      return;
+    }
+    if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
+      const curScope = scopes[scopes.length - 1];
+      if (ts.isClassDeclaration(n) && n.name && curScope) curScope.add(n.name.text);
+      const clsScope = new Set<string>();
+      if (n.name) clsScope.add(n.name.text);
+      scopes.push(clsScope);
+      try {
+        if (n.heritageClauses) {
+          for (const hc of n.heritageClauses) {
+            if (hc.token === ts.SyntaxKind.ExtendsKeyword) {
+              for (const t of hc.types) walk(t.expression);
+            }
+          }
+        }
+        for (const m of n.members) {
+          if (ts.isPropertyDeclaration(m)) {
+            if (ts.isComputedPropertyName(m.name)) walk(m.name.expression);
+            if (m.initializer) walk(m.initializer);
+          } else {
+            walk(m);
+          }
+        }
+      } finally {
+        scopes.pop();
+      }
+      return;
+    }
+    if (ts.isVariableDeclaration(n) && n.initializer) {
+      walk(n.initializer);
+      return;
+    }
+    ts.forEachChild(n, walk);
+  };
+
+  walk(root);
+  return found;
+}
+
 /** Soundly verify that a top-level function/const-function moved verbatim across two
  *  files has identical type-erased JavaScript tokens and zero free references to any
- *  module-scope binding (or module-sensitive syntax like `import.meta`/`eval`/`this`). */
+ *  module-scope binding (or module-sensitive syntax like `import.meta`/`import()`/`eval`/`this`). */
 function isSelfContainedVerbatimMove(
   beforeText: string,
   beforeName: string,
@@ -244,12 +555,9 @@ function isSelfContainedVerbatimMove(
   bScope.delete(beforeEntry);
   aScope.delete(afterEntry);
 
-  const bRefs = collectReferencedIds(bDecl.node);
-  const aRefs = collectReferencedIds(aDecl.node);
-  for (const r of [...bRefs, ...aRefs]) {
-    if (r === beforeEntry) continue;
-    if (MODULE_SENSITIVE_IDS.has(r) || bScope.has(r) || aScope.has(r)) return false;
-  }
+  const forbidden = new Set<string>([...MODULE_SENSITIVE_IDS, ...bScope, ...aScope]);
+  if (hasForbiddenFreeRef(bDecl.node, forbidden, beforeEntry)) return false;
+  if (hasForbiddenFreeRef(aDecl.node, forbidden, afterEntry)) return false;
   return true;
 }
 

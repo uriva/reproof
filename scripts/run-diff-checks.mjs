@@ -3650,6 +3650,197 @@ export function matchesFlags(
       );
       assert.equal(verbatimBadMeta.verdict, "unsupported", "verbatim move referencing import.meta MUST be rejected");
 
+      const verbatimBadCases = [
+        {
+          label: "namespace binding ref",
+          before: `namespace NS { export const v = "one"; }\nexport type K = "a" | "b";\nfunction pick(k: K): string[] { switch (k) { case "a": return [NS.v]; case "b": return ["y"]; } }\n`,
+          after: `namespace NS { export const v = "two"; }\nexport type K = "a" | "b";\nexport function pick(k: K): string[] { switch (k) { case "a": return [NS.v]; case "b": return ["y"]; } }\n`,
+        },
+        {
+          label: "top-level hoisted var ref",
+          before: `if (true) { var HOIST = "one"; }\nexport type K = "a" | "b";\nfunction pick(k: K): string[] { switch (k) { case "a": return [HOIST]; case "b": return ["y"]; } }\n`,
+          after: `if (true) { var HOIST = "two"; }\nexport type K = "a" | "b";\nexport function pick(k: K): string[] { switch (k) { case "a": return [HOIST]; case "b": return ["y"]; } }\n`,
+        },
+        {
+          label: "dynamic import()",
+          before: `export type K = "a" | "b";\nfunction pick(k: K): unknown { switch (k) { case "a": return import("./rel.js"); case "b": return null; } }\n`,
+          after: `export type K = "a" | "b";\nexport function pick(k: K): unknown { switch (k) { case "a": return import("./rel.js"); case "b": return null; } }\n`,
+        },
+        {
+          label: "inner block shadowing does not hide earlier free ref",
+          before: `const TAG = "one";\nexport type K = "a" | "b";\nfunction pick(k: K): string[] { switch (k) { case "a": return [TAG]; case "b": { const TAG = "local"; return [TAG]; } } }\n`,
+          after: `const TAG = "two";\nexport type K = "a" | "b";\nexport function pick(k: K): string[] { switch (k) { case "a": return [TAG]; case "b": { const TAG = "local"; return [TAG]; } } }\n`,
+        },
+        {
+          label: "default parameter initializer leaks module binding before body const",
+          before: `const TAG = "one";\nexport type K = "a" | "b";\nfunction pick(k: K, d: string = TAG): string[] { const TAG = "local"; switch (k) { case "a": return [d]; case "b": return [TAG]; } }\n`,
+          after: `const TAG = "two";\nexport type K = "a" | "b";\nexport function pick(k: K, d: string = TAG): string[] { const TAG = "local"; switch (k) { case "a": return [d]; case "b": return [TAG]; } }\n`,
+        },
+        {
+          label: "strict-mode nested block function does not hoist to outer function scope",
+          before: `const TAG = "one";\nexport type K = "a" | "b";\nfunction pick(k: K): string[] { if (k === "a") { function TAG() { return "local"; } return [TAG()]; } switch (k) { case "b": return [TAG]; } }\n`,
+          after: `const TAG = "two";\nexport type K = "a" | "b";\nexport function pick(k: K): string[] { if (k === "a") { function TAG() { return "local"; } return [TAG()]; } switch (k) { case "b": return [TAG]; } }\n`,
+        },
+      ];
+      for (const vc of verbatimBadCases) {
+        const res = provePair(
+          vc.before,
+          vc.after,
+          join(uWork, "src/a.ts"),
+          join(uWork, "src/b.ts"),
+          "pick",
+          { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+        );
+        assert.equal(res.verdict, "unsupported", `verbatim move case '${vc.label}' MUST be rejected, got ${JSON.stringify(res)}`);
+      }
+      // Legitimate parameter shadowing of a module-scope constant still proves cleanly.
+      const verbatimParamShadow = provePair(
+        `const TAG = "one";\nexport type K = "a" | "b";\nfunction pick(k: K, TAG: string): string[] { switch (k) { case "a": return [TAG]; case "b": return ["y"]; } }\n`,
+        `const TAG = "two";\nexport type K = "a" | "b";\nexport function pick(k: K, TAG: string): string[] { switch (k) { case "a": return [TAG]; case "b": return ["y"]; } }\n`,
+        join(uWork, "src/a.ts"),
+        join(uWork, "src/b.ts"),
+        "pick",
+        { timeoutMs: 10000, leanCwd, counterexample: false, allowTypeErasure: false, skipExportCheck: true },
+      );
+      assert.equal(verbatimParamShadow.verdict, "proven", "parameter shadowing module binding is self-contained");
+
+      // 3b. Import-order, import-equals, and unreadable transitive-dep guards in resolveCrossFileImportReplacements.
+      const orderNegCases = [
+        {
+          label: "promoting transitive impure dep above earlier import",
+          filesMapBefore: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/b.ts": `import "./u";\nexport const B = 2;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          filesMapAfter: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/b.ts": `import "./u";\nexport const B = 2;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          consumerBefore: `import "./a";\nimport "./b";\nfunction h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { h } from "./u";\nimport "./a";\nimport "./b";\nexport function c(x: number): number { return h(x); }\n`,
+        },
+        {
+          label: "moving pre-existing direct impure import ahead of earlier import",
+          filesMapBefore: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          filesMapAfter: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          consumerBefore: `import "./a";\nimport "./u";\nfunction h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { h } from "./u";\nimport "./a";\nexport function c(x: number): number { return h(x); }\n`,
+        },
+        {
+          label: "moving pre-existing direct impure import behind later import",
+          filesMapBefore: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          filesMapAfter: {
+            "src/a.ts": `console.log("A");\nexport const A = 1;\n`,
+            "src/u.ts": `console.log("U");\nexport function h(x: number): number { return x + 1; }\n`,
+          },
+          consumerBefore: `import "./u";\nimport "./a";\nfunction h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import "./a";\nimport { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+        },
+        {
+          label: "target using import = require() of impure module",
+          filesMapBefore: {},
+          filesMapAfter: {
+            "src/impure.ts": `console.log("side effect");\nexport const V = 1;\n`,
+            "src/u.ts": `import eq = require("./impure");\nexport function h(x: number): number { return x + eq.V; }\n`,
+          },
+          consumerBefore: `function h(x: number): number { return x + 1; }\nexport function c(x: number): number { return h(x); }\n`,
+          consumerAfter: `import { h } from "./u";\nexport function c(x: number): number { return h(x); }\n`,
+        },
+        {
+          label: "unreadable transitive local import fails closed",
+          filesMapBefore: {},
+          filesMapAfter: {
+            "src/u.ts": `import { x } from "./missing";\nexport function h(n: number): number { return n + x; }\n`,
+          },
+          consumerBefore: `function h(n: number): number { return n + 1; }\nexport function c(n: number): number { return h(n); }\n`,
+          consumerAfter: `import { h } from "./u";\nexport function c(n: number): number { return h(n); }\n`,
+        },
+      ];
+      for (const oc of orderNegCases) {
+        const cFile = { status: "M", beforePath: "src/c.ts", afterPath: "src/c.ts", beforeText: oc.consumerBefore, afterText: oc.consumerAfter };
+        const rawPairs = extractChangedCallables(cFile).filter((p) => p.changeKind !== "added");
+        const resolved = resolveCrossFileImportReplacements([cFile], rawPairs, uWork, {
+          beforeReadFile: rd({ "src/c.ts": oc.consumerBefore, ...oc.filesMapBefore }),
+          afterReadFile: rd({ "src/c.ts": oc.consumerAfter, ...oc.filesMapAfter }),
+        });
+        assert.equal(
+          resolved.some((p) => p.importedFromFile !== undefined),
+          false,
+          `order/safety negative case '${oc.label}' MUST NOT emit a cross-file import replacement`,
+        );
+      }
+
+      // 3c. Referenced class methods and untracked class members (setters / computed methods) propagate taint in congruence.
+      const clsMethodBefore = `function bad(x: number): number { return x + 1; }
+class Helper {
+  step(x: number): number { return bad(x); }
+}
+class Sub extends Helper {
+  entry(m: Map<string, number>, k: string): number { return this.step(m.get(k) ?? 0); }
+}
+export function runHelper(m: Map<string, number>, k: string): number { return new Helper().step(m.get(k) ?? 0); }
+`;
+      const clsMethodAfter = `function bad(x: number): number { return x + 2; }
+class Helper {
+  step(x: number): number { return bad(x); }
+}
+class Sub extends Helper {
+  entry(m: Map<string, number>, k: string): number { return this.step(m.get(k) ?? 0); }
+}
+export function runHelper(m: Map<string, number>, k: string): number { return new Helper().step(m.get(k) ?? 0); }
+`;
+      const clsMethodCong = computeCongruentUnchangedCallers(
+        [{ file: "src/cls.ts", beforePath: "src/cls.ts", afterPath: "src/cls.ts", beforeText: clsMethodBefore, afterText: clsMethodAfter }],
+        [
+          { file: "src/cls.ts", name: "bad", displayName: "bad", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/cls.ts", name: "Helper__step", displayName: "Helper.step", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/cls.ts", name: "Sub__entry", displayName: "Sub.entry", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/cls.ts", name: "runHelper", displayName: "runHelper", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        uWork,
+      );
+      assert.ok(!clsMethodCong.has("src/cls.ts::runHelper"), "unchanged caller instantiating Helper MUST inherit taint from Helper.step");
+      assert.ok(!clsMethodCong.has("src/cls.ts::Sub__entry"), "unchanged subclass method MUST inherit taint from base class Helper.step");
+
+      const setterBefore = `function bad(x: number): number { return x + 1; }
+const KEY = Symbol("k");
+class Box {
+  v = 0;
+  set val(x: number) { this.v = bad(x); }
+  [KEY](x: number): number { return bad(x); }
+}
+export function useBox(m: Map<string, number>, k: string): number { const b = new Box(); b.val = m.get(k) ?? 0; return b.v; }
+`;
+      const setterAfter = `function bad(x: number): number { return x + 2; }
+const KEY = Symbol("k");
+class Box {
+  v = 0;
+  set val(x: number) { this.v = bad(x); }
+  [KEY](x: number): number { return bad(x); }
+}
+export function useBox(m: Map<string, number>, k: string): number { const b = new Box(); b.val = m.get(k) ?? 0; return b.v; }
+`;
+      const setterCong = computeCongruentUnchangedCallers(
+        [{ file: "src/box.ts", beforePath: "src/box.ts", afterPath: "src/box.ts", beforeText: setterBefore, afterText: setterAfter }],
+        [
+          { file: "src/box.ts", name: "bad", displayName: "bad", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/box.ts", name: "useBox", displayName: "useBox", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        uWork,
+      );
+      assert.ok(!setterCong.has("src/box.ts::useBox"), "unchanged caller using class with setter/computed method calling unproven bad() MUST NOT be congruent");
+
       // 4. Named barrel re-exporting unrelated symbol does NOT expose newly-added helper, while re-exporting the added helper (or `export *`) DOES.
       const barrelBase = `export function keep(n: number): number { return n + 1; }\n`;
       const barrelAfter = `export function keep(n: number): number { return n + 1; }\nexport function added(n: number): number { return n + 2; }\n`;
@@ -3680,6 +3871,37 @@ export function matchesFlags(
         afterReadFile: rd({ "src/u.ts": barrelAfter, "src/c.ts": consumerAfter, "src/index.ts": `export * from "./u";\n` }),
       });
       assert.ok(!covStar.has("src/u.ts::added"), "wildcard barrel `export *` MUST reject coverage");
+
+      // 4b. Named barrel re-exporting a pure added object-literal container (`const addedObj = { m: ... }`) MUST reject coverage
+      //     (while an unrelated named barrel still allows covering `added`), and added class declarations stay rejected too.
+      const objBarrelAfter = `export function keep(n: number): number { return n + 1; }\nexport function added(n: number): number { return n + 2; }\nexport const addedObj = { m: (n: number): number => n + 3 };\n`;
+      const objCovFiles = [
+        { status: "M", beforePath: "src/u.ts", afterPath: "src/u.ts", beforeText: barrelBase, afterText: objBarrelAfter },
+        { status: "M", beforePath: "src/c.ts", afterPath: "src/c.ts", beforeText: consumerBefore, afterText: consumerAfter },
+      ];
+      const objAddedPairs = extractChangedCallables(objCovFiles[0]).filter((p) => p.changeKind === "added");
+      const covObjUnexposed = computeCrossFileCoveredAddedCallables(objCovFiles, objAddedPairs, outcomes, uWork, {
+        repoTsFiles: ["src/u.ts", "src/c.ts", "src/index.ts"],
+        afterReadFile: rd({ "src/u.ts": objBarrelAfter, "src/c.ts": consumerAfter, "src/index.ts": `export { keep } from "./u";\n` }),
+      });
+      assert.ok(covObjUnexposed.has("src/u.ts::added"), "control: unrelated named barrel should allow covering `added` with unexposed addedObj");
+      const covObjExposed = computeCrossFileCoveredAddedCallables(objCovFiles, objAddedPairs, outcomes, uWork, {
+        repoTsFiles: ["src/u.ts", "src/c.ts", "src/index.ts"],
+        afterReadFile: rd({ "src/u.ts": objBarrelAfter, "src/c.ts": consumerAfter, "src/index.ts": `export { addedObj } from "./u";\n` }),
+      });
+      assert.equal(covObjExposed.size, 0, "named barrel re-exporting addedObj MUST reject coverage");
+
+      const clsBarrelAfter = `export function keep(n: number): number { return n + 1; }\nexport function added(n: number): number { return n + 2; }\nexport class AddedCls { m(n: number): number { return n + 3; } }\n`;
+      const clsCovFiles = [
+        { status: "M", beforePath: "src/u.ts", afterPath: "src/u.ts", beforeText: barrelBase, afterText: clsBarrelAfter },
+        { status: "M", beforePath: "src/c.ts", afterPath: "src/c.ts", beforeText: consumerBefore, afterText: consumerAfter },
+      ];
+      const clsAddedPairs = extractChangedCallables(clsCovFiles[0]).filter((p) => p.changeKind === "added");
+      const covClsExposed = computeCrossFileCoveredAddedCallables(clsCovFiles, clsAddedPairs, outcomes, uWork, {
+        repoTsFiles: ["src/u.ts", "src/c.ts", "src/index.ts"],
+        afterReadFile: rd({ "src/u.ts": clsBarrelAfter, "src/c.ts": consumerAfter, "src/index.ts": `export { AddedCls } from "./u";\n` }),
+      });
+      assert.equal(covClsExposed.size, 0, "named barrel re-exporting AddedCls MUST reject coverage");
     } finally {
       rmSync(uWork, { recursive: true, force: true });
     }
