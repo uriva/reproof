@@ -123,6 +123,15 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
   if (t === "Unit") return [undefined];
   if (t === "TsErr") return [undefined, null, false, 0, "", 1, "err", new Error("boom")];
   if (t === "TsError") return [new Error("boom"), new RangeError("out of range")];
+  if (t === "TsRegExpMatch") {
+    const mk = (arr: string[], index: number, input: string): RegExpMatchArray => {
+      const m = [...arr] as RegExpMatchArray;
+      m.index = index;
+      m.input = input;
+      return m;
+    };
+    return [mk([""], 0, ""), mk(["a", "b"], 0, "ab")];
+  }
   if (typeof t !== "string" && t.kind === "fun") {
     // Sample functions for refutation search (only reached when a proof fails).
     const isThrowingCod = isExceptType(t.cod);
@@ -172,6 +181,9 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
     const base = allowUndefined ? [undefined, null] : [null];
     return [...base, ...domainFor(t.elem, allowUndefined).slice(0, 5)];
   }
+  if (t.kind === "nullish") {
+    return [undefined, null, ...domainFor(t.elem, allowUndefined).slice(0, 5)];
+  }
   if (t.kind === "async") {
     return domainFor(t.elem, allowUndefined).slice(0, 5);
   }
@@ -206,6 +218,13 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
           out.push({ [t.tagField]: tagVal, ...rec });
         }
       }
+    }
+    return out;
+  }
+  if (t.kind === "typeofUnion") {
+    const out: unknown[] = [];
+    for (const b of t.branches) {
+      out.push(...domainFor(b.type, allowUndefined).slice(0, 4));
     }
     return out;
   }
