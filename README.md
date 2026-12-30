@@ -2,7 +2,7 @@
 
 **Don't trust the commit message. Re-prove it.**
 
-`reproof` checks whether a TypeScript commit is a *pure refactor* — functionality unchanged — by translating a pure TypeScript subset to [Lean](https://lean-lang.org) and letting the Lean kernel verify that the old and new versions compute the same thing for **all** inputs:
+`reproof` checks whether a TypeScript or Python commit is a *pure refactor* — functionality unchanged — by translating a pure subset to [Lean](https://lean-lang.org) and letting the Lean kernel verify that the old and new versions compute the same thing for **all** inputs:
 
 ```lean
 theorem old_combine_equiv_new_combine :
@@ -49,7 +49,20 @@ Run the whole example suite (32 cases, ~60 s):
 
 ```bash
 npm run test:examples
+npm run test:python
 ```
+
+### Python support
+
+`reproof` shares the same Lean 4.36 prelude, proof search, and `reproof diff` audit pipeline across TypeScript (`.ts`/`.tsx`) and Python (`.py`) via `translator/src/frontend.ts` + `translator/src/frontends/python/`:
+
+```bash
+npm run prove -- before.py after.py --entry double_positives
+npm run prove -- diff main..HEAD --markdown
+npm run prove -- fuzz before.py after.py --entry double_positives
+```
+
+Typed Python functions (`int`, `bool`, `str`, `list[T]`, `tuple[...]`, `T | None`, `dict[K, V]`, `set[T]`, `Callable`, comprehensions, `any`/`all`/`sum`, `for` loops, `if`/`elif`/`else`, `Option` narrowing, `raise`) translate directly to `TranslatedUnit` and reuse all kernel-checked loop/list/string/option lemmas in `proof.ts`. Annotation- and docstring-only edits are proved via Python AST erasure, and semantic bugs are caught by `python3` differential fuzzing.
 
 ## How it works
 
