@@ -14,6 +14,7 @@
     "test:policy": "node scripts/run-policy-checks.mjs",
     "test:fuzz": "node scripts/run-fuzz-checks.mjs",
     "test:diff": "node scripts/run-diff-checks.mjs",
+    "test:python": "node scripts/run-python-checks.mjs",
     "typecheck": "tsc --noEmit -p translator/tsconfig.json"
   },
   "engines": {

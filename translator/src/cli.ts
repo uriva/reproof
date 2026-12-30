@@ -16,14 +16,18 @@ import { join, resolve } from "node:path";
 import { checkMain } from "./check.js";
 import { formatValue } from "./counterexample.js";
 import { diffMain } from "./diff.js";
+import { isPythonPath } from "./frontend.js";
+import { erasedPyAstEqual } from "./frontends/python/py-ast.js";
+import { fuzzPythonSourcePair } from "./frontends/python/py-fuzz.js";
+import { listPythonTopLevelFunctions } from "./frontends/python/py-translate.js";
 import { fuzzPair } from "./fuzz.js";
 import { erasedJsTokensEqual, findLeanCwd, provePair } from "./prove.js";
 import { listTopLevelFunctions } from "./translate.js";
 
 const PROVE_USAGE =
-  "usage: reproof BEFORE.ts AFTER.ts --entry <fnName> [--out PATH] [--timeout SECONDS] [--no-counterexample] [--bound PARAM=LO..HI]\n" +
+  "usage: reproof BEFORE.(ts|py) AFTER.(ts|py) --entry <fnName> [--out PATH] [--timeout SECONDS] [--no-counterexample] [--bound PARAM=LO..HI]\n" +
   "       reproof diff [RANGE] [--base <ref>] [--head <ref>] [--json|--markdown] [--strict] [--timeout SECONDS]\n" +
-  "       reproof fuzz BEFORE.ts AFTER.ts --entry <fnName> [--timeout-ms MS]\n" +
+  "       reproof fuzz BEFORE.(ts|py) AFTER.(ts|py) --entry <fnName> [--timeout-ms MS]\n" +
   "       reproof check [--config reproof.config.json] --base <git-ref> --author <login-or-email> [--timeout SECONDS]";
 
 export function proveMain(argv: string[]): number {
@@ -62,14 +66,16 @@ export function proveMain(argv: string[]): number {
   const [before, after] = positional as [string, string];
   const beforeText = readFileSync(before, "utf8");
   const afterText = readFileSync(after, "utf8");
+  const isPy = isPythonPath(before) || isPythonPath(after);
 
   if (!entry) {
-    const beforeNames = listTopLevelFunctions(beforeText, before);
-    const afterNames = new Set(listTopLevelFunctions(afterText, after));
+    const beforeNames = isPy ? listPythonTopLevelFunctions(beforeText) : listTopLevelFunctions(beforeText, before);
+    const afterNames = new Set(isPy ? listPythonTopLevelFunctions(afterText) : listTopLevelFunctions(afterText, after));
     const common = beforeNames.filter((n) => afterNames.has(n));
     if (common.length === 1) entry = common[0]!;
-    else if (erasedJsTokensEqual(beforeText, afterText, before, after)) entry = "__type_erasure__";
-    else {
+    else if (isPy ? erasedPyAstEqual(beforeText, afterText) : erasedJsTokensEqual(beforeText, afterText, before, after)) {
+      entry = "__type_erasure__";
+    } else {
       console.error(`--entry is required (could not infer a unique common function; common: ${common.join(", ") || "none"})`);
       return 1;
     }
@@ -147,9 +153,12 @@ async function fuzzMain(argv: string[]): Promise<number> {
     return 1;
   }
   const [before, after] = positional as [string, string];
+  const isPy = isPythonPath(before) || isPythonPath(after);
   if (!entry) {
-    const beforeNames = listTopLevelFunctions(readFileSync(before, "utf8"), before);
-    const afterNames = new Set(listTopLevelFunctions(readFileSync(after, "utf8"), after));
+    const beforeText = readFileSync(before, "utf8");
+    const afterText = readFileSync(after, "utf8");
+    const beforeNames = isPy ? listPythonTopLevelFunctions(beforeText) : listTopLevelFunctions(beforeText, before);
+    const afterNames = new Set(isPy ? listPythonTopLevelFunctions(afterText) : listTopLevelFunctions(afterText, after));
     const common = beforeNames.filter((n) => afterNames.has(n));
     if (common.length === 1) entry = common[0]!;
     else {
@@ -157,20 +166,23 @@ async function fuzzMain(argv: string[]): Promise<number> {
       return 1;
     }
   }
-  const res = await fuzzPair(before, after, entry, timeoutMs);
+  const res = isPy
+    ? await fuzzPythonSourcePair(readFileSync(before, "utf8"), readFileSync(after, "utf8"), entry, Math.max(1500, timeoutMs))
+    : await fuzzPair(before, after, entry, timeoutMs);
+  const langName = isPy ? "Python" : "JS";
   if (res.error) {
     console.error(`✗ fuzz error: ${res.error}`);
     return 1;
   }
   if (!res.ok && res.discrepancy) {
     const d = res.discrepancy;
-    console.log(`\n✗ JS differential discrepancy found after ${d.tried} probe(s):`);
+    console.log(`\n✗ ${langName} differential discrepancy found after ${d.tried} probe(s):`);
     console.log(`  ${d.label}`);
     console.log(`  before: ${d.before}`);
     console.log(`  after:  ${d.after}`);
     return 2;
   }
-  console.log(`\n✓ JS differential fuzz passed (${res.tried} adversarial probes, no discrepancies).`);
+  console.log(`\n✓ ${langName} differential fuzz passed (${res.tried} adversarial probes, no discrepancies).`);
   return 0;
 }
 

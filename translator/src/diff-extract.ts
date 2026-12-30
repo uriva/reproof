@@ -173,15 +173,14 @@ export function createGitFileReader(cwd: string, ref: string): (absPath: string)
 function isTargetTsFile(path: string): boolean {
   const lower = path.toLowerCase();
   if (lower.endsWith(".d.ts") || lower.endsWith(".d.mts") || lower.endsWith(".d.cts")) return false;
-  return lower.endsWith(".ts") || lower.endsWith(".tsx");
+  return lower.endsWith(".ts") || lower.endsWith(".tsx") || lower.endsWith(".py");
 }
 
 /** Conservative test-file recognition: matches ONLY explicit `__tests__` / `__mocks__` /
  *  `__fixtures__` directory segments OR filenames with an explicit `.test.`, `.tests.`,
  *  `.spec.`, `.specs.`, `-test.`, `-tests.`, `_test.`, `_tests.`, `-spec.`, `-specs.`,
- *  `_spec.`, or `_specs.` suffix right before the TS/JS extension. Never matches production
- *  directories like `src/test-runner/` or `src/testing/`, or production files like
- *  `src/testUtils.ts`, `src/test-utils.ts`, `src/test.ts`, or `src/latest.ts`. */
+ *  `_spec.`, or `_specs.` suffix right before the TS/JS extension, or standard Python test
+ *  filenames (`test_*.py`, `*_test.py`, `conftest.py`). */
 export function isTestFilePath(filePath: string): boolean {
   const norm = filePath.replace(/\\/g, "/");
   const segs = norm.split("/").filter((s) => s.length > 0);
@@ -189,6 +188,10 @@ export function isTestFilePath(filePath: string): boolean {
   const base = segs[segs.length - 1]!;
   for (let i = 0; i < segs.length - 1; i++) {
     if (/^(?:__tests__|__mocks__|__fixtures__)$/i.test(segs[i]!)) return true;
+  }
+  if (/\.py$/i.test(base)) {
+    if (/^(?:test_.+|.+_test|conftest)\.py$/i.test(base)) return true;
+    return segs.slice(0, -1).some((s) => /^(?:tests?|__tests__)$/i.test(s));
   }
   return /^.+[._-](?:test|tests|spec|specs)\.[cm]?[jt]sx?$/i.test(base);
 }

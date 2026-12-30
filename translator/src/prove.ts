@@ -8,6 +8,10 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { findCounterexample, type Counterexample } from "./counterexample.js";
 import { checkUntypedCallers, formatUntypedCallerRefutation } from "./export-check.js";
+import { isPythonPath } from "./frontend.js";
+import { erasedPyAstEqual } from "./frontends/python/py-ast.js";
+import { fuzzPythonSourcePairSync } from "./frontends/python/py-fuzz.js";
+import { pythonSourceHasRaise, translatePythonSource } from "./frontends/python/py-translate.js";
 import { buildLeanFile, proofCandidates, runLean, type ParamBound } from "./proof.js";
 import type { VirtualFileReader } from "./resolve-types.js";
 import { TranslateError, leanTypeCode, sameLeanType, sourceHasTryOrThrow, translateSource, type LeanType, type TranslatedUnit } from "./translate.js";
@@ -751,7 +755,9 @@ export function provePair(
   entry: string,
   opts: ProveOptions,
 ): ProveResult {
-  if (!opts.skipExportCheck) {
+  const isPython = isPythonPath(beforeName) || isPythonPath(afterName);
+
+  if (!isPython && !opts.skipExportCheck) {
     const untypedHits = checkUntypedCallers(beforeText, afterText, beforeName, afterName);
     if (untypedHits.length > 0) {
       return {
@@ -762,38 +768,75 @@ export function provePair(
   }
 
   const afterEntry = opts.afterEntry ?? entry;
-  const beforeDir = dirname(resolve(beforeName));
-  const afterDir = dirname(resolve(afterName));
-  const beforeResolveDirs = opts.skipExportCheck ? [beforeDir] : [beforeDir, afterDir];
-  const afterResolveDirs = opts.skipExportCheck ? [afterDir] : [afterDir, beforeDir];
-  const enableExceptions =
-    sourceHasTryOrThrow(beforeText, beforeName, entry, beforeResolveDirs, opts.beforeReadFile) ||
-    sourceHasTryOrThrow(afterText, afterName, afterEntry, afterResolveDirs, opts.afterReadFile);
-  const beforeTranslateOpts = {
-    ...(enableExceptions ? { enableExceptions: true } : {}),
-    ...(opts.beforeReadFile ? { readFile: opts.beforeReadFile } : {}),
-  };
-  const afterTranslateOpts = {
-    ...(enableExceptions ? { enableExceptions: true } : {}),
-    ...(opts.afterReadFile ? { readFile: opts.afterReadFile } : {}),
-  };
   let oldUnit: TranslatedUnit | undefined;
   let newUnit: TranslatedUnit | undefined;
   let beforeTranslateError: string | undefined;
   let afterTranslateError: string | undefined;
-  try {
-    oldUnit = translateSource(beforeText, beforeName, "old_", entry, beforeResolveDirs, beforeTranslateOpts);
-  } catch (e) {
-    if (e instanceof TranslateError) beforeTranslateError = e.message;
-    else throw e;
-  }
-  try {
-    newUnit = translateSource(afterText, afterName, "new_", afterEntry, afterResolveDirs, afterTranslateOpts);
-  } catch (e) {
-    if (e instanceof TranslateError) afterTranslateError = e.message;
-    else throw e;
+
+  if (isPython) {
+    const enableExceptions =
+      pythonSourceHasRaise(beforeText, entry) || pythonSourceHasRaise(afterText, afterEntry);
+    try {
+      oldUnit = translatePythonSource(beforeText, beforeName, "old_", entry, { enableExceptions });
+    } catch (e) {
+      if (e instanceof TranslateError) beforeTranslateError = e.message;
+      else throw e;
+    }
+    try {
+      newUnit = translatePythonSource(afterText, afterName, "new_", afterEntry, { enableExceptions });
+    } catch (e) {
+      if (e instanceof TranslateError) afterTranslateError = e.message;
+      else throw e;
+    }
+  } else {
+    const beforeDir = dirname(resolve(beforeName));
+    const afterDir = dirname(resolve(afterName));
+    const beforeResolveDirs = opts.skipExportCheck ? [beforeDir] : [beforeDir, afterDir];
+    const afterResolveDirs = opts.skipExportCheck ? [afterDir] : [afterDir, beforeDir];
+    const enableExceptions =
+      sourceHasTryOrThrow(beforeText, beforeName, entry, beforeResolveDirs, opts.beforeReadFile) ||
+      sourceHasTryOrThrow(afterText, afterName, afterEntry, afterResolveDirs, opts.afterReadFile);
+    const beforeTranslateOpts = {
+      ...(enableExceptions ? { enableExceptions: true } : {}),
+      ...(opts.beforeReadFile ? { readFile: opts.beforeReadFile } : {}),
+    };
+    const afterTranslateOpts = {
+      ...(enableExceptions ? { enableExceptions: true } : {}),
+      ...(opts.afterReadFile ? { readFile: opts.afterReadFile } : {}),
+    };
+    try {
+      oldUnit = translateSource(beforeText, beforeName, "old_", entry, beforeResolveDirs, beforeTranslateOpts);
+    } catch (e) {
+      if (e instanceof TranslateError) beforeTranslateError = e.message;
+      else throw e;
+    }
+    try {
+      newUnit = translateSource(afterText, afterName, "new_", afterEntry, afterResolveDirs, afterTranslateOpts);
+    } catch (e) {
+      if (e instanceof TranslateError) afterTranslateError = e.message;
+      else throw e;
+    }
   }
   if (!oldUnit || !newUnit) {
+    if (isPython) {
+      if (opts.allowTypeErasure !== false && afterEntry === entry && erasedPyAstEqual(beforeText, afterText)) {
+        return {
+          verdict: "proven",
+          proofMethod: "type-erasure",
+          detail: "type-erasure: identical Python AST after stripping type annotations and docstrings",
+          proofBody: "type-erasure (identical Python AST)",
+          axioms: [],
+          customAxioms: [],
+        };
+      }
+      const detail = beforeTranslateError ?? afterTranslateError ?? "Python translation failed";
+      return {
+        verdict: "unsupported",
+        detail,
+        beforeTranslateError,
+        afterTranslateError,
+      };
+    }
     if (opts.allowTypeErasure !== false && afterEntry === entry && erasedJsTokensEqual(beforeText, afterText, beforeName, afterName)) {
       return {
         verdict: "proven",
@@ -894,6 +937,22 @@ export function provePair(
   }
 
   const candidates = proofCandidates(oldUnit, newUnit, bounds);
+
+  // Fast pre-Lean refutation for unbounded Python functions (~40ms vs trying ~20 doomed Lean tactics).
+  if (isPython && opts.counterexample && bounds.length === 0) {
+    const pyFuzz = fuzzPythonSourcePairSync(beforeText, afterText, entry, 1500, afterEntry);
+    if (!pyFuzz.ok && pyFuzz.discrepancy) {
+      const d = pyFuzz.discrepancy;
+      return {
+        verdict: "refuted",
+        detail: `counterexample found: ${d.label}: before = ${d.before}, after = ${d.after}`,
+        totalAttempts: candidates.length,
+        oldUnit,
+        newUnit,
+      };
+    }
+  }
+
   opts.onStart?.({ totalAttempts: candidates.length, oldLeanName: o.leanName, newLeanName: n.leanName });
 
   const tmpDir = opts.outFile ? undefined : mkdtempSync(join(tmpdir(), "reproof-"));
@@ -924,22 +983,36 @@ export function provePair(
   }
 
   if (opts.counterexample) {
-    try {
-      const cx = findCounterexample(
-        beforeText, afterText, beforeName, afterName,
-        oldUnit.functions.map((f) => f.tsName),
-        newUnit.functions.map((f) => f.tsName),
-        entry, o.params, undefined,
-        o.params.map((p) => opts.bounds?.[p.tsName]),
-        afterEntry,
-        opts.beforeReadFile,
-        opts.afterReadFile,
-      );
-      if (cx) {
-        return { verdict: "refuted", detail: "counterexample found", counterexample: cx, totalAttempts: candidates.length, oldUnit, newUnit };
+    if (isPython) {
+      const pyFuzz = fuzzPythonSourcePairSync(beforeText, afterText, entry, 1500, afterEntry);
+      if (!pyFuzz.ok && pyFuzz.discrepancy) {
+        const d = pyFuzz.discrepancy;
+        return {
+          verdict: "refuted",
+          detail: `counterexample found: ${d.label}: before = ${d.before}, after = ${d.after}`,
+          totalAttempts: candidates.length,
+          oldUnit,
+          newUnit,
+        };
       }
-    } catch {
-      // Evaluation failed (e.g. the JS throws): fall through to inconclusive.
+    } else {
+      try {
+        const cx = findCounterexample(
+          beforeText, afterText, beforeName, afterName,
+          oldUnit.functions.map((f) => f.tsName),
+          newUnit.functions.map((f) => f.tsName),
+          entry, o.params, undefined,
+          o.params.map((p) => opts.bounds?.[p.tsName]),
+          afterEntry,
+          opts.beforeReadFile,
+          opts.afterReadFile,
+        );
+        if (cx) {
+          return { verdict: "refuted", detail: "counterexample found", counterexample: cx, totalAttempts: candidates.length, oldUnit, newUnit };
+        }
+      } catch {
+        // Evaluation failed (e.g. the JS throws): fall through to inconclusive.
+      }
     }
   }
   return {

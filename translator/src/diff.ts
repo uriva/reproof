@@ -33,6 +33,9 @@ import {
   resolveDiffSpec,
   type ChangedCallablePair,
 } from "./diff-extract.js";
+import { isPythonPath } from "./frontend.js";
+import { extractPythonChangedCallables } from "./frontends/python/py-diff-extract.js";
+import { fuzzPythonSourcePair } from "./frontends/python/py-fuzz.js";
 import { fuzzSourcePair, type FuzzResult, type VirtualFileReader } from "./fuzz.js";
 import { findLeanCwd, provePair } from "./prove.js";
 
@@ -158,15 +161,20 @@ export async function auditChangedPair(
     };
   }
 
+  const isPy = isPythonPath(pair.file) || isPythonPath(pair.beforeFile) || isPythonPath(pair.afterFile);
+  const fuzzLabel = isPy ? "Python" : "JS";
+
   if (pair.changeKind === "top-level") {
-    const reasons = collectUnverifiedDiagnostics(
-      pair.beforeText,
-      pair.afterText,
-      pair.beforeFile,
-      pair.afterFile,
-      "<module-top-level>",
-      "<module-top-level>",
-    );
+    const reasons: UnverifiedReason[] = isPy
+      ? []
+      : collectUnverifiedDiagnostics(
+          pair.beforeText,
+          pair.afterText,
+          pair.beforeFile,
+          pair.afterFile,
+          "<module-top-level>",
+          "<module-top-level>",
+        );
     reasons.unshift({
       side: "both",
       category: "effect",
@@ -254,25 +262,27 @@ export async function auditChangedPair(
     };
   }
 
-  // Run JS differential fuzzing (both to confirm Lean-proven functions against JS runtime
+  // Run differential fuzzing (both to confirm Lean-proven functions against runtime
   // edge cases and to catch semantic regressions outside the Lean subset).
   let fuzzRes: FuzzResult | undefined;
   let fuzzInfo: FuzzAuditInfo = { status: "skipped", tried: 0 };
   if (!opts.noFuzz) {
-    fuzzRes = await fuzzSourcePair(
-      beforeText,
-      afterText,
-      beforeAbs,
-      afterAbs,
-      beforeName,
-      opts.fuzzTimeoutMs,
-      afterName,
-      undefined,
-      {
-        beforeReadFile: opts.beforeReadFile,
-        afterReadFile: opts.afterReadFile,
-      },
-    );
+    fuzzRes = isPy
+      ? await fuzzPythonSourcePair(beforeText, afterText, beforeName, Math.max(1500, opts.fuzzTimeoutMs), afterName)
+      : await fuzzSourcePair(
+          beforeText,
+          afterText,
+          beforeAbs,
+          afterAbs,
+          beforeName,
+          opts.fuzzTimeoutMs,
+          afterName,
+          undefined,
+          {
+            beforeReadFile: opts.beforeReadFile,
+            afterReadFile: opts.afterReadFile,
+          },
+        );
     if (fuzzRes.discrepancy) {
       const d = fuzzRes.discrepancy;
       fuzzInfo = {
@@ -297,7 +307,7 @@ export async function auditChangedPair(
         fuzz: fuzzInfo,
         counterexample: cxInfo,
         reasons: [],
-        summary: `JS differential counterexample after ${d.tried} probe(s): ${cxInfo.summary}`,
+        summary: `${fuzzLabel} differential counterexample after ${d.tried} probe(s): ${cxInfo.summary}`,
       };
     } else if (fuzzRes.error) {
       fuzzInfo = { status: "error", tried: fuzzRes.tried, detail: fuzzRes.error };
@@ -316,7 +326,7 @@ export async function auditChangedPair(
         : `Lean proof (0 custom axioms; ${proveResult.proofBody ?? "verified"})`;
       const fuzzDesc =
         fuzzInfo.status === "passed"
-          ? ` + JS fuzz clean (${fuzzInfo.tried} probes)`
+          ? ` + ${fuzzLabel} fuzz clean (${fuzzInfo.tried} probes)`
           : fuzzInfo.status === "skipped"
             ? " (fuzz skipped)"
             : "";
@@ -370,25 +380,44 @@ export async function auditChangedPair(
     };
   }
 
-  // Unsupported or inconclusive (and JS differential fuzz did not find a counterexample):
+  // Unsupported or inconclusive (and differential fuzz did not find a counterexample):
   // collect ALL itemized blockers across both versions.
-  const reasons = collectUnverifiedDiagnostics(
-    beforeText,
-    afterText,
-    pair.beforeFile,
-    pair.afterFile,
-    beforeName,
-    afterName,
-    {
-      beforeTranslateError: proveResult.beforeTranslateError,
-      afterTranslateError: proveResult.afterTranslateError,
-      proofNote:
-        proveResult.verdict === "inconclusive"
-          ? `Lean tactics could not close equivalence goal within ${proveResult.totalAttempts ?? 0} attempt(s) (no counterexample in bounded search)`
-          : undefined,
-      fuzzError: fuzzInfo.status === "error" ? fuzzInfo.detail : undefined,
-    },
-  );
+  const reasons: UnverifiedReason[] = isPy
+    ? [
+        ...(proveResult.beforeTranslateError
+          ? [{ side: "before" as const, category: "syntax" as const, construct: "Python subset", message: proveResult.beforeTranslateError }]
+          : []),
+        ...(proveResult.afterTranslateError && proveResult.afterTranslateError !== proveResult.beforeTranslateError
+          ? [{ side: "after" as const, category: "syntax" as const, construct: "Python subset", message: proveResult.afterTranslateError }]
+          : []),
+        ...(proveResult.verdict === "inconclusive"
+          ? [
+              {
+                side: "both" as const,
+                category: "proof-search" as const,
+                construct: "proof search",
+                message: `Lean tactics could not close equivalence goal within ${proveResult.totalAttempts ?? 0} attempt(s)`,
+              },
+            ]
+          : []),
+      ]
+    : collectUnverifiedDiagnostics(
+        beforeText,
+        afterText,
+        pair.beforeFile,
+        pair.afterFile,
+        beforeName,
+        afterName,
+        {
+          beforeTranslateError: proveResult.beforeTranslateError,
+          afterTranslateError: proveResult.afterTranslateError,
+          proofNote:
+            proveResult.verdict === "inconclusive"
+              ? `Lean tactics could not close equivalence goal within ${proveResult.totalAttempts ?? 0} attempt(s) (no counterexample in bounded search)`
+              : undefined,
+          fuzzError: fuzzInfo.status === "error" ? fuzzInfo.detail : undefined,
+        },
+      );
   if (reasons.length === 0) {
     reasons.push({
       side: "both",
@@ -398,7 +427,7 @@ export async function auditChangedPair(
     });
   }
 
-  const fuzzNote = fuzzInfo.status === "passed" ? ` (JS fuzz: ${fuzzInfo.tried} probes clean, not a proof)` : "";
+  const fuzzNote = fuzzInfo.status === "passed" ? ` (${fuzzLabel} fuzz: ${fuzzInfo.tried} probes clean, not a proof)` : "";
   return {
     file: pair.file,
     name,
@@ -444,17 +473,31 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
 
   const rawNonAddedPairs: ChangedCallablePair[] = [];
   const addedPairs: ChangedCallablePair[] = [];
-  for (const file of changedFiles) {
+  const tsChangedFiles = changedFiles.filter((f) => !isPythonPath(f.afterPath || f.beforePath));
+  const pyChangedFiles = changedFiles.filter((f) => isPythonPath(f.afterPath || f.beforePath));
+  for (const file of tsChangedFiles) {
     const pairs = extractChangedCallables(file);
     for (const pair of pairs) {
       if (pair.changeKind === "added") addedPairs.push(pair);
       else rawNonAddedPairs.push(pair);
     }
   }
-  const nonAddedPairs = resolveCrossFileImportReplacements(changedFiles, rawNonAddedPairs, spec.cwd, {
-    beforeReadFile: pairOpts.beforeReadFile,
-    afterReadFile: pairOpts.afterReadFile,
-  });
+  for (const file of pyChangedFiles) {
+    const pairs = extractPythonChangedCallables(file);
+    for (const pair of pairs) {
+      if (pair.changeKind === "added") addedPairs.push(pair);
+      else rawNonAddedPairs.push(pair);
+    }
+  }
+  const tsNonAdded = rawNonAddedPairs.filter((p) => !isPythonPath(p.file));
+  const pyNonAdded = rawNonAddedPairs.filter((p) => isPythonPath(p.file));
+  const nonAddedPairs = [
+    ...resolveCrossFileImportReplacements(tsChangedFiles, tsNonAdded, spec.cwd, {
+      beforeReadFile: pairOpts.beforeReadFile,
+      afterReadFile: pairOpts.afterReadFile,
+    }),
+    ...pyNonAdded,
+  ];
 
   const entries: DiffFunctionReport[] = [];
   const importedFromByIdx: Array<string | undefined> = [];
@@ -480,12 +523,15 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
 
   // Upgrade unchanged transitive callers whose directly-modified callees are all proven
   // equivalent (with zero changed imports/non-fn decls/shadowing in their reachable closure).
-  const congruentCallers = computeCongruentUnchangedCallers(
-    changedFiles,
-    toAuditedOutcomes(),
-    spec.cwd,
-    { beforeReadFile: pairOpts.beforeReadFile, afterReadFile: pairOpts.afterReadFile },
-  );
+  const congruentCallers =
+    tsChangedFiles.length > 0
+      ? computeCongruentUnchangedCallers(
+          tsChangedFiles,
+          toAuditedOutcomes(),
+          spec.cwd,
+          { beforeReadFile: pairOpts.beforeReadFile, afterReadFile: pairOpts.afterReadFile },
+        )
+      : new Map();
   for (const entry of entries) {
     const cong = congruentCallers.get(`${entry.file}::${entry.name}`);
     if (!cong) continue;
@@ -504,14 +550,17 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
   }
 
   if (addedPairs.length > 0) {
-    const repoTsFiles = getRepoTsFiles();
-    const coveredAdded = computeCrossFileCoveredAddedCallables(
-      changedFiles,
-      addedPairs,
-      toAuditedOutcomes(congruentCallers),
-      spec.cwd,
-      { afterReadFile: pairOpts.afterReadFile, repoTsFiles },
-    );
+    const tsAdded = addedPairs.filter((p) => !isPythonPath(p.afterFile));
+    const coveredAdded =
+      tsAdded.length > 0
+        ? computeCrossFileCoveredAddedCallables(
+            tsChangedFiles,
+            tsAdded,
+            toAuditedOutcomes(congruentCallers),
+            spec.cwd,
+            { afterReadFile: pairOpts.afterReadFile, repoTsFiles: getRepoTsFiles() },
+          )
+        : new Set<string>();
     for (const pair of addedPairs) {
       const key = `${pair.afterFile}::${pair.afterName ?? ""}`;
       if (coveredAdded.has(key)) continue;
@@ -566,7 +615,7 @@ export function formatDiffMarkdown(report: DiffAuditReport): string {
   lines.push("");
 
   if (report.entries.length === 0) {
-    lines.push("_No changed TypeScript functions or methods detected in this diff._");
+    lines.push("_No changed TypeScript or Python functions or methods detected in this diff._");
     return lines.join("\n");
   }
 
