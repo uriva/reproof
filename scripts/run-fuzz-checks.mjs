@@ -2431,6 +2431,84 @@ export function tierScore(t: SharedTier, f: LocalFlag): number {
     1,
     "constructor enforces invariants",
   );
+
+  // 64. Hoisted const RegExp literal table refactor matches inline if-ladder
+  check(
+    "regexp-table-refactor-equiv",
+    `export function detectKind(name: string, ext: string): string {
+      if (/^sig[_-]/i.test(name) || /\\.sig$/i.test(ext)) return "signal";
+      if (/\\.msk$/i.test(ext)) return "mask";
+      if (/^pst[_-]/i.test(name)) return "paste";
+      return "other";
+    }`,
+    `const RULES: readonly (readonly [string, RegExp | null, RegExp | null])[] = [
+      ["signal", /^sig[_-]/i, /\\.sig$/i],
+      ["mask", null, /\\.msk$/i],
+      ["paste", /^pst[_-]/i, null],
+    ];
+    export function detectKind(name: string, ext: string): string {
+      for (const [kind, nameRe, extRe] of RULES) {
+        if (nameRe?.test(name) || extRe?.test(ext)) return kind;
+      }
+      return "other";
+    }`,
+    "detectKind",
+    0,
+  );
+
+  // 65. Changed regex pattern in hoisted const table caught by fuzzing
+  check(
+    "regexp-table-pattern-change-caught",
+    `const RULES = [
+      { kind: "startsA", re: /^a/ },
+      { kind: "digit", re: /\\d/ },
+    ];
+    export function detect(s: string): string {
+      for (const r of RULES) {
+        if (r.re.test(s)) return r.kind;
+      }
+      return "other";
+    }`,
+    `const RULES = [
+      { kind: "startsA", re: /^a$/ },
+      { kind: "digit", re: /\\d/ },
+    ];
+    export function detect(s: string): string {
+      for (const r of RULES) {
+        if (r.re.test(s)) return r.kind;
+      }
+      return "other";
+    }`,
+    "detect",
+    2,
+  );
+
+  // 66. Swapped rule order in hoisted const RegExp table caught by fuzzing
+  check(
+    "regexp-table-order-swap-caught",
+    `const RULES: readonly (readonly [string, RegExp])[] = [
+      ["hasA", /a/],
+      ["hasB", /b/],
+    ];
+    export function detect(s: string): string {
+      for (const [k, re] of RULES) {
+        if (re.test(s)) return k;
+      }
+      return "other";
+    }`,
+    `const RULES: readonly (readonly [string, RegExp])[] = [
+      ["hasB", /b/],
+      ["hasA", /a/],
+    ];
+    export function detect(s: string): string {
+      for (const [k, re] of RULES) {
+        if (re.test(s)) return k;
+      }
+      return "other";
+    }`,
+    "detect",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

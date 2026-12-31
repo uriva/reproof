@@ -309,6 +309,15 @@ const cases = [
   { dir: "256-nested-tuple-swap-refute", entry: "packPair", expect: 2 },
   { dir: "257-nested-tuple-vs-flat-tuple-refute", entry: "packTriple", expect: 2 },
   { dir: "258-nested-tuple-oob-index-reject", entry: "readThird", expect: 1 },
+  { dir: "259-regexp-tuple-table-for-of-equiv", entry: "detectChannel", expect: 0 },
+  { dir: "260-regexp-nullable-tuple-table-optchain-equiv", entry: "detectCategory", expect: 0 },
+  { dir: "261-regexp-optional-tuple-elem-equiv", entry: "classifyTag", expect: 0 },
+  { dir: "262-regexp-object-table-find-and-for-of-equiv", entry: "matchAsset", expect: 0 },
+  { dir: "263-regexp-object-table-optional-field-truthy-equiv", entry: "classifyRoute", expect: 0 },
+  { dir: "264-regexp-table-order-swap-refute", entry: "detectToken", expect: 2 },
+  { dir: "265-regexp-table-pattern-change-reject", entry: "detectPrefix", expect: 1 },
+  { dir: "266-regexp-table-stateful-flag-reject", entry: "detectDigit", expect: 1 },
+  { dir: "267-regexp-table-stateful-sticky-reject", entry: "detectWord", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

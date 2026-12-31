@@ -593,7 +593,72 @@ export function translateSource(
   const fnLikes = new Map<string, FnLike>();
   const globalDeclMap = new Map<string, GlobalDeclInfo>();
   const globalDeclOrder: string[] = [];
-  const globals = new Map<string, { type: LeanType; staticMap?: StaticMapInfo; staticRecord?: StaticRecordInfo }>();
+  const globals = new Map<
+    string,
+    { type: LeanType; staticMap?: StaticMapInfo; staticRecord?: StaticRecordInfo; abstractParams?: ParamMeta[] }
+  >();
+  let inConstTableInit = false;
+  const mapOpaqueRegExpToStateless = (t: LeanType): LeanType => {
+    if (typeof t === "string") return t;
+    switch (t.kind) {
+      case "opaque":
+        return t.name === "RegExp" ? "TsStatelessRegex" : t;
+      case "list":
+        return listType(mapOpaqueRegExpToStateless(t.elem));
+      case "option":
+        return optionType(mapOpaqueRegExpToStateless(t.elem));
+      case "nullish":
+        return nullishType(mapOpaqueRegExpToStateless(t.elem));
+      case "prod":
+        return { kind: "prod", fst: mapOpaqueRegExpToStateless(t.fst), snd: mapOpaqueRegExpToStateless(t.snd), ...(t.arity !== undefined ? { arity: t.arity } : {}) };
+      case "record":
+        return recordType(t.fields.map((f) => ({ name: f.name, type: mapOpaqueRegExpToStateless(f.type) })));
+      case "taggedUnion":
+        return taggedUnionType(
+          t.tagField,
+          t.tagType,
+          t.branches.map((b) => ({
+            ...b,
+            payload: recordType(b.payload.fields.map((f) => ({ name: f.name, type: mapOpaqueRegExpToStateless(f.type) }))),
+          })),
+        );
+      case "typeofUnion":
+        return typeofUnionType(t.branches.map((b) => ({ tag: b.tag, type: mapOpaqueRegExpToStateless(b.type) })));
+      case "fun":
+        return funType(mapOpaqueRegExpToStateless(t.dom), mapOpaqueRegExpToStateless(t.cod));
+      default:
+        return t;
+    }
+  };
+  const typeContainsStatelessRegex = (t: LeanType): boolean => {
+    if (t === "TsStatelessRegex") return true;
+    if (typeof t === "string") return false;
+    switch (t.kind) {
+      case "list":
+      case "jsSet":
+      case "option":
+      case "nullish":
+      case "async":
+      case "except":
+        return typeContainsStatelessRegex(t.elem);
+      case "prod":
+        return typeContainsStatelessRegex(t.fst) || typeContainsStatelessRegex(t.snd);
+      case "fun":
+        return typeContainsStatelessRegex(t.dom) || typeContainsStatelessRegex(t.cod);
+      case "record":
+        return t.fields.some((f) => typeContainsStatelessRegex(f.type));
+      case "taggedUnion":
+        return t.branches.some((b) => typeContainsStatelessRegex(b.payload));
+      case "typeofUnion":
+        return t.branches.some((b) => typeContainsStatelessRegex(b.type));
+      case "outcome":
+        return typeContainsStatelessRegex(t.state) || typeContainsStatelessRegex(t.ret);
+      case "tryExcept":
+        return typeContainsStatelessRegex(t.state) || typeContainsStatelessRegex(t.ok);
+      default:
+        return false;
+    }
+  };
   const globalJsMaps = new Map<string, JsMapInfo>();
   const protoFreeGlobals = new Set<string>();
   const loadedModules = new Map<string, LoadedModule>();
@@ -1474,7 +1539,7 @@ export function translateSource(
       nextUncheckedCast.delete(n);
       nextNarrowedUnion.delete(n);
       for (const k of [...nextNarrowedProps.keys()]) {
-        if (k === n || k.startsWith(`${n}.`)) nextNarrowedProps.delete(k);
+        if (k === n || k.startsWith(`${n}.`) || k.startsWith(`${n}[`)) nextNarrowedProps.delete(k);
       }
     }
     return {
@@ -3472,10 +3537,20 @@ export function translateSource(
     if (ts.isTupleTypeNode(node)) {
       if (node.elements.length < 2) return fail(at, `${what} tuple type needs at least 2 elements (got ${node.getText(typeEnv.sf)})`);
       const elTypes = node.elements.map((el, i) => {
-        const inner = ts.isNamedTupleMember(el) ? el.type : el;
+        let inner: ts.TypeNode;
+        let isOpt = false;
+        if (ts.isOptionalTypeNode(el)) {
+          inner = el.type;
+          isOpt = true;
+        } else if (ts.isNamedTupleMember(el)) {
+          inner = el.type;
+          isOpt = el.questionToken !== undefined;
+        } else {
+          inner = el;
+        }
         const t = annotationType(inner, `${what} tuple element ${i + 1}`, at, resolving, typeEnv);
         if (t === undefined) return fail(at, `${what} tuple element ${i + 1} needs a type`);
-        return t;
+        return isOpt && !isOptionType(t) ? optionType(t) : t;
       });
       return tupleType(elTypes);
     }
@@ -5780,7 +5855,7 @@ export function translateSource(
         const locked = overrides?.get(pName.text);
         const t = locked ?? annotated;
         if (!t) return fail(p, `lambda parameter '${pName.text}' needs a type annotation`);
-        if (locked && annotated && !sameLeanType(locked, annotated)) {
+        if (locked && annotated && !sameLeanType(locked, annotated) && !sameLeanType(locked, mapOpaqueRegExpToStateless(annotated))) {
           fail(p, `lambda parameter '${pName.text}' is annotated ${leanTypeCode(annotated)} but the context expects ${leanTypeCode(locked)}`);
         }
         paramTypes.push(t);
@@ -6116,7 +6191,8 @@ export function translateSource(
     isJsSetType(t) ||
     isTaggedUnionType(t) ||
     t === "TsError" ||
-    t === "TsRegExpMatch";
+    t === "TsRegExpMatch" ||
+    t === "TsStatelessRegex";
 
   /** Types whose non-nullish values (inside `Option T`) are always truthy in JS
    *  (structural objects/arrays/tuples/functions plus provably-object opaque classes/interfaces/host objects). */
@@ -6202,6 +6278,24 @@ export function translateSource(
     parts.push(cur.text);
     parts.reverse();
     return parts.join(".");
+  };
+
+  const immutableIndexPathKey = (
+    expr: ts.ElementAccessExpression,
+    mutVars: ReadonlySet<string>,
+    mutArrays: ReadonlySet<string>,
+  ): string | undefined => {
+    if (expr.questionDotToken || !ts.isNumericLiteral(expr.argumentExpression)) return undefined;
+    const idx = Number(expr.argumentExpression.text);
+    if (!Number.isInteger(idx) || idx < 0) return undefined;
+    if (ts.isIdentifier(expr.expression) && !mutVars.has(expr.expression.text) && !mutArrays.has(expr.expression.text)) {
+      return `${expr.expression.text}[${idx}]`;
+    }
+    if (ts.isPropertyAccessExpression(expr.expression)) {
+      const base = immutablePropPathKey(expr.expression, mutVars);
+      if (base) return `${base}[${idx}]`;
+    }
+    return undefined;
   };
 
   interface OptPropChainStep {
@@ -7069,6 +7163,15 @@ export function translateSource(
     }
     if (ts.isRegularExpressionLiteral(expr)) {
       const info = parseRegexLiteral(expr);
+      if (inConstTableInit) {
+        if (info.hasGlobal || info.hasSticky) {
+          return fail(
+            info.node,
+            `stateful RegExp flag '${info.hasSticky ? "y" : "g"}' cannot be used in a top-level const table because JS mutates lastIndex across calls`,
+          );
+        }
+        return { code: requireRegexTestParam(info), type: "TsStatelessRegex", staticRegex: info };
+      }
       return { code: requireRegexValParam(info), type: opaqueType("RegExp"), staticRegex: info };
     }
     if (ts.isBigIntLiteral(expr)) {
@@ -7165,6 +7268,15 @@ export function translateSource(
         }
         const rg = regexGlobals.get(resolved.canon);
         if (rg) {
+          if (inConstTableInit) {
+            if (rg.hasGlobal || rg.hasSticky) {
+              return fail(
+                expr,
+                `stateful RegExp '${expr.text}' with '${rg.hasSticky ? "y" : "g"}' flag cannot be used in a top-level const table because JS mutates lastIndex across calls`,
+              );
+            }
+            return { code: requireRegexTestParam(rg), type: "TsStatelessRegex", staticRegex: rg };
+          }
           return { code: requireRegexValParam(rg), type: opaqueType("RegExp"), staticRegex: rg };
         }
         const pf = pointFreeFns.get(resolved.canon);
@@ -7177,8 +7289,11 @@ export function translateSource(
         }
         const g = globals.get(resolved.canon);
         if (g) {
+          mergeAbstracts(g.abstractParams);
+          const absArgs = (g.abstractParams ?? []).map((p) => p.leanName);
+          const gLean = `${prefix}${leanIdent(resolved.canon)}`;
           return {
-            code: `${prefix}${leanIdent(resolved.canon)}`,
+            code: absArgs.length ? `(${gLean} ${absArgs.join(" ")})` : gLean,
             type: g.type,
             staticMap: g.staticMap,
             staticRecord: g.staticRecord,
@@ -7217,11 +7332,17 @@ export function translateSource(
       return fail(expr, `unknown identifier '${expr.text}'`);
     }
     if (ts.isParenthesizedExpression(expr)) return transExpr(expr.expression, env, expected, sctx);
+    if (ts.isSatisfiesExpression(expr)) {
+      const target = annotationType(expr.type, "satisfies expression", expr);
+      const effTarget = target && inConstTableInit ? mapOpaqueRegExpToStateless(target) : target;
+      return transExpr(expr.expression, env, expected ?? effTarget, sctx);
+    }
     if (ts.isAsExpression(expr) || ts.isTypeAssertionExpression(expr)) {
       if (ts.isTypeReferenceNode(expr.type) && ts.isIdentifier(expr.type.typeName) && expr.type.typeName.text === "const") {
         return transExpr(expr.expression, env, expected, sctx);
       }
-      const target = annotationType(expr.type, "type assertion", expr);
+      const rawTarget = annotationType(expr.type, "type assertion", expr);
+      const target = rawTarget && inConstTableInit ? mapOpaqueRegExpToStateless(rawTarget) : rawTarget;
       if (target && isOpaqueType(target) && genericTypeParamOpaques.has(target.name)) {
         const inner = transExpr(expr.expression, env, undefined, sctx);
         return bindExcept(inner, env, (c, t) => {
@@ -7268,7 +7389,7 @@ export function translateSource(
           if (ty === "Int") return `"number"`;
           if (ty === "String") return `"string"`;
           if (ty === "Bool") return `"boolean"`;
-          if (isRecordType(ty) || isListType(ty) || isJsSetType(ty) || isProdType(ty) || isTaggedUnionType(ty) || ty === "TsError" || ty === "TsRegExpMatch") {
+          if (isRecordType(ty) || isListType(ty) || isJsSetType(ty) || isProdType(ty) || isTaggedUnionType(ty) || ty === "TsError" || ty === "TsRegExpMatch" || ty === "TsStatelessRegex") {
             return `"object"`;
           }
           if (isTypeofUnionType(ty)) {
@@ -7522,6 +7643,28 @@ export function translateSource(
           (prefRaw, build) => bindExcept(prefRaw, env, build),
         );
       }
+      // Property/tuple-index null/truthiness narrowing in ternary: `r.alt !== null ? r.alt.test(s) : false` / `rule[2] ? rule[2].test(s) : false`
+      const propNullCond = parsePropNullOrTruthyCheck(expr.condition, env, sctx, true);
+      if (propNullCond) {
+        const bVar = freshVar("optProp", env);
+        const nextNarrow = new Map(sctx.narrowedProps ?? []);
+        nextNarrow.set(propNullCond.pathKey, { code: bVar, type: propNullCond.innerType });
+        const narrowCtx: StmtCtx = { ...sctx, narrowedProps: nextNarrow };
+        const thenRaw = transExpr(expr.whenTrue, env, expected, propNullCond.isNullCheck ? sctx : narrowCtx);
+        const elseRaw = transExpr(
+          expr.whenFalse,
+          env,
+          inferTernaryElseExpected(thenRaw.type, expr.whenFalse),
+          propNullCond.isNullCheck ? narrowCtx : sctx,
+        );
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
+        const noneCode = propNullCond.isNullCheck ? thenT.code : elseT.code;
+        const someCode = propNullCond.isNullCheck ? elseT.code : thenT.code;
+        return {
+          code: `(Option.elim ${propNullCond.targetCode} ${noneCode} (fun (${bVar} : ${leanTypeCode(propNullCond.innerType)}) => ${someCode}))`,
+          type: thenT.type,
+        };
+      }
       const condRaw = transExpr(expr.condition, env, "Bool", sctx);
       return bindExcept(condRaw, env, (cCode, cType) => {
         const condCode = toJsBool(cCode, cType, env, expr.condition, "ternary condition", false);
@@ -7675,6 +7818,7 @@ export function translateSource(
                 ty === "Bool" ||
                 ty === "Unit" ||
                 ty === "TsError" ||
+                ty === "TsStatelessRegex" ||
                 isJsSetType(ty) ||
                 isRecordType(ty) ||
                 isTaggedUnionType(ty)
@@ -7954,7 +8098,7 @@ export function translateSource(
           }
           if (p0.type) {
             const elAnn = annotationType(p0.type, `element parameter of .${methodName}()`, p0);
-            if (elAnn && !sameLeanType(elAnn, elemType)) {
+            if (elAnn && !sameLeanType(elAnn, elemType) && !sameLeanType(mapOpaqueRegExpToStateless(elAnn), elemType)) {
               return fail(p0, `.${methodName}() element parameter is annotated ${leanTypeCode(elAnn)} but the array has elements of type ${leanTypeCode(elemType)}`);
             }
           }
@@ -8705,6 +8849,52 @@ export function translateSource(
               return { code: `(${fn} ${aCode})`, type: "Bool" };
             });
           }
+          // Table-bound stateless RegExp `.test(str)` and optional-chained `optRe?.test(str)`.
+          // Caller-supplied `RegExp` parameters (`TsOpaque_RegExp`) remain rejected for soundness
+          // because callers may pass stateful `/g` or `/y` RegExps whose `lastIndex` mutates.
+          const recv = transExpr(objNode, env, undefined, sctx);
+          const isOptCall = isOptionalShortCircuitChain(expr.expression);
+          const recvInner = isExceptType(recv.type) ? recv.type.elem : recv.type;
+          if (
+            recvInner === "TsStatelessRegex" ||
+            (isOptCall && isOptionType(recvInner) && recvInner.elem === "TsStatelessRegex")
+          ) {
+            if (expr.arguments.length !== 1) fail(expr, `RegExp .test() takes exactly 1 argument`);
+            return bindExcept(recv, env, (rCode, rType) => {
+              const arg = transExpr(expr.arguments[0]!, env, "String", sctx);
+              if (rType === "TsStatelessRegex") {
+                return bindExcept(arg, env, (aCode, aType) => {
+                  if (aType !== "String") return fail(expr.arguments[0]!, `RegExp .test() argument must be a string (got ${leanTypeCode(aType)})`);
+                  return { code: `(${rCode} ${aCode})`, type: "Bool" };
+                });
+              }
+              const rv = freshVar("reVal", env);
+              if (isExceptType(arg.type)) {
+                if (arg.type.elem !== "String") return fail(expr.arguments[0]!, `RegExp .test() argument must be a string (got ${leanTypeCode(arg.type.elem)})`);
+                const av = freshVar("reArg", env);
+                return {
+                  code: `(Option.elim ${rCode} (Except.ok none) (fun (${rv} : (String → Bool)) => (Except.bind ${arg.code} (fun (${av} : String) => (Except.ok (some (${rv} ${av})))))))`,
+                  type: exceptType(optionType("Bool")),
+                  undefOnly: true,
+                };
+              }
+              if (arg.type !== "String") return fail(expr.arguments[0]!, `RegExp .test() argument must be a string (got ${leanTypeCode(arg.type)})`);
+              return {
+                code: `(Option.elim ${rCode} none (fun (${rv} : (String → Bool)) => (some (${rv} ${arg.code}))))`,
+                type: optionType("Bool"),
+                undefOnly: true,
+              };
+            });
+          }
+          if (
+            (isOpaqueType(recvInner) && recvInner.name === "RegExp") ||
+            (isOptionType(recvInner) && isOpaqueType(recvInner.elem) && recvInner.elem.name === "RegExp")
+          ) {
+            return fail(
+              expr,
+              `RegExp .test() on non-literal RegExp value is not supported because runtime RegExp values may carry stateful 'g'/'y' flags`,
+            );
+          }
         }
         if (prop === "match" && expr.arguments.length === 1) {
           const reInfo = resolveStaticRegex(expr.arguments[0]!, env, sctx);
@@ -9315,15 +9505,171 @@ export function translateSource(
       }
       if (expUnwrapped && isProdType(expUnwrapped) && !expr.elements.some(ts.isSpreadElement)) {
         const comps = flattenProd(expUnwrapped)!;
-        if (expr.elements.length === comps.length) {
+        if (
+          expr.elements.length <= comps.length &&
+          comps.slice(expr.elements.length).every((c) => isOptionType(c))
+        ) {
           const rawEls = expr.elements.map((el, i) => transExpr(el, env, comps[i], sctx));
           return bindExceptList(rawEls, env, (codes, types) => {
             const coerced = codes.map((c, i) => coerceExpr({ code: c, type: types[i]! }, comps[i]!, expr.elements[i]!, `tuple element ${i + 1}`).code);
+            for (let i = expr.elements.length; i < comps.length; i++) {
+              coerced.push("none");
+            }
             return { code: tupleExpr(coerced), type: expUnwrapped };
           });
         }
       }
-      const elemExp = expUnwrapped && isListType(expUnwrapped) ? expUnwrapped.elem : undefined;
+      let elemExp = expUnwrapped && isListType(expUnwrapped) ? expUnwrapped.elem : undefined;
+      if (!elemExp && expr.elements.length >= 2 && !expr.elements.some(ts.isSpreadElement)) {
+        const savedAbs = currentAbstracts ? new Map(currentAbstracts) : undefined;
+        const savedWorld = currentWorldUsedRef?.used;
+        const probeType = (node: ts.Expression): LeanType | undefined => {
+          try {
+            const r = transExpr(node, env, undefined, sctx);
+            if (isExceptType(r.type) || isWorldValType(r.type)) return undefined;
+            return r.type;
+          } catch {
+            return undefined;
+          }
+        };
+        const unwrapExpr = (n: ts.Expression): ts.Expression => {
+          let cur = n;
+          while (
+            ts.isParenthesizedExpression(cur) ||
+            (ts.isAsExpression(cur) && ts.isTypeReferenceNode(cur.type) && ts.isIdentifier(cur.type.typeName) && cur.type.typeName.text === "const")
+          ) {
+            cur = cur.expression;
+          }
+          return cur;
+        };
+        try {
+          const unwrappedEls = expr.elements.map(unwrapExpr);
+          if (unwrappedEls.every((el) => ts.isObjectLiteralExpression(el) && el.properties.every((p) => ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)))) {
+            const objs = unwrappedEls as ts.ObjectLiteralExpression[];
+            const fieldOrder = new Set<string>();
+            const propMaps = objs.map((obj) => {
+              const m = new Map<string, ts.Expression>();
+              for (const p of obj.properties) {
+                if (ts.isShorthandPropertyAssignment(p)) {
+                  fieldOrder.add(p.name.text);
+                  m.set(p.name.text, p.name);
+                } else if (ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name))) {
+                  fieldOrder.add(p.name.text);
+                  m.set(p.name.text, p.initializer);
+                } else {
+                  return undefined;
+                }
+              }
+              return m;
+            });
+            if (propMaps.every((m) => m !== undefined) && fieldOrder.size > 0) {
+              const unifiedFields: RecordField[] = [];
+              let needsUnified = false;
+              let ok = true;
+              for (const fname of fieldOrder) {
+                let hasNull = false;
+                let hasUndef = false;
+                let hasOpt = false;
+                let baseType: LeanType | undefined;
+                for (const pm of propMaps as Map<string, ts.Expression>[]) {
+                  const valExpr = pm.get(fname);
+                  if (!valExpr || isUndefinedExpr(valExpr)) {
+                    hasUndef = true;
+                    continue;
+                  }
+                  if (isNullExpr(valExpr)) {
+                    hasNull = true;
+                    continue;
+                  }
+                  const pt = probeType(valExpr);
+                  if (!pt || isNullishType(pt)) { ok = false; break; }
+                  const core = isOptionType(pt) ? pt.elem : pt;
+                  if (isOptionType(pt)) hasOpt = true;
+                  if (!baseType) baseType = core;
+                  else if (!sameLeanType(baseType, core)) { ok = false; break; }
+                }
+                if (!ok || !baseType || (hasNull && hasUndef)) { ok = false; break; }
+                if (hasNull || hasUndef) needsUnified = true;
+                unifiedFields.push({ name: fname, type: hasNull || hasUndef || hasOpt ? optionType(baseType) : baseType });
+              }
+              if (ok && needsUnified) {
+                elemExp = recordType(unifiedFields);
+              }
+            }
+          } else if (unwrappedEls.every((el) => ts.isArrayLiteralExpression(el) && !el.elements.some(ts.isSpreadElement))) {
+            const arrs = unwrappedEls as ts.ArrayLiteralExpression[];
+            const maxLen = Math.max(...arrs.map((a) => a.elements.length));
+            const minLen = Math.min(...arrs.map((a) => a.elements.length));
+            if (maxLen >= 2 && minLen >= 1) {
+              const colTypes: LeanType[] = [];
+              let hasNullishOrOmitted = false;
+              let ok = true;
+              for (let c = 0; c < maxLen; c++) {
+                let hasNull = false;
+                let hasUndef = false;
+                let hasOpt = false;
+                let baseType: LeanType | undefined;
+                for (const a of arrs) {
+                  if (c >= a.elements.length) {
+                    hasUndef = true;
+                    continue;
+                  }
+                  const cell = a.elements[c]!;
+                  if (isUndefinedExpr(cell)) {
+                    hasUndef = true;
+                    continue;
+                  }
+                  if (isNullExpr(cell)) {
+                    hasNull = true;
+                    continue;
+                  }
+                  const pt = probeType(cell);
+                  if (!pt || isNullishType(pt)) { ok = false; break; }
+                  const core = isOptionType(pt) ? pt.elem : pt;
+                  if (isOptionType(pt)) hasOpt = true;
+                  if (!baseType) baseType = core;
+                  else if (!sameLeanType(baseType, core)) { ok = false; break; }
+                }
+                if (!ok || !baseType || (hasNull && hasUndef)) { ok = false; break; }
+                if (hasNull || hasUndef) hasNullishOrOmitted = true;
+                colTypes.push(hasNull || hasUndef || hasOpt ? optionType(baseType) : baseType);
+              }
+              if (ok && hasNullishOrOmitted) {
+                const allSameCol = colTypes.every((ct) => sameLeanType(ct, colTypes[0]!));
+                // Avoid turning jagged homogeneous 2D arrays like [[1, 2], [3, 4, 5]] into tuples.
+                if (!allSameCol || (minLen === maxLen && colTypes.some((ct) => isOptionType(ct)))) {
+                  elemExp = tupleType(colTypes);
+                }
+              }
+            }
+          } else if (unwrappedEls.some(isNullOrUndefinedExpr)) {
+            const hasNull = unwrappedEls.some(isNullExpr);
+            const hasUndef = unwrappedEls.some(isUndefinedExpr);
+            let baseType: LeanType | undefined;
+            let ok = !(hasNull && hasUndef);
+            for (const el of unwrappedEls) {
+              if (!ok) break;
+              if (isNullOrUndefinedExpr(el)) continue;
+              const pt = probeType(el);
+              if (!pt || isNullishType(pt)) { ok = false; break; }
+              const core = isOptionType(pt) ? pt.elem : pt;
+              if (!baseType) baseType = core;
+              else if (!sameLeanType(baseType, core)) { ok = false; break; }
+            }
+            if (ok && baseType) {
+              elemExp = optionType(baseType);
+            }
+          }
+        } finally {
+          if (savedAbs && currentAbstracts) {
+            currentAbstracts.clear();
+            for (const [k, v] of savedAbs) currentAbstracts.set(k, v);
+          }
+          if (currentWorldUsedRef && savedWorld !== undefined) {
+            currentWorldUsedRef.used = savedWorld;
+          }
+        }
+      }
       if (expr.elements.some(ts.isSpreadElement)) {
         const rawSteps = expr.elements.map((el) =>
           ts.isSpreadElement(el)
@@ -9390,6 +9736,10 @@ export function translateSource(
         ts.isIdentifier(expr.argumentExpression) && expr.argumentExpression.text === sctx.indexSub.idxName
       ) {
         return { code: sctx.indexSub.elemVar, type: sctx.indexSub.elemType };
+      }
+      const idxPathKey = immutableIndexPathKey(expr, sctx.mutVars, sctx.mutArrays);
+      if (idxPathKey && sctx.narrowedProps?.has(idxPathKey)) {
+        return sctx.narrowedProps.get(idxPathKey)!;
       }
       const objRaw = transExpr(expr.expression, env, undefined, sctx);
       return bindExcept(objRaw, env, (objCode, objType) => {
@@ -10540,6 +10890,9 @@ export function translateSource(
             return { code: isEq ? predCode : `(!${predCode})`, type: "Bool" };
           }
           if (!isOptionType(vType)) return fail(expr, `comparing non-nullable ${leanTypeCode(vType)} to null/undefined`);
+          if (typeContainsStatelessRegex(vType.elem) || isFunType(vType.elem)) {
+            return { code: isEq ? `(${vCode}.isNone)` : `(${vCode}.isSome)`, type: "Bool" };
+          }
           return { code: isEq ? `(decide (${vCode} = none))` : `(decide (${vCode} ≠ none))`, type: "Bool" };
         });
       };
@@ -10669,6 +11022,21 @@ export function translateSource(
         if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
         return { code: `(Option.elim ${vLean} false (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
+      const pnc = parsePropNullOrTruthyCheck(expr.left, env, sctx, isBooleanConsumedExpr(expr));
+      if (pnc && !pnc.isNullCheck) {
+        const bVar = freshVar("optProp", env);
+        const nextNarrow = new Map(sctx.narrowedProps ?? []);
+        nextNarrow.set(pnc.pathKey, { code: bVar, type: pnc.innerType });
+        const rhs = transExpr(expr.right, env, undefined, { ...sctx, narrowedProps: nextNarrow });
+        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${pnc.targetCode} (Except.ok false) (fun (${bVar} : ${leanTypeCode(pnc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
+        }
+        if (isOptionType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${pnc.targetCode} (some false) (fun (${bVar} : ${leanTypeCode(pnc.innerType)}) => ${rhs.code}))`, type: rhs.type };
+        }
+        if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+        return { code: `(Option.elim ${pnc.targetCode} false (fun (${bVar} : ${leanTypeCode(pnc.innerType)}) => ${rhs.code}))`, type: "Bool" };
+      }
     }
     if (op === ts.SyntaxKind.BarBarToken) {
       const parts = flattenLogicalChain(expr, ts.SyntaxKind.BarBarToken);
@@ -10695,6 +11063,18 @@ export function translateSource(
         }
         if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
         return { code: `(Option.elim ${vLean} true (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`, type: "Bool" };
+      }
+      const pnc = parsePropNullOrTruthyCheck(expr.left, env, sctx, true);
+      if (pnc && pnc.isNullCheck) {
+        const bVar = freshVar("optProp", env);
+        const nextNarrow = new Map(sctx.narrowedProps ?? []);
+        nextNarrow.set(pnc.pathKey, { code: bVar, type: pnc.innerType });
+        const rhs = transExpr(expr.right, env, "Bool", { ...sctx, narrowedProps: nextNarrow });
+        if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+          return { code: `(Option.elim ${pnc.targetCode} (Except.ok true) (fun (${bVar} : ${leanTypeCode(pnc.innerType)}) => ${rhs.code}))`, type: exceptType("Bool") };
+        }
+        if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+        return { code: `(Option.elim ${pnc.targetCode} true (fun (${bVar} : ${leanTypeCode(pnc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
     }
 
@@ -10946,6 +11326,9 @@ export function translateSource(
         case ts.SyntaxKind.ExclamationEqualsEqualsToken: {
           if (l.type === "TsError" || r.type === "TsError") {
             fail(expr, "direct equality on Error objects is not supported because JS Error identity is by reference (compare .name / .message instead)");
+          }
+          if (typeContainsStatelessRegex(l.type) || typeContainsStatelessRegex(r.type)) {
+            fail(expr, "direct equality on RegExp values (or structures containing RegExp) is not supported because JS RegExp identity is by reference");
           }
           const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
           const isStrict = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
@@ -11525,6 +11908,83 @@ export function translateSource(
       return { varName: tc.varName, isNullCheck: tc.negated, innerType: tc.innerType };
     }
     return undefined;
+  };
+
+  /** Detect nullish checks (`r.alt !== null`, `rule[2] === null`) or always-truthy bare checks
+   *  (`r.alt`, `!r.alt`, `rule[2]`) on immutable record property paths or tuple element accesses. */
+  const parsePropNullOrTruthyCheck = (
+    cond: ts.Expression,
+    env: Map<string, LeanType>,
+    sctx: StmtCtx,
+    allowTruthy: boolean,
+  ): { pathKey: string; targetCode: string; innerType: LeanType; isNullCheck: boolean } | undefined => {
+    let c = cond;
+    while (ts.isParenthesizedExpression(c)) c = c.expression;
+    let targetNode: ts.Expression | undefined;
+    let isNullCheck = false;
+    let viaTruthy = false;
+    if (ts.isBinaryExpression(c)) {
+      const op = c.operatorToken.kind;
+      const isEq = op === ts.SyntaxKind.EqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+      const isNeq = op === ts.SyntaxKind.ExclamationEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken;
+      if (isEq || isNeq) {
+        if (isNullOrUndefinedExpr(c.right) && !isNullOrUndefinedExpr(c.left)) {
+          targetNode = c.left;
+          isNullCheck = isEq;
+        } else if (isNullOrUndefinedExpr(c.left) && !isNullOrUndefinedExpr(c.right)) {
+          targetNode = c.right;
+          isNullCheck = isEq;
+        }
+      }
+    } else if (allowTruthy) {
+      let neg = false;
+      let inner = c;
+      while (ts.isPrefixUnaryExpression(inner) && inner.operator === ts.SyntaxKind.ExclamationToken) {
+        neg = !neg;
+        inner = inner.operand;
+        while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+      }
+      targetNode = inner;
+      isNullCheck = neg;
+      viaTruthy = true;
+    }
+    if (!targetNode) return undefined;
+    while (ts.isParenthesizedExpression(targetNode)) targetNode = targetNode.expression;
+    let pathKey: string | undefined;
+    if (ts.isPropertyAccessExpression(targetNode)) {
+      pathKey = immutablePropPathKey(targetNode, sctx.mutVars);
+    } else if (ts.isElementAccessExpression(targetNode)) {
+      pathKey = immutableIndexPathKey(targetNode, sctx.mutVars, sctx.mutArrays);
+    }
+    if (!pathKey || sctx.narrowedProps?.has(pathKey)) return undefined;
+    const savedAbs = currentAbstracts ? new Map(currentAbstracts) : undefined;
+    const savedWorld = currentWorldUsedRef?.used;
+    let tRaw: TypedExpr | undefined;
+    try {
+      tRaw = transExpr(targetNode, env, undefined, sctx);
+    } catch {
+      tRaw = undefined;
+    } finally {
+      if (!tRaw) {
+        if (savedAbs && currentAbstracts) {
+          currentAbstracts.clear();
+          for (const [k, v] of savedAbs) currentAbstracts.set(k, v);
+        }
+        if (currentWorldUsedRef && savedWorld !== undefined) currentWorldUsedRef.used = savedWorld;
+      }
+    }
+    if (!tRaw || isExceptType(tRaw.type) || isWorldValType(tRaw.type) || !isOptionType(tRaw.type)) {
+      if (savedAbs && currentAbstracts) {
+        currentAbstracts.clear();
+        for (const [k, v] of savedAbs) currentAbstracts.set(k, v);
+      }
+      if (currentWorldUsedRef && savedWorld !== undefined) currentWorldUsedRef.used = savedWorld;
+      return undefined;
+    }
+    const innerType = tRaw.type.elem;
+    if (isOpaqueType(innerType) && (innerType.name === "unknown" || innerType.name === "any")) return undefined;
+    if (viaTruthy && !isAlwaysTruthyType(innerType)) return undefined;
+    return { pathKey, targetCode: tRaw.code, innerType, isNullCheck };
   };
 
   // ---- try/catch statement analysis helpers --------------------------------
@@ -12355,7 +12815,13 @@ export function translateSource(
         }
         const initRaw = transExpr(declInit, env, effectiveExpected, curCtx);
         return bindStmtExcept(initRaw, env, curCtx, decl, loopStateVars, (initCode, initType) => {
-          const init = annotated ? coerceExpr({ code: initCode, type: initType }, annotated, decl, `variable '${declName.text}'`) : { code: initCode, type: initType };
+          const effAnnotated =
+            annotated &&
+            typeContainsStatelessRegex(initType) &&
+            sameLeanType(initType, mapOpaqueRegExpToStateless(annotated))
+              ? initType
+              : annotated;
+          const init = effAnnotated ? coerceExpr({ code: initCode, type: initType }, effAnnotated, decl, `variable '${declName.text}'`) : { code: initCode, type: initType };
           const env2 = new Map(env);
           env2.set(declName.text, init.type);
           const isFreshArray =
@@ -13470,6 +13936,36 @@ export function translateSource(
         );
       }
 
+      // Property/tuple-index null/truthiness narrowing in `if`: `if (r.alt !== null) { ... }` / `if (rule[2] === null) continue;`
+      const propNullIf = parsePropNullOrTruthyCheck(first.expression, envIn, sctx, true);
+      if (propNullIf) {
+        const bVar = freshVar("optProp", envIn);
+        const nextNarrow = new Map(sctx.narrowedProps ?? []);
+        nextNarrow.set(propNullIf.pathKey, { code: bVar, type: propNullIf.innerType });
+        const narrowCtx: StmtCtx = { ...sctx, narrowedProps: nextNarrow };
+        const thenRaw = transStmts(
+          [...branchStmts(first.thenStatement), ...rest],
+          new Map(envIn),
+          propNullIf.isNullCheck ? sctx : narrowCtx,
+          loopStateVars,
+        );
+        const elseRaw = first.elseStatement
+          ? transStmts(
+              [...branchStmts(first.elseStatement), ...rest],
+              new Map(envIn),
+              propNullIf.isNullCheck ? narrowCtx : sctx,
+              loopStateVars,
+            )
+          : transStmts(rest, new Map(envIn), propNullIf.isNullCheck ? narrowCtx : sctx, loopStateVars);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
+        const noneCode = propNullIf.isNullCheck ? thenT.code : elseT.code;
+        const someCode = propNullIf.isNullCheck ? elseT.code : thenT.code;
+        return {
+          code: `(Option.elim ${propNullIf.targetCode} ${noneCode} (fun (${bVar} : ${leanTypeCode(propNullIf.innerType)}) => ${someCode}))`,
+          type: thenT.type,
+        };
+      }
+
       const condRaw = transExpr(first.expression, envIn, "Bool", sctx);
       return bindStmtExcept(condRaw, envIn, sctx, first.expression, loopStateVars, (cCode, cType) => {
         const condCode = toJsBool(cCode, cType, envIn, first.expression, "'if' condition", false);
@@ -14407,12 +14903,12 @@ export function translateSource(
 
   // ---- translate top-level literal tables (globals) across linked modules ---
   const isLiteralish = (e: ts.Expression, mod: LoadedModule, allowed: Set<string>): boolean => {
-    if (ts.isStringLiteral(e) || ts.isNumericLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return true;
+    if (ts.isStringLiteral(e) || ts.isNumericLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e) || ts.isRegularExpressionLiteral(e)) return true;
     if (e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword) return true;
     if (ts.isIdentifier(e)) {
       if (e.text === "undefined") return true;
       const res = resolveIdentInMod(mod, e.text, e);
-      return res?.kind === "global" && allowed.has(res.canon);
+      return res?.kind === "global" && (allowed.has(res.canon) || regexGlobals.has(res.canon));
     }
     if (ts.isParenthesizedExpression(e)) return isLiteralish(e.expression, mod, allowed);
     if (ts.isPrefixUnaryExpression(e) && (e.operator === ts.SyntaxKind.MinusToken || e.operator === ts.SyntaxKind.PlusToken)) {
@@ -14420,7 +14916,11 @@ export function translateSource(
     }
     if (ts.isArrayLiteralExpression(e)) return e.elements.every((el) => isLiteralish(el, mod, allowed));
     if (ts.isObjectLiteralExpression(e)) {
-      return e.properties.every((p) => ts.isPropertyAssignment(p) && isLiteralish(p.initializer, mod, allowed));
+      return e.properties.every(
+        (p) =>
+          (ts.isPropertyAssignment(p) && isLiteralish(p.initializer, mod, allowed)) ||
+          (ts.isShorthandPropertyAssignment(p) && isLiteralish(p.name, mod, allowed)),
+      );
     }
     if (ts.isTemplateExpression(e)) return e.templateSpans.every((s) => isLiteralish(s.expression, mod, allowed));
     if (ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) return isLiteralish(e.expression, mod, allowed);
@@ -14686,18 +15186,43 @@ export function translateSource(
         }
         fail(gd.node, `top-level const '${gd.localName}' must be a literal table (literal arrays/records/strings/numbers, optionally referencing earlier consts) or a pure point-free function expression`);
       }
-      const initRaw = transExpr(gd.init, new Map(), annotated);
-      const initT = annotated ? coerceExpr(initRaw, annotated, gd.node, `const '${gd.localName}'`) : initRaw;
-      const t = annotated ?? initT.type;
+      const tableAnnotated = annotated && gd.isConst ? mapOpaqueRegExpToStateless(annotated) : annotated;
+      const prevAbs = currentAbstracts;
+      const prevInConstTable = inConstTableInit;
+      const localGlobalAbstracts = new Map<string, ParamMeta>();
+      currentAbstracts = localGlobalAbstracts;
+      inConstTableInit = gd.isConst;
+      let initRaw: TypedExpr;
+      let initT: TypedExpr;
+      try {
+        initRaw = transExpr(gd.init, new Map(), tableAnnotated);
+        initT = tableAnnotated ? coerceExpr(initRaw, tableAnnotated, gd.node, `const '${gd.localName}'`) : initRaw;
+      } finally {
+        currentAbstracts = prevAbs;
+        inConstTableInit = prevInConstTable;
+      }
+      const t = tableAnnotated ?? initT.type;
       if (isFunType(t) && !unwrapNullProtoLiteral(gd.init) && !isObjectCreateNull(gd.init)) {
         fail(gd.node, `top-level const '${gd.localName}' cannot hold a function`);
       }
-      globals.set(gd.name, { type: t, staticMap: initRaw.staticMap, staticRecord: initRaw.staticRecord });
+      const globalAbstracts = [...localGlobalAbstracts.values()].sort((a, b) => a.leanName.localeCompare(b.leanName));
+      globals.set(gd.name, {
+        type: t,
+        staticMap: initRaw.staticMap,
+        staticRecord: initRaw.staticRecord,
+        ...(globalAbstracts.length ? { abstractParams: globalAbstracts } : {}),
+      });
       if (t === "String" && (isProtoFreeStringType(gd.typeNode) || isProtoFreeStringExpr(gd.init, protoFreeGlobals))) {
         protoFreeGlobals.add(gd.name);
       }
-      constLeanNames.push(`${prefix}${leanIdent(gd.name)}`);
-      globalDefs.push(`def ${prefix}${leanIdent(gd.name)} : ${leanTypeCode(t)} := ${initT.code}`);
+      const leanName = `${prefix}${leanIdent(gd.name)}`;
+      constLeanNames.push(leanName);
+      const absBinders = globalAbstracts.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
+      globalDefs.push(
+        absBinders
+          ? `def ${leanName} ${absBinders} : ${leanTypeCode(t)} := ${initT.code}`
+          : `def ${leanName} : ${leanTypeCode(t)} := ${initT.code}`,
+      );
     });
   }
 
@@ -14879,6 +15404,9 @@ export function translateSource(
             !(fn.returnTypeNode && ts.isFunctionTypeNode(fn.returnTypeNode));
           if (!ccMask && !sigOverride && name === entryName && isFunType(bodyUnwrappedType) && !isFiniteMapReturn) {
             fail(fn.node, `'${name}' returns a function (partial application); entry functions returning functions are not supported`);
+          }
+          if (!ccMask && !sigOverride && name === entryName && typeContainsStatelessRegex(bodyUnwrappedType)) {
+            fail(fn.node, `'${name}' returns a table-bound RegExp value; returning RegExp values from entry functions is not supported because callers can observe RegExp identity or mutate lastIndex`);
           }
           let bodyCode = body.code;
           for (let i = destructWrappers.length - 1; i >= 0; i--) {
