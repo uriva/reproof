@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { leanTypeCode, type TranslatedUnit } from "./translate.js";
+import { leanTypeCode, type ParamMeta, type TranslatedUnit } from "./translate.js";
 import { collectOpaqueTypes, isAsyncType, isListType, isOptionType, isTaggedUnionType, isTypeofUnionType } from "./types.js";
 
 /** A bounded-domain hypothesis for one entry parameter (by Lean name):
@@ -142,6 +142,17 @@ const EXCEPT_DEFS = [
   "tsErrTruthy",
 ];
 
+function mergeEntryAbstractParams(oAbs: ParamMeta[] = [], nAbs: ParamMeta[] = []): ParamMeta[] {
+  const seen = new Set<string>();
+  const out: ParamMeta[] = [];
+  for (const p of [...oAbs, ...nAbs]) {
+    if (seen.has(p.leanName)) continue;
+    seen.add(p.leanName);
+    out.push(p);
+  }
+  return out;
+}
+
 export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, proofBody: string, bounds: ParamBound[] = []): string {
   const o = oldUnit.entry;
   const n = newUnit.entry;
@@ -152,14 +163,193 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     collectOpaqueTypes(fn.returnType, opaqueNames);
   }
   const opaqueDecls = [...opaqueNames].sort().map((name) => `opaque TsOpaque_${name} : Type`).join("\n");
-  const allParams = [...(o.abstractParams ?? []), ...o.params];
+  const allAbstracts = mergeEntryAbstractParams(o.abstractParams, n.abstractParams);
+  const allParams = [...allAbstracts, ...o.params];
   const binders = allParams.map((p) => `(${p.leanName} : ${leanTypeCode(p.type)})`).join(" ");
-  const vars = allParams.map((p) => p.leanName).join(" ");
+  const oldVars = [...(o.abstractParams ?? []), ...o.params].map((p) => p.leanName).join(" ");
+  const newVars = [...(n.abstractParams ?? []), ...o.params].map((p) => p.leanName).join(" ");
+  const oldApp = oldVars ? `${o.leanName} ${oldVars}` : o.leanName;
+  const newApp = newVars ? `${n.leanName} ${newVars}` : n.leanName;
   const theoremName = `${o.leanName}_equiv_${n.leanName}`;
   const hyps = bounds.map((b) => `${b.lo} ≤ ${b.leanName} → ${b.leanName} ≤ ${b.hi} →`).join(" ");
+  const usesSort = oldUnit.defsCode.includes("tsListSort") || newUnit.defsCode.includes("tsListSort");
+  const sortPrelude: string[] = usesSort
+    ? [
+        "-- ES2019+ stable sort with a pure numeric comparator.",
+        "-- For consistent comparators (strict weak orders on the list elements),",
+        "-- `tsStableSortCore` computes the unique spec-mandated stable sorted list.",
+        "-- For inconsistent comparators (implementation-defined in JS), `tsListSort`",
+        "-- delegates to a universally quantified `implSort` over the 3-way sign matrix.",
+        "def tsCmpSign (n : Int) : Int :=",
+        "  if n < 0 then -1 else if n > 0 then 1 else 0",
+        "",
+        "def tsCmpConsistent {α : Type} (s : α → α → Int) (xs : List α) : Bool :=",
+        "  xs.all (fun x =>",
+        "    decide (s x x = 0) &&",
+        "    xs.all (fun y =>",
+        "      decide (s x y = -(s y x)) &&",
+        "      xs.all (fun z =>",
+        "        decide (¬(s x y ≤ 0 ∧ s y z ≤ 0) ∨ s x z ≤ 0))))",
+        "",
+        "def tsCmpMatrix {α : Type} (s : α → α → Int) (xs : List α) : List (List Int) :=",
+        "  xs.map (fun x => xs.map (fun y => s x y))",
+        "",
+        "def tsSortInsert {α : Type} (s : α → α → Int) (x : α) : List α → List α",
+        "  | [] => [x]",
+        "  | y :: ys => if s x y ≤ 0 then x :: y :: ys else y :: tsSortInsert s x ys",
+        "",
+        "def tsStableSortCore {α : Type} (s : α → α → Int) : List α → List α",
+        "  | [] => []",
+        "  | x :: xs => tsSortInsert s x (tsStableSortCore s xs)",
+        "",
+        "def tsListSort {α : Type} (implSort : List (List Int) → List α → List α)",
+        "    (cmp : α → α → Int) (xs : List α) : List α :=",
+        "  match xs with",
+        "  | [] => []",
+        "  | [x] => [x]",
+        "  | _ =>",
+        "    let s := fun a b => tsCmpSign (cmp a b)",
+        "    if tsCmpConsistent s xs then tsStableSortCore s xs else implSort (tsCmpMatrix s xs) xs",
+        "",
+        "theorem tsSortInsert_mem {α : Type} (s : α → α → Int) (x : α) (ys : List α) (z : α) :",
+        "    z ∈ tsSortInsert s x ys ↔ z = x ∨ z ∈ ys := by",
+        "  induction ys with",
+        "  | nil => simp [tsSortInsert]",
+        "  | cons y ys ih =>",
+        "    unfold tsSortInsert",
+        "    split",
+        "    · simp [List.mem_cons]",
+        "    · simp [List.mem_cons, ih, or_left_comm]",
+        "",
+        "theorem tsStableSortCore_mem {α : Type} (s : α → α → Int) (xs : List α) (z : α) :",
+        "    z ∈ tsStableSortCore s xs ↔ z ∈ xs := by",
+        "  induction xs with",
+        "  | nil => simp [tsStableSortCore]",
+        "  | cons x xs ih =>",
+        "    simp [tsStableSortCore, tsSortInsert_mem, ih]",
+        "",
+        "theorem tsSortInsert_congr {α : Type} {s1 s2 : α → α → Int} {x : α} {ys : List α}",
+        "    (h : ∀ y, y ∈ ys → s1 x y = s2 x y) :",
+        "    tsSortInsert s1 x ys = tsSortInsert s2 x ys := by",
+        "  induction ys with",
+        "  | nil => rfl",
+        "  | cons y ys ih =>",
+        "    simp only [tsSortInsert]",
+        "    rw [h y (List.mem_cons_self ..)]",
+        "    split",
+        "    · rfl",
+        "    · congr 1",
+        "      exact ih (fun z hz => h z (List.mem_cons_of_mem _ hz))",
+        "",
+        "theorem tsStableSortCore_congr {α : Type} {s1 s2 : α → α → Int} {xs : List α}",
+        "    (h : ∀ x y, x ∈ xs → y ∈ xs → s1 x y = s2 x y) :",
+        "    tsStableSortCore s1 xs = tsStableSortCore s2 xs := by",
+        "  induction xs with",
+        "  | nil => rfl",
+        "  | cons x xs ih =>",
+        "    simp only [tsStableSortCore]",
+        "    have htail : tsStableSortCore s1 xs = tsStableSortCore s2 xs :=",
+        "      ih (fun a b ha hb => h a b (List.mem_cons_of_mem _ ha) (List.mem_cons_of_mem _ hb))",
+        "    rw [htail]",
+        "    exact tsSortInsert_congr (fun y hy =>",
+        "      h x y (List.mem_cons_self ..) (List.mem_cons_of_mem _ ((tsStableSortCore_mem s2 xs y).mp hy)))",
+        "",
+        "theorem tsList_all_congr {α : Type} {xs : List α} {p q : α → Bool}",
+        "    (h : ∀ x, x ∈ xs → p x = q x) : xs.all p = xs.all q := by",
+        "  induction xs with",
+        "  | nil => rfl",
+        "  | cons x xs ih =>",
+        "    simp only [List.all_cons]",
+        "    rw [h x (List.mem_cons_self ..), ih (fun y hy => h y (List.mem_cons_of_mem _ hy))]",
+        "",
+        "theorem tsCmpConsistent_congr {α : Type} {s1 s2 : α → α → Int} {xs : List α}",
+        "    (h : ∀ x y, x ∈ xs → y ∈ xs → s1 x y = s2 x y) :",
+        "    tsCmpConsistent s1 xs = tsCmpConsistent s2 xs := by",
+        "  unfold tsCmpConsistent",
+        "  apply tsList_all_congr",
+        "  intro x hx",
+        "  rw [h x x hx hx]",
+        "  congr 1",
+        "  apply tsList_all_congr",
+        "  intro y hy",
+        "  rw [h x y hx hy, h y x hy hx]",
+        "  congr 1",
+        "  apply tsList_all_congr",
+        "  intro z hz",
+        "  rw [h y z hy hz, h x z hx hz]",
+        "",
+        "theorem tsCmpMatrix_congr {α : Type} {s1 s2 : α → α → Int} {xs : List α}",
+        "    (h : ∀ x y, x ∈ xs → y ∈ xs → s1 x y = s2 x y) :",
+        "    tsCmpMatrix s1 xs = tsCmpMatrix s2 xs := by",
+        "  unfold tsCmpMatrix",
+        "  apply List.map_congr_left",
+        "  intro x hx",
+        "  apply List.map_congr_left",
+        "  intro y hy",
+        "  exact h x y hx hy",
+        "",
+        "theorem tsListSort_congr {α : Type}",
+        "    (implSort : List (List Int) → List α → List α)",
+        "    (cmp1 cmp2 : α → α → Int) (xs : List α)",
+        "    (h : ∀ x y, x ∈ xs → y ∈ xs → tsCmpSign (cmp1 x y) = tsCmpSign (cmp2 x y)) :",
+        "    tsListSort implSort cmp1 xs = tsListSort implSort cmp2 xs := by",
+        "  cases xs with",
+        "  | nil => rfl",
+        "  | cons a rest =>",
+        "    cases rest with",
+        "    | nil => rfl",
+        "    | cons b tl =>",
+        "      unfold tsListSort",
+        "      dsimp only",
+        "      rw [tsCmpConsistent_congr h, tsStableSortCore_congr h, tsCmpMatrix_congr h]",
+        "",
+        "theorem tsListSort_congr2 {α : Type}",
+        "    (implSort : List (List Int) → List α → List α)",
+        "    {cmp1 cmp2 : α → α → Int} {xs1 xs2 : List α}",
+        "    (hxs : xs1 = xs2)",
+        "    (hcmp : ∀ x y, x ∈ xs2 → y ∈ xs2 → tsCmpSign (cmp1 x y) = tsCmpSign (cmp2 x y)) :",
+        "    tsListSort implSort cmp1 xs1 = tsListSort implSort cmp2 xs2 := by",
+        "  subst hxs",
+        "  exact tsListSort_congr implSort cmp1 cmp2 xs1 hcmp",
+        "",
+        "theorem tsCmpConsistent_of_key {α : Type} (key : α → Int) (xs : List α) :",
+        "    tsCmpConsistent (fun a b => tsCmpSign (key a - key b)) xs = true := by",
+        "  unfold tsCmpConsistent tsCmpSign",
+        "  simp only [List.all_eq_true, Bool.and_eq_true, decide_eq_true_eq]",
+        "  intro x _",
+        "  refine ⟨by omega, fun y _ => ⟨by split <;> split <;> omega, fun z _ => by",
+        "    split <;> split <;> split <;> omega⟩⟩",
+        "",
+        "theorem tsStableSortCore_length {α : Type} (s : α → α → Int) (xs : List α) :",
+        "    (tsStableSortCore s xs).length = xs.length := by",
+        "  have hins : ∀ (x : α) (ys : List α), (tsSortInsert s x ys).length = ys.length + 1 := by",
+        "    intro x ys; induction ys with",
+        "    | nil => rfl",
+        "    | cons y ys ih => unfold tsSortInsert; split <;> simp [ih]",
+        "  induction xs with",
+        "  | nil => rfl",
+        "  | cons x xs ih => simp [tsStableSortCore, hins, ih]",
+        "",
+        "theorem tsListSort_length_of_key {α : Type}",
+        "    (implSort : List (List Int) → List α → List α)",
+        "    (key : α → Int) (xs : List α) :",
+        "    (tsListSort implSort (fun a b => key a - key b) xs).length = xs.length := by",
+        "  cases xs with",
+        "  | nil => rfl",
+        "  | cons a rest =>",
+        "    cases rest with",
+        "    | nil => rfl",
+        "    | cons b tl =>",
+        "      unfold tsListSort",
+        "      dsimp only",
+        "      rw [tsCmpConsistent_of_key]",
+        "      simp [tsStableSortCore_length]",
+        "",
+      ]
+    : [];
   const stmt = binders
-    ? `theorem ${theoremName} : ∀ ${binders}, ${hyps} ${o.leanName} ${vars} = ${n.leanName} ${vars} := ${proofBody}`
-    : `theorem ${theoremName} : ${o.leanName} = ${n.leanName} := ${proofBody}`;
+    ? `theorem ${theoremName} : ∀ ${binders}, ${hyps} ${oldApp} = ${newApp} := ${proofBody}`
+    : `theorem ${theoremName} : ${oldApp} = ${newApp} := ${proofBody}`;
   return [
     "-- Generated by reproof from the 'before' (old_) and 'after' (new_) TypeScript sources.",
     "-- Semantics: reproof subset -- pure functions over mathematical integers, booleans,",
@@ -1719,6 +1909,7 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "  · have hle : s.toList.length ≤ start.toNat := by omega",
     "    simp [hgt, List.drop_eq_nil_of_le hle]",
     "",
+    ...sortPrelude,
     ...(opaqueDecls ? [opaqueDecls, ""] : []),
     oldUnit.defsCode,
     "",
@@ -1732,7 +1923,10 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
 
 export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, bounds: ParamBound[] = []): string[] {
   const hypNames = bounds.flatMap((b) => [`${b.leanName}_lo`, `${b.leanName}_hi`]);
-  const allEntryParams = [...(oldUnit.entry.abstractParams ?? []), ...oldUnit.entry.params];
+  const allEntryParams = [
+    ...mergeEntryAbstractParams(oldUnit.entry.abstractParams, newUnit.entry.abstractParams),
+    ...oldUnit.entry.params,
+  ];
   const intros = [...allEntryParams.map((p) => p.leanName), ...hypNames].join(" ");
   const intro = intros ? `intro ${intros}; ` : "";
   const defsList = [
@@ -2175,6 +2369,32 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     );
   }
 
+  const sortCandidates: string[] = [];
+  if (bothDefsSrc.includes("tsListSort")) {
+    const sortDefs = [...defsList, "tsListFindIndex", "tsMapGet", "tsMapGetRev", "tsCmpSign"].join(", ");
+    const sortFullDefs = [
+      ...defsList,
+      "tsListSort",
+      "tsCmpConsistent",
+      "tsStableSortCore",
+      "tsSortInsert",
+      "tsCmpSign",
+      "tsListFindIndex",
+      "tsMapGet",
+      "tsMapGetRev",
+    ].join(", ");
+    const sortRichDefs = [...defsList, ...LOOP_LEMMAS, "tsListFindIndex", "tsMapGet", "tsMapGetRev", "tsCmpSign"].join(", ");
+    const cmpCloser = `(simp [${sortDefs}]; first | grind (splits := 32) | (cases _a <;> cases _b <;> simp [${sortDefs}] <;> try grind))`;
+    const cmpCloserMem = `(simp_all [${sortDefs}, List.mem_filter]; first | grind (splits := 32) | (cases _a <;> cases _b <;> simp_all [${sortDefs}] <;> try grind))`;
+    const sortStep = `(apply tsListSort_congr; intro _a _b _ha _hb; ${cmpCloser})`;
+    const sortStep2 = `(apply tsListSort_congr2; first | rfl | (simp [${sortRichDefs}]; try grind); intro _a _b _ha _hb; ${cmpCloserMem})`;
+    sortCandidates.push(
+      `by ${intro}simp only [${defs}]; repeat (first | rfl | ${sortStep} | congr 1); all_goals (try grind)`,
+      `by ${intro}simp only [${richDefs}]; repeat (first | rfl | ${sortStep2} | congr 1 | (split <;> try simp_all [${sortRichDefs}])); all_goals (try grind)`,
+      `by ${intro}simp [${sortFullDefs}, tsListSort_length_of_key]`,
+    );
+  }
+
   const candidates = [
     ...bounded,
     // Definitional equality: rename / extract-variable / extract-function /
@@ -2184,6 +2404,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     `by ${intro}cases ${boolParams[0] ?? ""} <;> simp [${defs}]`,
     `by ${intro}simp [${defs}]`,
     ...partialHelperCandidates,
+    ...sortCandidates,
     ...exceptCandidates,
     ...charCodeAtCandidates,
     ...findCandidates,

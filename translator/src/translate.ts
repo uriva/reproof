@@ -377,6 +377,8 @@ interface StmtCtx {
   mutVars: Set<string>;
   /** Local freshly-allocated arrays that may be mutated via .push(). */
   mutArrays: Set<string>;
+  /** Subset of `mutArrays` known to have no aliases or closure captures (safe for in-place `.sort()`). */
+  unaliasedArrays?: Set<string>;
   /** Local freshly-allocated maps (`{}` / `Object.create(null)`) that may be mutated via `m[k] = v`. */
   mutMaps?: Set<string>;
   /** Local maps created with `Object.create(null)` (safe against `__proto__` writes). */
@@ -720,6 +722,15 @@ export function translateSource(
         }
       }
     };
+    const recordReceiverTarget = (node: ts.Node): void => {
+      if (ts.isIdentifier(node)) {
+        mutatedIds.add(node.text);
+      } else if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+        recordReceiverTarget(node.expression);
+      } else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        recordReceiverTarget(node.expression);
+      }
+    };
     const walk = (n: ts.Node): void => {
       if (ts.isCallExpression(n)) {
         if (ts.isIdentifier(n.expression) && n.expression.text === "eval") {
@@ -727,7 +738,7 @@ export function translateSource(
         } else if (ts.isPropertyAccessExpression(n.expression)) {
           const prop = n.expression.name.text;
           if (MUTATING_METHOD_NAMES.has(prop)) {
-            recordTarget(n.expression.expression);
+            recordReceiverTarget(n.expression.expression);
           } else if (
             ts.isIdentifier(n.expression.expression) &&
             ((n.expression.expression.text === "Object" &&
@@ -1499,6 +1510,162 @@ export function translateSource(
     });
     return pname;
   };
+  const requireSortImplParam = (elemType: LeanType, at: ts.Node): string => {
+    if (!currentAbstracts) {
+      return fail(at, ".sort()/.toSorted() is only supported inside functions");
+    }
+    const pname = leanIdent(`tsImplSort_${typeKey(elemType)}`);
+    currentAbstracts.set(pname, {
+      tsName: pname,
+      leanName: pname,
+      type: funType(listType(listType("Int")), funType(listType(elemType), listType(elemType))),
+    });
+    return pname;
+  };
+  const canSortElemBeUndefined = (t: LeanType): boolean => {
+    if (t === "Unit") return true;
+    if (isOptionType(t) || isNullishType(t)) return true;
+    if (isAsyncType(t) || isExceptType(t) || isWorldValType(t)) return true;
+    if (isOpaqueType(t) && (t.name === "any" || t.name === "unknown")) return true;
+    return false;
+  };
+  const isFreshArrayExpr = (expr: ts.Expression, type: LeanType, env: Map<string, LeanType>): boolean => {
+    if (!isListType(type)) return false;
+    let cur = expr;
+    while (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur)
+    ) {
+      cur = cur.expression;
+    }
+    if (ts.isArrayLiteralExpression(cur)) return true;
+    if (ts.isConditionalExpression(cur)) {
+      return isFreshArrayExpr(cur.whenTrue, type, env) && isFreshArrayExpr(cur.whenFalse, type, env);
+    }
+    if (
+      ts.isCallExpression(cur) &&
+      ts.isPropertyAccessExpression(cur.expression) &&
+      !cur.expression.questionDotToken
+    ) {
+      const m = cur.expression.name.text;
+      if (
+        m === "slice" ||
+        m === "filter" ||
+        m === "map" ||
+        m === "flatMap" ||
+        m === "concat" ||
+        m === "split" ||
+        m === "toSorted"
+      ) {
+        return true;
+      }
+      if (m === "sort") {
+        return isFreshArrayExpr(cur.expression.expression, type, env);
+      }
+      if (
+        ts.isIdentifier(cur.expression.expression) &&
+        cur.expression.expression.text === "Object" &&
+        !env.has("Object") &&
+        (m === "keys" || m === "values" || m === "entries")
+      ) {
+        return true;
+      }
+      if (
+        ts.isIdentifier(cur.expression.expression) &&
+        cur.expression.expression.text === "Array" &&
+        !env.has("Array") &&
+        m === "from"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const NON_ESCAPING_ARRAY_METHODS = new Set([
+    "slice", "map", "filter", "flatMap", "reduce", "find", "findIndex", "indexOf",
+    "includes", "some", "every", "join", "concat", "at", "toSorted", "push", "splice", "sort",
+  ]);
+  /** Collect any candidate local array names that appear in a potentially-escaping
+   *  (aliasing or closure-capturing) position within `nodes`. */
+  const collectEscapedArrays = (
+    nodes: ts.Node | readonly ts.Node[],
+    candidates: ReadonlySet<string> | undefined,
+  ): Set<string> => {
+    const escaped = new Set<string>();
+    if (!candidates || candidates.size === 0) return escaped;
+    const isNonEscapingUse = (id: ts.Identifier): boolean => {
+      let cur: ts.Node = id;
+      while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) {
+        cur = cur.parent;
+      }
+      const p = cur.parent;
+      if (!p) return false;
+      if (ts.isSpreadElement(p) && p.expression === cur) return true;
+      if (ts.isForOfStatement(p) && p.expression === cur) return true;
+      if (ts.isElementAccessExpression(p) && p.expression === cur) return true;
+      if (ts.isTypeOfExpression(p) && p.expression === cur) return true;
+      if (ts.isPropertyAccessExpression(p) && p.expression === cur) {
+        if (p.name.text === "length") return true;
+        if (
+          p.parent &&
+          ts.isCallExpression(p.parent) &&
+          p.parent.expression === p &&
+          NON_ESCAPING_ARRAY_METHODS.has(p.name.text)
+        ) {
+          return true;
+        }
+      }
+      if (
+        ts.isCallExpression(p) &&
+        p.arguments.includes(cur as ts.Expression) &&
+        ts.isPropertyAccessExpression(p.expression) &&
+        ts.isIdentifier(p.expression.expression) &&
+        p.expression.expression.text === "Array" &&
+        p.expression.name.text === "isArray"
+      ) {
+        return true;
+      }
+      return false;
+    };
+    const walk = (n: ts.Node, inClosure: boolean): void => {
+      const nextClosure =
+        inClosure ||
+        ts.isFunctionDeclaration(n) ||
+        ts.isArrowFunction(n) ||
+        ts.isFunctionExpression(n);
+      if (ts.isIdentifier(n) && candidates.has(n.text)) {
+        const p = n.parent;
+        const isPropNameOnly =
+          p &&
+          ((ts.isPropertyAccessExpression(p) && p.name === n) ||
+            (ts.isPropertyAssignment(p) && p.name === n) ||
+            (ts.isBindingElement(p) && p.propertyName === n) ||
+            (ts.isVariableDeclaration(p) && p.name === n));
+        if (!isPropNameOnly) {
+          if (nextClosure || !isNonEscapingUse(n)) {
+            escaped.add(n.text);
+          }
+        }
+      }
+      ts.forEachChild(n, (c) => walk(c, nextClosure));
+    };
+    if (Array.isArray(nodes)) {
+      for (const n of nodes) walk(n, false);
+    } else {
+      walk(nodes as ts.Node, false);
+    }
+    return escaped;
+  };
+  const dropEscapedUnaliased = (ctx: StmtCtx, nodes: ts.Node | readonly ts.Node[]): StmtCtx => {
+    if (!ctx.unaliasedArrays || ctx.unaliasedArrays.size === 0) return ctx;
+    const escaped = collectEscapedArrays(nodes, ctx.unaliasedArrays);
+    if (escaped.size === 0) return ctx;
+    const next = new Set(ctx.unaliasedArrays);
+    for (const v of escaped) next.delete(v);
+    return { ...ctx, unaliasedArrays: next };
+  };
   const NULL_LIT_TYPE: LeanType = opaqueType("__reproof_null_placeholder__");
   const UNDEF_LIT_TYPE: LeanType = opaqueType("__reproof_undef_placeholder__");
   const isNullLitType = (t: LeanType): boolean => isOpaqueType(t) && t.name === "__reproof_null_placeholder__";
@@ -1508,6 +1675,7 @@ export function translateSource(
     if (names.size === 0) return ctx;
     const nextMutVars = new Set(ctx.mutVars);
     const nextMutArrays = new Set(ctx.mutArrays);
+    const nextUnaliasedArrays = new Set(ctx.unaliasedArrays ?? []);
     const nextMutMaps = new Set(ctx.mutMaps ?? []);
     const nextNullProtoMaps = new Set(ctx.nullProtoMaps ?? []);
     const nextStaticMaps = new Map(ctx.localStaticMaps ?? []);
@@ -1525,6 +1693,7 @@ export function translateSource(
     for (const n of names) {
       nextMutVars.delete(n);
       nextMutArrays.delete(n);
+      nextUnaliasedArrays.delete(n);
       nextMutMaps.delete(n);
       nextNullProtoMaps.delete(n);
       nextStaticMaps.delete(n);
@@ -1546,6 +1715,7 @@ export function translateSource(
       ...ctx,
       mutVars: nextMutVars,
       mutArrays: nextMutArrays,
+      unaliasedArrays: nextUnaliasedArrays,
       mutMaps: nextMutMaps,
       nullProtoMaps: nextNullProtoMaps,
       localStaticMaps: nextStaticMaps,
@@ -5246,7 +5416,7 @@ export function translateSource(
     }
   };
 
-  const emptyCtx: StmtCtx = { mutVars: new Set(), mutArrays: new Set(), inAsync: false };
+  const emptyCtx: StmtCtx = { mutVars: new Set(), mutArrays: new Set(), unaliasedArrays: new Set(), inAsync: false };
   interface PointFreeFn {
     name: string;
     leanName: string;
@@ -5912,6 +6082,7 @@ export function translateSource(
     const bodyCtx: StmtCtx = {
       mutVars: collectReassignedParams(node.body, plainLambdaParams),
       mutArrays: new Set(),
+      unaliasedArrays: new Set(),
       inAsync: isAsync,
       canUseWorldState: Boolean(outerSctx.canUseWorldState && !isAsync && !lambdaInExcept),
       inExcept: lambdaInExcept,
@@ -6069,6 +6240,127 @@ export function translateSource(
     return fail(at, "unsupported binding pattern");
   };
 
+  /** Translate `.sort(cmp)` / `.toSorted(cmp)` with a pure 2-arg numeric comparator. */
+  const transSortCall = (
+    expr: ts.CallExpression,
+    recvCode: string,
+    recvType: { kind: "list"; elem: LeanType },
+    env: Map<string, LeanType>,
+    sctx: StmtCtx,
+    disallowIdent?: string,
+  ): TypedExpr => {
+    if (expr.arguments.length === 0) {
+      return fail(
+        expr,
+        `.${ts.isPropertyAccessExpression(expr.expression) ? expr.expression.name.text : "sort"}() without a comparator sorts lexicographically by string coercion and is not supported; pass an explicit pure numeric comparator (a, b) => ...`,
+      );
+    }
+    if (expr.arguments.length !== 1) {
+      return fail(expr, `.sort()/.toSorted() takes exactly 1 comparator argument`);
+    }
+    const elemType = recvType.elem;
+    if (canSortElemBeUndefined(elemType)) {
+      return fail(
+        expr,
+        `.sort()/.toSorted() on arrays with nullable/optional/unknown elements (${leanTypeCode(elemType)}) is not supported (JS moves undefined elements to the end without calling the comparator)`,
+      );
+    }
+    const cbNode = expr.arguments[0]!;
+    if (disallowIdent && exprReferencesAny(cbNode, new Set([disallowIdent]))) {
+      return fail(
+        cbNode,
+        `.sort() comparator cannot read '${disallowIdent}' while it is being sorted in place (intermediate array state is implementation-defined in JS)`,
+      );
+    }
+    const cmpSctx: StmtCtx = {
+      ...sctx,
+      canUseWorldState: false,
+      mutArrays: new Set(),
+      unaliasedArrays: new Set(),
+      mutMaps: undefined,
+    };
+    let cmpCode: string;
+    if (ts.isArrowFunction(cbNode) || ts.isFunctionExpression(cbNode)) {
+      if (hasAsyncModifier(cbNode)) {
+        return fail(cbNode, "async comparators inside .sort()/.toSorted() are not supported");
+      }
+      if (cbNode.parameters.length !== 2) {
+        return fail(cbNode, ".sort()/.toSorted() comparator must take exactly 2 parameters (a, b)");
+      }
+      const p0 = cbNode.parameters[0]!;
+      const p1 = cbNode.parameters[1]!;
+      if (
+        p0.dotDotDotToken ||
+        p1.dotDotDotToken ||
+        p0.initializer ||
+        p1.initializer ||
+        p0.questionToken ||
+        p1.questionToken
+      ) {
+        return fail(cbNode, ".sort()/.toSorted() comparator rest/default/optional parameters are not supported");
+      }
+      const overrides = new Map<string, LeanType>();
+      if (ts.isIdentifier(p0.name)) overrides.set(p0.name.text, elemType);
+      else overrides.set("__param0__", elemType);
+      if (ts.isIdentifier(p1.name)) overrides.set(p1.name.text, elemType);
+      else overrides.set("__param1__", elemType);
+      const cb = transLambda(cbNode, env, overrides, "Int", cmpSctx);
+      const t1 = cb.type as FunLeanType;
+      const t2 = t1.cod as FunLeanType;
+      if (isExceptType(t2.cod) || isWorldValType(t2.cod) || isAsyncType(t2.cod)) {
+        return fail(cbNode, "throwing, async, or effectful comparators inside .sort()/.toSorted() are not supported");
+      }
+      if (t2.cod !== "Int") {
+        return fail(cbNode, `.sort()/.toSorted() comparator must return a finite number (got ${leanTypeCode(t2.cod)})`);
+      }
+      cmpCode = cb.code;
+    } else {
+      const cb = transExpr(cbNode, env, funType(elemType, funType(elemType, "Int")), cmpSctx);
+      if (isExceptType(cb.type) || isWorldValType(cb.type) || isAsyncType(cb.type)) {
+        return fail(cbNode, "throwing, async, or effectful comparators inside .sort()/.toSorted() are not supported");
+      }
+      if (
+        !isFunType(cb.type) ||
+        !isFunType(cb.type.cod) ||
+        !sameLeanType(cb.type.dom, elemType) ||
+        !sameLeanType(cb.type.cod.dom, elemType) ||
+        cb.type.cod.cod !== "Int"
+      ) {
+        return fail(
+          cbNode,
+          `.sort()/.toSorted() comparator must be a pure 2-argument numeric function (${leanTypeCode(elemType)} -> ${leanTypeCode(elemType)} -> Int)`,
+        );
+      }
+      cmpCode = cb.code;
+    }
+    const implSortFn = requireSortImplParam(elemType, expr);
+    return { code: `(tsListSort ${implSortFn} ${cmpCode} ${recvCode})`, type: recvType };
+  };
+
+  /** Match `(localArr).sort(cmp)` when `localArr` is an unaliased local fresh array. */
+  const matchUnaliasedLocalSort = (
+    rawExpr: ts.Expression,
+    env: Map<string, LeanType>,
+    sctx: StmtCtx,
+  ): { call: ts.CallExpression; vName: string; curType: { kind: "list"; elem: LeanType } } | undefined => {
+    let cur = rawExpr;
+    while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+    if (
+      ts.isCallExpression(cur) &&
+      ts.isPropertyAccessExpression(cur.expression) &&
+      !cur.expression.questionDotToken &&
+      cur.expression.name.text === "sort" &&
+      ts.isIdentifier(cur.expression.expression)
+    ) {
+      const vName = cur.expression.expression.text;
+      const curType = env.get(vName);
+      if (curType && isListType(curType) && sctx.unaliasedArrays?.has(vName)) {
+        return { call: cur, vName, curType };
+      }
+    }
+    return undefined;
+  };
+
   /** Translate a 1-arg list callback (used by .map/.filter/.find/.some/.every/.flatMap/.then). */
   const transUnaryCb = (
     cbNode: ts.Expression,
@@ -6088,6 +6380,7 @@ export function translateSource(
           ...cbSctx,
           mutVars: new Set(),
           mutArrays: new Set(),
+          unaliasedArrays: new Set(),
           mutMaps: undefined,
           inAsync: hasAsyncModifier(cbNode),
           inExcept: false,
@@ -8119,6 +8412,7 @@ export function translateSource(
             ...stripped,
             mutVars: collectReassignedParams(cbNode.body, plainCbParams),
             mutArrays: new Set(),
+            unaliasedArrays: new Set(),
             mutMaps: undefined,
             inAsync: hasAsyncModifier(cbNode),
             inExcept: false,
@@ -8545,6 +8839,7 @@ export function translateSource(
                     ...stripped,
                     mutVars: collectReassignedParams(cbNode.body, plainCbParams),
                     mutArrays: new Set(),
+                    unaliasedArrays: new Set(),
                     mutMaps: undefined,
                     inAsync: hasAsyncModifier(cbNode),
                     inExcept: false,
@@ -8719,6 +9014,25 @@ export function translateSource(
           const idx = transExpr(expr.arguments[0]!, env, "Int", sctx);
           if (idx.type !== "Int") return fail(expr.arguments[0]!, `.charCodeAt() index must be Int (got ${leanTypeCode(idx.type)})`);
           return { code: `(tsStringCharCodeAt ${recv.code} ${idx.code})`, type: charCodeType };
+        }
+        if (prop === "sort" || prop === "toSorted") {
+          if (expr.expression.questionDotToken) {
+            return fail(expr, `optional chaining '?.${prop}()' is not supported`);
+          }
+          const recvRaw = transMethodRecv(undefined);
+          if (isWorldValType(recvRaw.type)) {
+            return fail(expr, `effectful receiver inside .${prop}() is not supported in the Lean subset`);
+          }
+          return bindExcept(recvRaw, env, (recvCode, recvType) => {
+            if (!isListType(recvType)) return fail(objNode, `.${prop}() needs a list receiver (got ${leanTypeCode(recvType)})`);
+            if (prop === "sort" && !isFreshArrayExpr(objNode, recvType, env)) {
+              return fail(
+                expr,
+                "cannot call '.sort()' on a non-fresh array expression in value position (in-place mutation may alias); sort a fresh copy like '[...arr].sort(...)' / 'arr.slice().sort(...)' or call 'arr.sort(...)' as a statement on an unaliased local array",
+              );
+            }
+            return transSortCall(expr, recvCode, recvType, env, sctx);
+          });
         }
         if (prop === "slice") {
           if (expr.arguments.length > 2) fail(expr, `slice takes 0, 1, or 2 arguments ([start[, stop]]), got ${expr.arguments.length}`);
@@ -11640,16 +11954,22 @@ export function translateSource(
           recordStepExprMut(e);
           return;
         }
-        // arr.push(val)
+        // arr.push(val) / arr.sort(cmp)
         if (
           ts.isCallExpression(e) &&
           ts.isPropertyAccessExpression(e.expression) &&
-          e.expression.name.text === "push" &&
+          !e.expression.questionDotToken &&
+          (e.expression.name.text === "push" || e.expression.name.text === "sort") &&
           ts.isIdentifier(e.expression.expression)
         ) {
           const v = e.expression.expression.text;
+          const m = e.expression.name.text;
           if (!innerBound.has(v)) {
-            if (!sctx.mutArrays.has(v)) {
+            if (m === "sort") {
+              if (!sctx.unaliasedArrays?.has(v)) {
+                fail(e, `cannot call '${v}.sort()' on a parameter, non-local, or aliased array (would mutate shared array)`);
+              }
+            } else if (!sctx.mutArrays.has(v)) {
               fail(e, `cannot call '${v}.push()' on a parameter or non-local array (would mutate caller's array)`);
             }
             mutated.add(v);
@@ -12367,11 +12687,13 @@ export function translateSource(
 
       const tryCtx: StmtCtx = {
         ...sctx,
+        unaliasedArrays: new Set(),
         inExcept: true,
         switchBreakRest: undefined,
         tryTarget: { mode, stateVars: mutTryVars, stateType, retType: outerRetType },
       };
       const tryBody = transStmts(tryStmts, new Map(envIn), tryCtx);
+      const afterTrySctx = dropEscapedUnaliased(sctx, first.tryBlock);
 
       const rebindState = (stVar: string, innerCode: string): string => {
         let code = innerCode;
@@ -12400,8 +12722,8 @@ export function translateSource(
       const catchParamLean = catchVarName ? leanIdent(catchVarName) : undefined;
       if (catchVarName) catchEnv.set(catchVarName, "TsErr");
       const catchCtx: StmtCtx = catchVarName
-        ? stripShadowedFromCtx(sctx, new Set([catchVarName]))
-        : sctx;
+        ? stripShadowedFromCtx(afterTrySctx, new Set([catchVarName]))
+        : afterTrySctx;
       const catchResult = transStmts([...catchStmts, ...rest], catchEnv, catchCtx);
       const wrapCatchBody = (bodyCode: string): string =>
         catchParamLean ? `(let ${catchParamLean} : TsErr := ${catchTmp}; ${bodyCode})` : bodyCode;
@@ -12434,7 +12756,7 @@ export function translateSource(
         };
       }
 
-      const fallResult = transStmts(rest, new Map(envIn), sctx);
+      const fallResult = transStmts(rest, new Map(envIn), afterTrySctx);
       if (mode === "fallOnly") {
         const [fallU, catchU] = unifyBranches(fallResult, catchResult, first, "'try/catch'");
         if (mutTryVars.length === 0) {
@@ -12486,7 +12808,10 @@ export function translateSource(
         if (sctx.expectedReturnNode) {
           checkNarrowedTagCompat(retExpr, sctx.expectedReturnNode.node, sctx.expectedReturnNode.env, sctx);
         }
-        const valRaw = transExpr(retExpr, envIn, retType, sctx);
+        const localSortRet = matchUnaliasedLocalSort(retExpr, envIn, sctx);
+        const valRaw = localSortRet
+          ? transSortCall(localSortRet.call, leanIdent(localSortRet.vName), localSortRet.curType, envIn, sctx, localSortRet.vName)
+          : transExpr(retExpr, envIn, retType, sctx);
         return bindStmtExcept(valRaw, envIn, sctx, first, loopStateVars, (vCode, vType) => {
           recordPureNonPrimRead(first, vType);
           if (directOption && (isOptionType(vType) || isNullishType(vType) || isNullishLitType(vType))) {
@@ -12537,7 +12862,10 @@ export function translateSource(
       if (sctx.expectedReturnNode) {
         checkNarrowedTagCompat(retExpr, sctx.expectedReturnNode.node, sctx.expectedReturnNode.env, sctx);
       }
-      const val = transExpr(retExpr, envIn, expRaw, retCtx);
+      const localSortRet = matchUnaliasedLocalSort(retExpr, envIn, retCtx);
+      const val = localSortRet
+        ? transSortCall(localSortRet.call, leanIdent(localSortRet.vName), localSortRet.curType, envIn, retCtx, localSortRet.vName)
+        : transExpr(retExpr, envIn, expRaw, retCtx);
       const valInner = isWorldExceptType(val.type)
         ? (val.type.snd as ExceptLeanType).elem
         : isWorldValType(val.type)
@@ -12600,8 +12928,9 @@ export function translateSource(
                 const env2 = new Map(envIn);
                 env2.set(arrName, listT);
                 const sctx2: StmtCtx = {
-                  ...sctx,
+                  ...dropEscapedUnaliased(sctx, [countExpr, fillExpr]),
                   mutArrays: new Set([...sctx.mutArrays, arrName]),
+                  unaliasedArrays: new Set([...(dropEscapedUnaliased(sctx, [countExpr, fillExpr]).unaliasedArrays ?? []), arrName]),
                   mutVars: isLet ? new Set([...sctx.mutVars, arrName]) : sctx.mutVars,
                 };
                 const inner = transStmts(rest.slice(1), env2, sctx2, loopStateVars);
@@ -12720,10 +13049,11 @@ export function translateSource(
             const wrap = preparePattern(decl.name, tmp, init.type, env2, decl, curCtx, freshArrs);
             const boundNames = new Set<string>();
             collectBindingNames(decl.name, boundNames);
-            const stripped = stripShadowedFromCtx(curCtx, boundNames);
+            const stripped = stripShadowedFromCtx(dropEscapedUnaliased(curCtx, declInit), boundNames);
             const nextCtx: StmtCtx = {
               ...stripped,
               mutArrays: new Set([...stripped.mutArrays, ...freshArrs]),
+              unaliasedArrays: new Set([...(stripped.unaliasedArrays ?? []), ...freshArrs]),
             };
             const inner = go(i + 1, env2, nextCtx);
             return { code: `(let ${tmp} : ${leanTypeCode(init.type)} := ${init.code}; ${wrap(inner.code)})`, type: inner.type, ...(inner.undefOnly ? { undefOnly: true } : {}) };
@@ -12813,6 +13143,67 @@ export function translateSource(
             }
           }
         }
+        // Handle `const sorted = localArr.sort(cmp);` on an unaliased local fresh array.
+        const localSortInit = matchUnaliasedLocalSort(declInit, env, curCtx);
+        if (localSortInit) {
+          const sortedRaw = transSortCall(
+            localSortInit.call,
+            leanIdent(localSortInit.vName),
+            localSortInit.curType,
+            env,
+            curCtx,
+            localSortInit.vName,
+          );
+          const init = annotated
+            ? coerceExpr(sortedRaw, annotated, decl, `variable '${declName.text}'`)
+            : sortedRaw;
+          const env2 = new Map(env);
+          env2.set(declName.text, init.type);
+          const baseAfter = stripShadowedFromCtx(
+            dropEscapedUnaliased(curCtx, localSortInit.call.arguments[0]!),
+            new Set([declName.text]),
+          );
+          const srcName = localSortInit.vName;
+          const srcUsedAfter =
+            decls.slice(i + 1).some((d) => d.initializer && exprReferencesAny(d.initializer, new Set([srcName]))) ||
+            stmtsReferenceIdent(rest, srcName);
+          const nextMutArrays = new Set(baseAfter.mutArrays);
+          const nextUnaliased = new Set(baseAfter.unaliasedArrays ?? []);
+          if (!srcUsedAfter || declName.text === srcName) {
+            nextMutArrays.delete(srcName);
+            nextUnaliased.delete(srcName);
+            nextMutArrays.add(declName.text);
+            nextUnaliased.add(declName.text);
+          } else {
+            // `declName` and `srcName` alias the same sorted array: forbid later mutation on both.
+            nextMutArrays.delete(srcName);
+            nextUnaliased.delete(srcName);
+            nextMutArrays.delete(declName.text);
+            nextUnaliased.delete(declName.text);
+          }
+          const nextMutVars = new Set(baseAfter.mutVars);
+          if (isLet) nextMutVars.add(declName.text);
+          else nextMutVars.delete(declName.text);
+          const nextCtx: StmtCtx = {
+            ...baseAfter,
+            mutVars: nextMutVars,
+            mutArrays: nextMutArrays,
+            unaliasedArrays: nextUnaliased,
+          };
+          const inner = go(i + 1, env2, nextCtx);
+          const srcLean = leanIdent(srcName);
+          const dstLean = leanIdent(declName.text);
+          const wrapped =
+            declName.text === srcName
+              ? `(let ${dstLean} : ${leanTypeCode(init.type)} := ${init.code}; ${inner.code})`
+              : `(let ${srcLean} : ${leanTypeCode(localSortInit.curType)} := ${sortedRaw.code}; (let ${dstLean} : ${leanTypeCode(init.type)} := ${srcLean}; ${inner.code}))`;
+          return {
+            code: wrapped,
+            type: inner.type,
+            ...(inner.undefOnly ? { undefOnly: true } : {}),
+            ...(inner.nullOnly ? { nullOnly: true } : {}),
+          };
+        }
         const initRaw = transExpr(declInit, env, effectiveExpected, curCtx);
         return bindStmtExcept(initRaw, env, curCtx, decl, loopStateVars, (initCode, initType) => {
           const effAnnotated =
@@ -12824,12 +13215,10 @@ export function translateSource(
           const init = effAnnotated ? coerceExpr({ code: initCode, type: initType }, effAnnotated, decl, `variable '${declName.text}'`) : { code: initCode, type: initType };
           const env2 = new Map(env);
           env2.set(declName.text, init.type);
-          const isFreshArray =
-            ts.isArrayLiteralExpression(declInit) ||
-            (ts.isCallExpression(declInit) &&
-              ts.isPropertyAccessExpression(declInit.expression) &&
-              declInit.expression.name.text === "slice" &&
-              isListType(init.type));
+          const isFreshArray = isFreshArrayExpr(declInit, init.type, env);
+          const afterInitUnaliased = new Set(dropEscapedUnaliased(curCtx, declInit).unaliasedArrays ?? []);
+          if (isFreshArray) afterInitUnaliased.add(declName.text);
+          else afterInitUnaliased.delete(declName.text);
           const isFreshMap = (isEmptyObjInit || isNullProtoInit) && isFunType(init.type) && (init.type.dom === "String" || init.type.dom === "Int");
           const nextStaticMaps = new Map(curCtx.localStaticMaps ?? []);
           if (!isLet && !isExceptType(initRaw.type) && initRaw.staticMap && !isFreshMap) nextStaticMaps.set(declName.text, initRaw.staticMap);
@@ -12917,10 +13306,14 @@ export function translateSource(
           const nextMutVars = new Set(curCtx.mutVars);
           if (isLet) nextMutVars.add(declName.text);
           else nextMutVars.delete(declName.text);
+          const nextMutArrays = new Set(curCtx.mutArrays);
+          if (isFreshArray) nextMutArrays.add(declName.text);
+          else nextMutArrays.delete(declName.text);
           const nextCtx: StmtCtx = {
             ...curCtx,
             mutVars: nextMutVars,
-            mutArrays: isFreshArray ? new Set([...curCtx.mutArrays, declName.text]) : curCtx.mutArrays,
+            mutArrays: nextMutArrays,
+            unaliasedArrays: afterInitUnaliased,
             mutMaps: nextMutMaps,
             nullProtoMaps: nextNullProtoMaps,
             localStaticMaps: nextStaticMaps,
@@ -12991,7 +13384,7 @@ export function translateSource(
             const vLean = leanIdent(vName);
             const kv = freshVar("mapK", envIn);
             const updated = `(fun (${kv} : ${curType.dom}) => if (decide (${kv} = ${kCode})) then ${valCode} else (${vLean} ${kv}))`;
-            const inner = transStmts(rest, envIn, sctx, loopStateVars);
+            const inner = transStmts(rest, envIn, dropEscapedUnaliased(sctx, e), loopStateVars);
             return { code: `(let ${vLean} : ${leanTypeCode(curType)} := ${updated}; ${inner.code})`, type: inner.type };
           });
         });
@@ -13020,7 +13413,10 @@ export function translateSource(
               : "*";
             nextExpr = { code: `(${leanIdent(vName)} ${opStr} ${rhs.code})`, type: "Int" };
           }
-          const inner = transStmts(rest, envIn, sctx, loopStateVars);
+          const afterAssignCtx = dropEscapedUnaliased(sctx, e.right);
+          const nextUnaliased = new Set(afterAssignCtx.unaliasedArrays ?? []);
+          nextUnaliased.delete(vName);
+          const inner = transStmts(rest, envIn, { ...afterAssignCtx, unaliasedArrays: nextUnaliased }, loopStateVars);
           return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := ${nextExpr.code}; ${inner.code})`, type: inner.type };
         });
       }
@@ -13053,7 +13449,7 @@ export function translateSource(
         const valRaw = transExpr(e.arguments[0]!, envIn, curType.elem, sctx);
         return bindStmtExcept(valRaw, envIn, sctx, e, loopStateVars, (vCode, vType) => {
           const val = coerceExpr({ code: vCode, type: vType }, curType.elem, e.arguments[0]!, `${vName}.push()`);
-          const inner = transStmts(rest, envIn, sctx, loopStateVars);
+          const inner = transStmts(rest, envIn, dropEscapedUnaliased(sctx, e), loopStateVars);
           return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := (${leanIdent(vName)} ++ [${val.code}]); ${inner.code})`, type: inner.type };
         });
       }
@@ -13077,12 +13473,34 @@ export function translateSource(
           const valRaw = transExpr(e.arguments[2]!, envIn, curType.elem, sctx);
           return bindStmtExcept(valRaw, envIn, sctx, e.arguments[2]!, loopStateVars, (vCode, vType) => {
             const val = coerceExpr({ code: vCode, type: vType }, curType.elem, e.arguments[2]!, `${vName}.splice()`);
-            const inner = transStmts(rest, envIn, sctx, loopStateVars);
+            const inner = transStmts(rest, envIn, dropEscapedUnaliased(sctx, e), loopStateVars);
             const vLean = leanIdent(vName);
             const spliced = `(((tsListSlice ${vLean} 0 ${idxCode}) ++ [${val.code}]) ++ (tsListSlice ${vLean} ${idxCode} (${vLean}.length : Int)))`;
             return { code: `(let ${vLean} : ${leanTypeCode(curType)} := ${spliced}; ${inner.code})`, type: inner.type };
           });
         });
+      }
+      // localArr.sort(cmp)
+      if (
+        ts.isCallExpression(e) &&
+        ts.isPropertyAccessExpression(e.expression) &&
+        !e.expression.questionDotToken &&
+        e.expression.name.text === "sort" &&
+        ts.isIdentifier(e.expression.expression)
+      ) {
+        const vName = e.expression.expression.text;
+        const curType = envIn.get(vName);
+        if (!curType || !isListType(curType)) return fail(e, `'${vName}' must be a local array for .sort()`);
+        if (!sctx.unaliasedArrays?.has(vName)) {
+          return fail(
+            e,
+            `cannot call '${vName}.sort()' on a parameter, global, or potentially-aliased array (would mutate shared array); copy first with '[...${vName}].sort(...)'`,
+          );
+        }
+        const sorted = transSortCall(e, leanIdent(vName), curType, envIn, sctx, vName);
+        const nextCtx = dropEscapedUnaliased(sctx, e.arguments[0]!);
+        const inner = transStmts(rest, envIn, nextCtx, loopStateVars);
+        return { code: `(let ${leanIdent(vName)} : ${leanTypeCode(curType)} := ${sorted.code}; ${inner.code})`, type: inner.type };
       }
       // Void effect statement inside a void-effect function: thread TsWorld through the call!
       if (sctx.inVoidEffect) {
@@ -13330,6 +13748,7 @@ export function translateSource(
     }
 
     if (ts.isIfStatement(first)) {
+      sctx = dropEscapedUnaliased(sctx, first.expression);
       // Join-point lowering for sequential pure-mutation `if` statements (e.g. `if (c) { fields.push(...); }`)
       // so `rest` is emitted once instead of duplicated exponentially across 2^N paths.
       const isRealRest = rest.length > 0 && !(rest.length === 1 && rest[0]!.pos < 0 && ts.isReturnStatement(rest[0]!));
@@ -13399,9 +13818,15 @@ export function translateSource(
             if (
               ts.isCallExpression(s) &&
               ts.isPropertyAccessExpression(s.expression) &&
-              s.expression.name.text === "push"
+              !s.expression.questionDotToken &&
+              (s.expression.name.text === "push" || s.expression.name.text === "sort")
             ) {
-              if (ts.isIdentifier(s.expression.expression) && sctx.mutArrays.has(s.expression.expression.text)) {
+              if (
+                ts.isIdentifier(s.expression.expression) &&
+                (s.expression.name.text === "sort"
+                  ? sctx.unaliasedArrays?.has(s.expression.expression.text)
+                  : sctx.mutArrays.has(s.expression.expression.text))
+              ) {
                 mutated.add(s.expression.expression.text);
               } else {
                 ok = false;
@@ -13413,7 +13838,8 @@ export function translateSource(
           scanStmt(node);
           return ok ? mutated : undefined;
         };
-        const mutatedByIf = collectPureIfMutated(first);
+        const mutatedByIf =
+          collectEscapedArrays(first, sctx.unaliasedArrays).size === 0 ? collectPureIfMutated(first) : undefined;
         if (mutatedByIf && mutatedByIf.size === 1) {
           const [targetVar] = mutatedByIf;
           const targetType = envIn.get(targetVar!);
@@ -13423,7 +13849,7 @@ export function translateSource(
             return bindStmtExcept(ifOnly, envIn, sctx, first, undefined, (vCode, vType) => {
               const nextEnv = new Map(envIn);
               nextEnv.set(targetVar!, vType);
-              const tail = transStmts(rest, nextEnv, sctx, undefined);
+              const tail = transStmts(rest, nextEnv, dropEscapedUnaliased(sctx, first), undefined);
               return {
                 code: `(let ${leanIdent(targetVar!)} : ${leanTypeCode(vType)} := ${vCode}; ${tail.code})`,
                 type: tail.type,
@@ -13984,6 +14410,7 @@ export function translateSource(
     }
 
     if (ts.isSwitchStatement(first)) {
+      sctx = dropEscapedUnaliased(sctx, first.expression);
       const unwrapSingleBlock = (stmts: readonly ts.Statement[]): readonly ts.Statement[] =>
         stmts.length === 1 && ts.isBlock(stmts[0]!) ? unwrapSingleBlock(stmts[0]!.statements) : stmts;
       const stripTrailingBreak = (rawStmts: readonly ts.Statement[]): { body: ts.Statement[]; hasBreak: boolean } => {
@@ -14400,6 +14827,7 @@ export function translateSource(
     if (extraNames) for (const n of extraNames) names.add(n);
     const stripped = stripShadowedFromCtx(sctx, names);
     const nextMutArrays = new Set([...stripped.mutArrays, ...freshArrs]);
+    const nextUnaliasedArrays = new Set([...(stripped.unaliasedArrays ?? []), ...freshArrs]);
     const nextProtoFree = new Set(stripped.protoFreeStrings ?? []);
     if (extraProtoFreeKeys) {
       for (const pk of extraProtoFreeKeys) nextProtoFree.add(pk);
@@ -14407,6 +14835,7 @@ export function translateSource(
     return {
       ...stripped,
       mutArrays: nextMutArrays,
+      unaliasedArrays: nextUnaliasedArrays,
       protoFreeStrings: nextProtoFree,
       loopBreak: undefined,
       switchBreakRest: undefined,
@@ -14464,7 +14893,8 @@ export function translateSource(
     if (bindElemInBody) bodyEnv.set(elemVarName, elemType);
     const freshArrs = new Set<string>();
     const patWrap = elemPat ? preparePattern(elemPat.pat, elemLean, elemType, bodyEnv, elemPat.at, sctx, freshArrs) : undefined;
-    const baseBodySctxRaw = shadowLoopBindings(sctx, elemPat ? elemPat.pat : undefined, elemVarName, freshArrs, extraShadowNames, bindElemInBody, extraProtoFreeKeys);
+    const afterLoopSctx = dropEscapedUnaliased(sctx, [...bodyStmts, ...guardExprs]);
+    const baseBodySctxRaw = shadowLoopBindings(afterLoopSctx, elemPat ? elemPat.pat : undefined, elemVarName, freshArrs, extraShadowNames, bindElemInBody, extraProtoFreeKeys);
     const loopThreadsWorld = mutated.includes(WORLD_VAR);
     const baseBodySctx: StmtCtx = loopThreadsWorld ? baseBodySctxRaw : { ...baseBodySctxRaw, canUseWorldState: false };
 
@@ -14489,7 +14919,7 @@ export function translateSource(
       const bodySctx: StmtCtx = continueStep ? { ...baseBodySctx, loopContinueStep: continueStep } : baseBodySctx;
       const bodyResult = transStmts(bodyStmts, bodyEnv, bodySctx, mutated);
       const wrappedBody = patWrap ? patWrap(bodyResult.code) : bodyResult.code;
-      const afterLoopRaw = transStmts(rest, envIn, sctx, outerLoopState);
+      const afterLoopRaw = transStmts(rest, envIn, afterLoopSctx, outerLoopState);
       const afterLoop = loopThreadsWorld && !outerLoopState ? liftToWorldVal(afterLoopRaw) : afterLoopRaw;
 
       if (mutated.length === 1) {
@@ -14718,7 +15148,7 @@ export function translateSource(
           const afterEnv = new Map(envIn);
           afterEnv.set(retVar!, retSlotType!);
           const rVar = freshVar("retVal", afterEnv);
-          const fallbackRaw = transStmts(rest, afterEnv, sctx, outerLoopState);
+          const fallbackRaw = transStmts(rest, afterEnv, afterLoopSctx, outerLoopState);
           const retValProj = stateVars.length === 1 ? resVar : tupleProj(resVar, 0, stateVars.length);
           const outerRetCode = outerEarly.directOption ? rVar : `(some ${rVar})`;
           const propagateCode = emitLoopStateTuple(envIn, sctx, outerLoopState, { returnCode: outerRetCode }).code;
@@ -14740,7 +15170,7 @@ export function translateSource(
         const afterEnv = new Map(envIn);
         afterEnv.set(retVar!, retSlotType!);
         const rVar = freshVar("retVal", afterEnv);
-        const afterSctx: StmtCtx = sctx.expectedReturn ? sctx : { ...sctx, expectedReturn: retType! };
+        const afterSctx: StmtCtx = afterLoopSctx.expectedReturn ? afterLoopSctx : { ...afterLoopSctx, expectedReturn: retType! };
         const fallbackRaw = transStmts(rest, afterEnv, afterSctx, undefined);
         const retUsesWorld = loopThreadsWorld || isWorldValType(fallbackRaw.type);
         const fallback = retUsesWorld ? liftToWorldVal(fallbackRaw) : fallbackRaw;
@@ -14767,7 +15197,7 @@ export function translateSource(
 
       // Break-only (no early return): unpack mutated variables and continue with `rest` (supports nested loops via `outerLoopState`).
       const resVar = freshVar("loopRes", envIn);
-      const afterLoopRaw = transStmts(rest, envIn, sctx, outerLoopState);
+      const afterLoopRaw = transStmts(rest, envIn, afterLoopSctx, outerLoopState);
       const afterLoop = loopThreadsWorld && !outerLoopState ? liftToWorldVal(afterLoopRaw) : afterLoopRaw;
       let afterCode = afterLoop.code;
       for (let i = mutated.length - 1; i >= 0; i--) {
@@ -15312,6 +15742,7 @@ export function translateSource(
           const fnCtx: StmtCtx = {
             mutVars: collectReassignedParams(fn.body, plainFnParams),
             mutArrays: new Set(),
+            unaliasedArrays: new Set(),
             inAsync: fn.isAsync,
             inVoidEffect: sig.isVoidEffect,
             canUseWorldState,
