@@ -88,6 +88,7 @@ import {
   tryExceptType,
   tupleExpr,
   tupleProj,
+  tupleType,
   typeKey,
   typeofUnionType,
   type ExceptLeanType,
@@ -3476,9 +3477,7 @@ export function translateSource(
         if (t === undefined) return fail(at, `${what} tuple element ${i + 1} needs a type`);
         return t;
       });
-      let t = elTypes[elTypes.length - 1]!;
-      for (let i = elTypes.length - 2; i >= 0; i--) t = prodType(elTypes[i]!, t);
-      return t;
+      return tupleType(elTypes);
     }
     if (ts.isFunctionTypeNode(node)) {
       const paramTypes = node.parameters.map((p) => {
@@ -5079,13 +5078,10 @@ export function translateSource(
         if (elems.every((e) => sameLeanType(e.type, elems[0]!.type))) {
           return { code: `[${elems.map((e) => e.code).join(", ")}]`, type: listType(elems[0]!.type) };
         }
-        let t: LeanType = elems[elems.length - 1]!.type;
-        let code = elems[elems.length - 1]!.code;
-        for (let i = elems.length - 2; i >= 0; i--) {
-          code = `(${elems[i]!.code}, ${code})`;
-          t = prodType(elems[i]!.type, t);
-        }
-        return { code, type: t };
+        return {
+          code: tupleExpr(elems.map((e) => e.code)),
+          type: tupleType(elems.map((e) => e.type)),
+        };
       }
       case "intercalate": {
         if (!ctx.inputVar || !ctx.inputType || !isListType(ctx.inputType) || ctx.inputType.elem !== "String") {
@@ -7832,8 +7828,12 @@ export function translateSource(
             const argNode = expr.arguments[0]!;
             // 2-tuple Promise.all([a, b])
             if (ts.isArrayLiteralExpression(argNode) && argNode.elements.length === 2) {
-              const e0Exp = expected && isAsyncType(expected) && isProdType(expected.elem) ? asyncType(expected.elem.fst) : undefined;
-              const e1Exp = expected && isAsyncType(expected) && isProdType(expected.elem) ? asyncType(expected.elem.snd) : undefined;
+              const pairExp =
+                expected && isAsyncType(expected) && isProdType(expected.elem) && (expected.elem.arity ?? 2) === 2
+                  ? expected.elem
+                  : undefined;
+              const e0Exp = pairExp ? asyncType(pairExp.fst) : undefined;
+              const e1Exp = pairExp ? asyncType(pairExp.snd) : undefined;
               const a0 = transExpr(argNode.elements[0]!, env, e0Exp, sctx);
               const a1 = transExpr(argNode.elements[1]!, env, e1Exp, sctx);
               if (!(expected && isAsyncType(expected) && isListType(expected.elem))) {
@@ -9304,13 +9304,16 @@ export function translateSource(
     }
     if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return transLambda(expr, env, undefined, undefined, sctx);
     if (ts.isArrayLiteralExpression(expr)) {
-      const expNoExcept = expected && isExceptType(expected) ? expected.elem : expected;
-      const expUnwrapped = expNoExcept && isOptionType(expNoExcept) ? expNoExcept.elem : expNoExcept;
+      let expUnwrapped = expected;
+      if (expUnwrapped && isWorldValType(expUnwrapped)) expUnwrapped = expUnwrapped.snd;
+      if (expUnwrapped && isExceptType(expUnwrapped)) expUnwrapped = expUnwrapped.elem;
+      if (expUnwrapped && isAsyncType(expUnwrapped)) expUnwrapped = expUnwrapped.elem;
+      if (expUnwrapped && (isOptionType(expUnwrapped) || isNullishType(expUnwrapped))) expUnwrapped = expUnwrapped.elem;
       if (expr.elements.length === 0) {
         if (expUnwrapped && isListType(expUnwrapped)) return { code: "[]", type: expUnwrapped };
         return fail(expr, "empty array literal '[]' needs a contextual or explicit array type annotation (e.g. 'const out: number[] = []')");
       }
-      if (expUnwrapped && isProdType(expUnwrapped)) {
+      if (expUnwrapped && isProdType(expUnwrapped) && !expr.elements.some(ts.isSpreadElement)) {
         const comps = flattenProd(expUnwrapped)!;
         if (expr.elements.length === comps.length) {
           const rawEls = expr.elements.map((el, i) => transExpr(el, env, comps[i], sctx));
@@ -9373,13 +9376,10 @@ export function translateSource(
         if (els.every((e) => sameLeanType(e.type, els[0]!.type))) {
           return { code: `[${els.map((e) => e.code).join(", ")}]`, type: listType(els[0]!.type) };
         }
-        let t: LeanType = els[els.length - 1]!.type;
-        let code = els[els.length - 1]!.code;
-        for (let i = els.length - 2; i >= 0; i--) {
-          code = `(${els[i]!.code}, ${code})`;
-          t = prodType(els[i]!.type, t);
-        }
-        return { code, type: t };
+        return {
+          code: tupleExpr(els.map((e) => e.code)),
+          type: tupleType(els.map((e) => e.type)),
+        };
       });
     }
     if (ts.isElementAccessExpression(expr)) {
@@ -11759,8 +11759,7 @@ export function translateSource(
       return leanIdent(v);
     });
     const types = loopStateVars.map((v) => envIn.get(v)!);
-    let t = types[types.length - 1]!;
-    for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
+    const t = types.length === 1 ? types[0]! : tupleType(types);
     return { code: tupleExpr(codes), type: t };
   };
 
@@ -11898,9 +11897,7 @@ export function translateSource(
       let stateType: LeanType = "Unit";
       if (mutTryVars.length > 0) {
         const types = mutTryVars.map((v) => envIn.get(v)!);
-        let t = types[types.length - 1]!;
-        for (let i = types.length - 2; i >= 0; i--) t = prodType(types[i]!, t);
-        stateType = t;
+        stateType = types.length === 1 ? types[0]! : tupleType(types);
       }
       const outerRetType: LeanType = sctx.tryTarget
         ? sctx.tryTarget.retType
@@ -14013,8 +14010,7 @@ export function translateSource(
       }
 
       const stateTypes = mutated.map((v) => envIn.get(v)!);
-      let stateType = stateTypes[stateTypes.length - 1]!;
-      for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
+      const stateType = stateTypes.length === 1 ? stateTypes[0]! : tupleType(stateTypes);
       const initTuple = tupleExpr(mutated.map((v) => leanIdent(v)));
       const accVar = freshVar("loopAcc", bodyEnv);
       const resVar = freshVar("loopRes", envIn);
@@ -14173,8 +14169,7 @@ export function translateSource(
         initSlots.push(leanIdent(v));
       }
 
-      let stateType = stateTypes[stateTypes.length - 1]!;
-      for (let i = stateTypes.length - 2; i >= 0; i--) stateType = prodType(stateTypes[i]!, stateType);
+      const stateType = stateTypes.length === 1 ? stateTypes[0]! : tupleType(stateTypes);
       const initState = tupleExpr(initSlots);
 
       const accVar = freshVar("acc", genBodyEnv);

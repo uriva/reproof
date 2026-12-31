@@ -384,7 +384,11 @@ function sameLeanType(a: LeanType, b: LeanType): boolean {
     case "except":
       return sameLeanType(a.elem, (b as typeof a).elem);
     case "prod":
-      return sameLeanType(a.fst, (b as typeof a).fst) && sameLeanType(a.snd, (b as typeof a).snd);
+      return (
+        (a.arity ?? 2) === ((b as typeof a).arity ?? 2) &&
+        sameLeanType(a.fst, (b as typeof a).fst) &&
+        sameLeanType(a.snd, (b as typeof a).snd)
+      );
     case "fun":
       return sameLeanType(a.dom, (b as typeof a).dom) && sameLeanType(a.cod, (b as typeof a).cod);
     case "opaque":
@@ -482,11 +486,38 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
   }
   if (t.kind === "except") return domainFor(t.elem, allowUndefined);
   if (t.kind === "prod") {
-    const a = domainFor(t.fst, allowUndefined);
-    const b = domainFor(t.snd, allowUndefined);
-    const out: unknown[] = [];
-    for (const x of a) for (const y of b) out.push([x, y]);
-    return out.slice(0, 512);
+    const arity = t.arity ?? 2;
+    const comps: LeanType[] = [];
+    let cur: LeanType = t;
+    for (let i = 0; i < arity - 1; i++) {
+      if (typeof cur === "string" || cur.kind !== "prod") break;
+      comps.push(cur.fst);
+      cur = cur.snd;
+    }
+    comps.push(cur);
+    if (comps.length === 2) {
+      const a = domainFor(comps[0]!, allowUndefined);
+      const b = domainFor(comps[1]!, allowUndefined);
+      const out: unknown[] = [];
+      for (const x of a) for (const y of b) out.push([x, y]);
+      return out.slice(0, 512);
+    }
+    const compDoms = comps.map((c) => domainFor(c, allowUndefined).slice(0, 3));
+    const out: unknown[][] = [];
+    const build = (idx: number, acc: unknown[]): void => {
+      if (out.length >= 128) return;
+      if (idx === comps.length) {
+        out.push(acc.slice());
+        return;
+      }
+      for (const v of compDoms[idx]!) {
+        acc.push(v);
+        build(idx + 1, acc);
+        acc.pop();
+      }
+    };
+    build(0, []);
+    return out;
   }
   if (t.kind === "list") {
     const e = domainFor(t.elem, allowUndefined).slice(0, 3);

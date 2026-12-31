@@ -30,7 +30,7 @@ export type LeanType =
   | "TsErr"
   | "TsError"
   | "TsRegExpMatch"
-  | { kind: "prod"; fst: LeanType; snd: LeanType }
+  | { kind: "prod"; fst: LeanType; snd: LeanType; arity?: number }
   | { kind: "fun"; dom: LeanType; cod: LeanType }
   | { kind: "list"; elem: LeanType }
   | { kind: "jsSet"; elem: LeanType }
@@ -126,8 +126,10 @@ export function leanTypeCode(t: LeanType): string {
 export function typeKey(t: LeanType): string {
   if (typeof t === "string") return t;
   switch (t.kind) {
-    case "prod":
-      return `prod(${typeKey(t.fst)},${typeKey(t.snd)})`;
+    case "prod": {
+      const comps = flattenProd(t)!;
+      return `prod(${comps.map(typeKey).join(",")})`;
+    }
     case "fun":
       return `fun(${typeKey(t.dom)},${typeKey(t.cod)})`;
     case "list":
@@ -166,6 +168,16 @@ export function sameLeanType(a: LeanType, b: LeanType): boolean {
 }
 
 export const prodType = (fst: LeanType, snd: LeanType): LeanType => ({ kind: "prod", fst, snd });
+/** Build a right-nested tuple type from >= 2 components, preserving exact arity
+ *  so nested tuples like `[A, [B, C]]` (arity 2) stay distinct from flat tuples `[A, B, C]` (arity 3). */
+export function tupleType(elems: readonly LeanType[]): ProdLeanType {
+  if (elems.length < 2) throw new Error(`tupleType requires at least 2 elements (got ${elems.length})`);
+  let t: ProdLeanType = { kind: "prod", fst: elems[elems.length - 2]!, snd: elems[elems.length - 1]! };
+  for (let i = elems.length - 3; i >= 0; i--) {
+    t = { kind: "prod", fst: elems[i]!, snd: t, arity: elems.length - i };
+  }
+  return t;
+}
 export const funType = (dom: LeanType, cod: LeanType): LeanType => ({ kind: "fun", dom, cod });
 export const listType = (elem: LeanType): LeanType => ({ kind: "list", elem });
 export const jsSetType = (elem: LeanType): JsSetLeanType => ({ kind: "jsSet", elem });
@@ -299,13 +311,15 @@ export function tupleProj(base: string, idx: number, len: number): string {
   return code;
 }
 
-/** Flatten a right-nested tuple type: (A × (B × C)) -> [A, B, C]. */
+/** Return the top-level components of a tuple type, respecting its exact arity
+ *  so nested tuples like `[A, [B, C]]` return `[A, [B, C]]` rather than `[A, B, C]`. */
 export function flattenProd(t: LeanType): LeanType[] | undefined {
-  if (typeof t === "string") return undefined;
-  if (t.kind !== "prod") return undefined;
-  const out: LeanType[] = [t.fst];
-  let cur: LeanType = t.snd;
-  while (typeof cur !== "string" && cur.kind === "prod") {
+  if (typeof t === "string" || t.kind !== "prod") return undefined;
+  const arity = t.arity ?? 2;
+  const out: LeanType[] = [];
+  let cur: LeanType = t;
+  for (let i = 0; i < arity - 1; i++) {
+    if (typeof cur === "string" || cur.kind !== "prod") break;
     out.push(cur.fst);
     cur = cur.snd;
   }

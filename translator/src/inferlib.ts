@@ -19,6 +19,7 @@
 // the generated file header.
 import { loadLibraryExport, LibraryLoadError } from "./libload.js";
 import {
+  flattenProd,
   isFunType,
   leanTypeCode,
   listType,
@@ -134,7 +135,13 @@ class Probe {
         return tok;
       }
       if (typeof ty !== "string" && ty.kind === "prod") {
-        const arr = [build(ty.fst, [...path, 0]), build(ty.snd, [...path, 1])];
+        const comps = flattenProd(ty)!;
+        const arr = comps.map((c, i) => {
+          const stepPath = [...path];
+          for (let j = 0; j < i; j++) stepPath.push(1);
+          if (i < comps.length - 1) stepPath.push(0);
+          return build(c, stepPath);
+        });
         this.register(arr, leaf(path));
         return arr;
       }
@@ -789,11 +796,23 @@ function sampleValues(t: LeanType): unknown[] {
   if (t === "String") return ["", "a", "hi", "0"];
   if (t === "Bool") return [true, false];
   if (typeof t !== "string" && t.kind === "prod") {
-    const a = sampleValues(t.fst);
-    const b = sampleValues(t.snd);
+    const comps = flattenProd(t)!;
+    const compSamples = comps.map((c) => sampleValues(c).slice(0, comps.length > 2 ? 2 : 6));
     const out: unknown[] = [];
-    for (const x of a) for (const y of b) out.push([x, y]);
-    return out.slice(0, 6);
+    const build = (idx: number, acc: unknown[]): void => {
+      if (out.length >= 6) return;
+      if (idx === comps.length) {
+        out.push(acc.slice());
+        return;
+      }
+      for (const v of compSamples[idx]!) {
+        acc.push(v);
+        build(idx + 1, acc);
+        acc.pop();
+      }
+    };
+    build(0, []);
+    return out;
   }
   if (typeof t !== "string" && t.kind === "list") {
     const s = sampleValues(t.elem);
