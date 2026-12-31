@@ -305,6 +305,10 @@ const cases = [
   { dir: "252-hof-2arg-mutmap-reject", entry: "filterWithMutMap", expect: 1 },
   { dir: "253-static-map-class-static-block-mutate-reject", entry: "lookupCode", expect: 1 },
   { dir: "254-hof-2arg-switch-break-reject", entry: "filterInSwitch", expect: 1 },
+  { dir: "255-nested-tuple-return-and-destructure-equiv", entry: "splitSpan", expect: 0 },
+  { dir: "256-nested-tuple-swap-refute", entry: "packPair", expect: 2 },
+  { dir: "257-nested-tuple-vs-flat-tuple-refute", entry: "packTriple", expect: 2 },
+  { dir: "258-nested-tuple-oob-index-reject", entry: "readThird", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

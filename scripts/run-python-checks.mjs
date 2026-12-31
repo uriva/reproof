@@ -195,6 +195,49 @@ def double_val(x: str) -> str:
     return x + x
 `,
   },
+  {
+    name: "nested tuple return and indexing -> Lean proven",
+    entry: "swap_inner",
+    expect: "proven",
+    expectMethod: "lean",
+    before: `
+def swap_inner(p: tuple[int, tuple[int, int]]) -> tuple[int, tuple[int, int]]:
+    a, inner = p
+    b, c = inner
+    return (a, (c, b))
+`,
+    after: `
+def swap_inner(p: tuple[int, tuple[int, int]]) -> tuple[int, tuple[int, int]]:
+    return (p[0], (p[1][1], p[1][0]))
+`,
+  },
+  {
+    name: "nested tuple vs flat tuple signature change -> refuted",
+    entry: "pack_triple",
+    expect: "refuted",
+    before: `
+def pack_triple(a: int, b: int, c: int) -> tuple[int, tuple[int, int]]:
+    return (a, (b, c))
+`,
+    after: `
+def pack_triple(a: int, b: int, c: int) -> tuple[int, int, int]:
+    return (a, b, c)
+`,
+  },
+  {
+    name: "nested tuple unpack arity mismatch -> unsupported",
+    entry: "bad_unpack",
+    expect: "unsupported",
+    before: `
+def bad_unpack(p: tuple[int, tuple[int, int]]) -> int:
+    a, b, c = p
+    return a + b + c
+`,
+    after: `
+def bad_unpack(p: tuple[int, tuple[int, int]]) -> int:
+    return p[0] + p[2]
+`,
+  },
 ];
 
 let passed = 0;

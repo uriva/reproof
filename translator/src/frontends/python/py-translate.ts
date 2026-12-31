@@ -9,6 +9,7 @@
 
 import {
   exceptType,
+  flattenProd,
   funType,
   isExceptType,
   isFunType,
@@ -21,6 +22,7 @@ import {
   optionType,
   prodType,
   sameLeanType,
+  tupleType,
   type LeanType,
 } from "../../types.js";
 import { TranslateError, type FnMeta, type ParamMeta, type TranslatedUnit } from "../../translate.js";
@@ -233,11 +235,8 @@ function parsePyTypeAnnotation(ann: PyAstNode | null): LeanType {
           return listType(parsePyTypeAnnotation(elts[0]!));
         }
         if (elts.length === 0) return "Unit";
-        let t = parsePyTypeAnnotation(elts[elts.length - 1]!);
-        for (let i = elts.length - 2; i >= 0; i -= 1) {
-          t = prodType(parsePyTypeAnnotation(elts[i]!), t);
-        }
-        return t;
+        if (elts.length === 1) return parsePyTypeAnnotation(elts[0]!);
+        return tupleType(elts.map((e) => parsePyTypeAnnotation(e)));
       }
       return parsePyTypeAnnotation(slice);
     }
@@ -289,11 +288,7 @@ function tupleCode(items: string[]): string {
 function tupleTypeOf(types: LeanType[]): LeanType {
   if (types.length === 0) return "Unit";
   if (types.length === 1) return types[0]!;
-  let t = types[types.length - 1]!;
-  for (let i = types.length - 2; i >= 0; i -= 1) {
-    t = prodType(types[i]!, t);
-  }
-  return t;
+  return tupleType(types);
 }
 
 function tupleProjCode(base: string, idx: number, total: number): string {
@@ -690,13 +685,7 @@ function translateExpr(
       }
       // Tuple constant indexing `t[0]`, `t[1]`
       if (isProdType(target.type) && slice._type === "Constant" && typeof slice.value === "number" && Number.isInteger(slice.value) && slice.value >= 0) {
-        const flatTypes: LeanType[] = [];
-        let cur: LeanType = target.type;
-        while (isProdType(cur)) {
-          flatTypes.push(cur.fst);
-          cur = cur.snd;
-        }
-        flatTypes.push(cur);
+        const flatTypes = flattenProd(target.type)!;
         if (slice.value < flatTypes.length) {
           return {
             code: tupleProjCode(target.code, slice.value, flatTypes.length),
@@ -1107,14 +1096,8 @@ function translateStmtBlock(
         const elts = asNodes(tgt.elts);
         if (!elts.every((e) => e._type === "Name")) throw new TranslateError("nested tuple unpacking is not supported");
         const rhs = translateExpr(rhsNode, env, ctx);
-        const flatTypes: LeanType[] = [];
-        let cur: LeanType = rhs.type;
-        for (let i = 0; i < elts.length - 1; i += 1) {
-          if (!isProdType(cur)) throw new TranslateError("tuple unpacking arity mismatch");
-          flatTypes.push(cur.fst);
-          cur = cur.snd;
-        }
-        flatTypes.push(cur);
+        const flatTypes = flattenProd(rhs.type);
+        if (!flatTypes || flatTypes.length !== elts.length) throw new TranslateError("tuple unpacking arity mismatch");
         const tmp = freshVar(ctx, "tup");
         const nextEnv = new Map(env);
         const lets: string[] = [`let ${tmp} : ${leanTypeCode(rhs.type)} := ${rhs.code}`];
