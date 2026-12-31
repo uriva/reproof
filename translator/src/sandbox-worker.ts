@@ -520,8 +520,13 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
     return out;
   }
   if (t.kind === "list") {
-    const e = domainFor(t.elem, allowUndefined).slice(0, 3);
-    const out: unknown[][] = [[], [e[0]], [e[0], e[1]], [e[0], e[1], e[2]]];
+    const eAll = domainFor(t.elem, allowUndefined);
+    const e = eAll.slice(0, 3);
+    const out: unknown[][] = [[], [e[0]], [e[0], e[1]], [e[1], e[0]], [e[0], e[1], e[2]]];
+    if (eAll.length > 3) {
+      const top4 = eAll.slice(0, 4);
+      out.push(top4, [...top4].reverse());
+    }
     return out.filter((a) => a.every((x) => x !== undefined));
   }
   if (t.kind === "option") {
@@ -553,15 +558,25 @@ function domainFor(t: LeanType, allowUndefined = false): unknown[] {
     return out;
   }
   if (t.kind === "taggedUnion") {
-    const out: Record<string, unknown>[] = [];
+    const perBranch: Record<string, unknown>[][] = [];
     for (const b of t.branches) {
       const tagVal = t.tagType === "Bool" ? b.tagKey === "true" : b.tagKey;
       if (b.payload.fields.length === 0) {
-        out.push({ [t.tagField]: tagVal });
+        perBranch.push([{ [t.tagField]: tagVal }]);
       } else {
-        for (const rec of domainFor(b.payload, allowUndefined).slice(0, 4) as Record<string, unknown>[]) {
-          out.push({ [t.tagField]: tagVal, ...rec });
-        }
+        const samples = (domainFor(b.payload, allowUndefined).slice(0, 4) as Record<string, unknown>[]).map((rec) => ({
+          [t.tagField]: tagVal,
+          ...rec,
+        }));
+        perBranch.push(samples);
+      }
+    }
+    // Round-robin across branches so short list slices exercise distinct tags as well as tied tags.
+    const out: Record<string, unknown>[] = [];
+    const maxLen = perBranch.reduce((m, arr) => Math.max(m, arr.length), 0);
+    for (let i = 0; i < maxLen; i++) {
+      for (const arr of perBranch) {
+        if (i < arr.length) out.push(arr[i]!);
       }
     }
     return out;

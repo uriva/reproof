@@ -897,9 +897,18 @@ export function provePair(
 
   const oAbs = o.abstractParams ?? [];
   const nAbs = n.abstractParams ?? [];
+  const isSortImplAbstract = (p: { leanName: string }): boolean => p.leanName.startsWith("tsImplSort_");
+  const oStrictAbs = oAbs.filter((p) => !isSortImplAbstract(p));
+  const nStrictAbs = nAbs.filter((p) => !isSortImplAbstract(p));
   const sameAbstracts =
-    oAbs.length === nAbs.length &&
-    oAbs.every((p, i) => p.leanName === nAbs[i]!.leanName && sameLeanType(p.type, nAbs[i]!.type));
+    oStrictAbs.length === nStrictAbs.length &&
+    oStrictAbs.every((p, i) => p.leanName === nStrictAbs[i]!.leanName && sameLeanType(p.type, nStrictAbs[i]!.type)) &&
+    oAbs
+      .filter(isSortImplAbstract)
+      .every((p) => {
+        const m = nAbs.find((q) => q.leanName === p.leanName);
+        return !m || sameLeanType(p.type, m.type);
+      });
   const sameWorldShape =
     o.params.length === n.params.length &&
     o.params.every((p, i) => sameLeanType(p.type, n.params[i]!.type)) &&

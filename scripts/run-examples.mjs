@@ -309,6 +309,19 @@ const cases = [
   { dir: "256-nested-tuple-swap-refute", entry: "packPair", expect: 2 },
   { dir: "257-nested-tuple-vs-flat-tuple-refute", entry: "packTriple", expect: 2 },
   { dir: "258-nested-tuple-oob-index-reject", entry: "readThird", expect: 1 },
+  { dir: "268-sort-indexof-to-rank-lookup-equiv", entry: "orderEntries", expect: 0 },
+  { dir: "269-sort-local-inplace-and-tosorted-equiv", entry: "sortTasks", expect: 0 },
+  { dir: "270-sort-tagged-union-record-rank-equiv", entry: "orderVisiblePanels", expect: 0 },
+  { dir: "271-sort-reversed-comparator-refute", entry: "sortNums", expect: 2 },
+  { dir: "272-sort-stability-tiebreak-refute", entry: "sortItems", expect: 2 },
+  { dir: "273-sort-wrong-rank-order-refute", entry: "orderPanels", expect: 2 },
+  { dir: "274-sort-inconsistent-comparator-refute", entry: "sortNums", expect: 2 },
+  { dir: "275-sort-no-comparator-reject", entry: "sortNums", expect: 1 },
+  { dir: "276-sort-mutate-param-reject", entry: "sortNums", expect: 1 },
+  { dir: "277-sort-aliased-local-reject", entry: "sortAliased", expect: 1 },
+  { dir: "278-sort-impure-comparator-reject", entry: "sortAndCount", expect: 1 },
+  { dir: "279-sort-nullable-elem-reject", entry: "sortNullable", expect: 1 },
+  { dir: "280-sort-self-reading-comparator-reject", entry: "sortSelfRead", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
