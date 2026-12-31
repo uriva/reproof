@@ -30,6 +30,7 @@ export type LeanType =
   | "TsErr"
   | "TsError"
   | "TsRegExpMatch"
+  | "TsStatelessRegex"
   | { kind: "prod"; fst: LeanType; snd: LeanType; arity?: number }
   | { kind: "fun"; dom: LeanType; cod: LeanType }
   | { kind: "list"; elem: LeanType }
@@ -67,6 +68,7 @@ export function leanTypeCode(t: LeanType): string {
   if (typeof t === "string") {
     if (t === "TsError") return "(String × String)";
     if (t === "TsRegExpMatch") return "((List (Option String)) × ((Option Int) × (Option String)))";
+    if (t === "TsStatelessRegex") return "(String → Bool)";
     return t;
   }
   switch (t.kind) {

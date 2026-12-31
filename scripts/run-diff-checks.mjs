@@ -1,7 +1,7 @@
 // Unit and end-to-end integration tests for `reproof diff` (git-diff assurance mode).
 // All fixtures are synthetic (zero real PII or external proprietary code).
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -5025,6 +5025,208 @@ export class StatSub extends StatBase {
       assert.equal(staticInhCong.has("src/stat-inh.ts::StatSub__run"), false, "static StatSub.run calling inherited this.foo() MUST stay unverified when StatBase.static.foo is unproven");
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("e2e: hoisted const RegExp tuple & object literal tables prove pure refactors and catch swapped order", () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), "reproof-diff-regexp-tables-"));
+    const runGitIn = (...args) => execFileSync("git", args, { cwd: tmpRepo, encoding: "utf8" }).trim();
+    try {
+      runGitIn("init", "-q");
+      runGitIn("config", "user.name", "Test");
+      runGitIn("config", "user.email", "test@example.com");
+      const srcPath = join(tmpRepo, "src", "classifier.ts");
+      mkdirSync(dirname(srcPath), { recursive: true });
+      writeFileSync(
+        srcPath,
+        `type Side = "top" | "bottom" | "unknown";
+type Kind = "signal" | "mask" | "paste" | "other";
+
+export function detectSide(name: string): Side {
+  if (/^top[_-]/i.test(name)) return "top";
+  if (/^bot[_-]/i.test(name)) return "bottom";
+  return "unknown";
+}
+
+export function detectKind(name: string, ext: string): Kind {
+  if (/^sig[_-]/i.test(name) || /\\.sig$/i.test(ext)) return "signal";
+  if (/\\.msk$/i.test(ext)) return "mask";
+  if (/^pst[_-]/i.test(name)) return "paste";
+  return "other";
+}
+
+export function detectLabel(name: string, ext: string): string {
+  if (/^foo/i.test(name) || /\\.foo$/i.test(ext)) return "foo";
+  if (/^bar/i.test(name)) return "bar";
+  return "other";
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "initial if ladders");
+      const c1 = runGitIn("rev-parse", "HEAD");
+
+      writeFileSync(
+        srcPath,
+        `type Side = "top" | "bottom" | "unknown";
+type Kind = "signal" | "mask" | "paste" | "other";
+
+const SIDE_RULES: readonly (readonly [Side, RegExp])[] = [
+  ["top", /^top[_-]/i],
+  ["bottom", /^bot[_-]/i],
+];
+
+const KIND_RULES: readonly (readonly [Kind, RegExp | null, RegExp | null])[] = [
+  ["signal", /^sig[_-]/i, /\\.sig$/i],
+  ["mask", null, /\\.msk$/i],
+  ["paste", /^pst[_-]/i, null],
+];
+
+const LABEL_RULES = [
+  { kind: "foo", re: /^foo/i, alt: /\\.foo$/i },
+  { kind: "bar", re: /^bar/i, alt: null },
+];
+
+export function detectSide(name: string): Side {
+  for (const [side, pattern] of SIDE_RULES) {
+    if (pattern.test(name)) return side;
+  }
+  return "unknown";
+}
+
+export function detectKind(name: string, ext: string): Kind {
+  for (const [kind, nameRe, extRe] of KIND_RULES) {
+    if (nameRe?.test(name) || extRe?.test(ext)) return kind;
+  }
+  return "other";
+}
+
+export function detectLabel(name: string, ext: string): string {
+  return LABEL_RULES.find((r) => r.re.test(name) || (r.alt !== null && r.alt.test(ext)))?.kind ?? "other";
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "refactor ladders to const RegExp rule tables");
+      const c2 = runGitIn("rev-parse", "HEAD");
+
+      const okRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${c1}..${c2}`, "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(okRes.status, 0, `expected exit 0 for pure RegExp table refactor, got ${okRes.status}\n${okRes.stdout}\n${okRes.stderr}`);
+      const okReport = JSON.parse(okRes.stdout);
+      assert.equal(okReport.counts.total, 3);
+      assert.equal(okReport.counts.proven, 3);
+      assert.equal(okReport.counts.semanticChange, 0);
+      for (const e of okReport.entries) {
+        assert.equal(e.verdict, "proven", `expected proven for ${e.name}, got ${JSON.stringify(e)}`);
+        assert.equal(e.proofMethod, "lean");
+        assert.equal(e.customAxioms, 0);
+      }
+
+      // Now swap two overlapping rules in SIDE_RULES -> must be caught as semantic change!
+      writeFileSync(
+        srcPath,
+        `type Side = "top" | "bottom" | "unknown";
+type Kind = "signal" | "mask" | "paste" | "other";
+
+const SIDE_RULES: readonly (readonly [Side, RegExp])[] = [
+  ["bottom", /bot/i],
+  ["top", /top/i],
+];
+
+const KIND_RULES: readonly (readonly [Kind, RegExp | null, RegExp | null])[] = [
+  ["signal", /^sig[_-]/i, /\\.sig$/i],
+  ["mask", null, /\\.msk$/i],
+  ["paste", /^pst[_-]/i, null],
+];
+
+const LABEL_RULES = [
+  { kind: "foo", re: /^foo/i, alt: /\\.foo$/i },
+  { kind: "bar", re: /^bar/i, alt: null },
+];
+
+export function detectSide(name: string): Side {
+  for (const [side, pattern] of SIDE_RULES) {
+    if (pattern.test(name)) return side;
+  }
+  return "unknown";
+}
+
+export function detectKind(name: string, ext: string): Kind {
+  for (const [kind, nameRe, extRe] of KIND_RULES) {
+    if (nameRe?.test(name) || extRe?.test(ext)) return kind;
+  }
+  return "other";
+}
+
+export function detectLabel(name: string, ext: string): string {
+  return LABEL_RULES.find((r) => r.re.test(name) || (r.alt !== null && r.alt.test(ext)))?.kind ?? "other";
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "overlapping regex rules");
+      const c3 = runGitIn("rev-parse", "HEAD");
+
+      writeFileSync(
+        srcPath,
+        `type Side = "top" | "bottom" | "unknown";
+type Kind = "signal" | "mask" | "paste" | "other";
+
+const SIDE_RULES: readonly (readonly [Side, RegExp])[] = [
+  ["top", /top/i],
+  ["bottom", /bot/i],
+];
+
+const KIND_RULES: readonly (readonly [Kind, RegExp | null, RegExp | null])[] = [
+  ["signal", /^sig[_-]/i, /\\.sig$/i],
+  ["mask", null, /\\.msk$/i],
+  ["paste", /^pst[_-]/i, null],
+];
+
+const LABEL_RULES = [
+  { kind: "foo", re: /^foo/i, alt: /\\.foo$/i },
+  { kind: "bar", re: /^bar/i, alt: null },
+];
+
+export function detectSide(name: string): Side {
+  for (const [side, pattern] of SIDE_RULES) {
+    if (pattern.test(name)) return side;
+  }
+  return "unknown";
+}
+
+export function detectKind(name: string, ext: string): Kind {
+  for (const [kind, nameRe, extRe] of KIND_RULES) {
+    if (nameRe?.test(name) || extRe?.test(ext)) return kind;
+  }
+  return "other";
+}
+
+export function detectLabel(name: string, ext: string): string {
+  return LABEL_RULES.find((r) => r.re.test(name) || (r.alt !== null && r.alt.test(ext)))?.kind ?? "other";
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "swap overlapping regex rules");
+      const c4 = runGitIn("rev-parse", "HEAD");
+
+      const badRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${c3}..${c4}`, "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(badRes.status, 2, `expected exit 2 for swapped overlapping regex table order, got ${badRes.status}\n${badRes.stdout}\n${badRes.stderr}`);
+      const badReport = JSON.parse(badRes.stdout);
+      assert.equal(badReport.counts.semanticChange, 1);
+      assert.equal(badReport.entries[0].name, "detectSide");
+      assert.equal(badReport.entries[0].verdict, "semantic-change");
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
 } finally {

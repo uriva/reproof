@@ -68,6 +68,7 @@ export interface CounterexampleSandboxJob {
   allowUndefined: boolean;
   maxCombos: number;
   intBounds?: Array<{ lo: number; hi: number } | undefined>;
+  extraStrings?: string[];
 }
 
 export interface FuzzSandboxJob {
@@ -439,11 +440,17 @@ function formatCxValue(v: unknown): string {
 const INT_DOMAIN = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10];
 const STRING_DOMAIN = ["", "0", "5", "05", "a", "ab", "aa", "hello", ":", "-1"];
 
-function domainFor(t: LeanType, allowUndefined = false): unknown[] {
+function domainFor(t: LeanType, allowUndefined = false, extraStrings: string[] = []): unknown[] {
   if (t === "Int") return INT_DOMAIN;
   if (t === "Bool") return [false, true];
-  if (t === "String") return STRING_DOMAIN;
+  if (t === "String") {
+    if (extraStrings.length === 0) return STRING_DOMAIN;
+    const out = [...STRING_DOMAIN];
+    for (const s of extraStrings) if (!out.includes(s)) out.push(s);
+    return out;
+  }
   if (t === "Unit") return [undefined];
+  if (t === "TsStatelessRegex") return [];
   if (t === "TsErr") return [undefined, null, false, 0, "", 1, "err", new Error("boom")];
   if (t === "TsError") return [new Error("boom"), new RangeError("out of range")];
   if (t === "TsRegExpMatch") {
@@ -696,7 +703,7 @@ function runCounterexampleJob(host: SandboxHostBridge, job: CounterexampleSandbo
 
     const domains = job.params.map((p, i) => {
       const b = job.intBounds?.[i];
-      return b && p.type === "Int" ? boundedIntDomain(b.lo, b.hi) : domainFor(p.type, job.allowUndefined);
+      return b && p.type === "Int" ? boundedIntDomain(b.lo, b.hi) : domainFor(p.type, job.allowUndefined, job.extraStrings ?? []);
     });
     let tried = 0;
     const args: unknown[] = new Array(job.params.length);

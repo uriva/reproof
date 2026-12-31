@@ -105,6 +105,10 @@ const LOOP_LEMMAS = [
   "tsOption_getD_ite",
   "tsOption_elim_ite",
   "tsOption_or_ite",
+  "tsOption_or_some",
+  "tsOption_or_none",
+  "tsFoldl_isSome_cons",
+  "tsFoldl_match_cons",
   "tsIte_or",
   "tsFloorDiv",
   "tsCeilDiv",
@@ -1189,6 +1193,34 @@ export function buildLeanFile(oldUnit: TranslatedUnit, newUnit: TranslatedUnit, 
     "    Option.or (if c then a else b) d = if c then Option.or a d else Option.or b d := by",
     "  by_cases hc : c <;> simp [hc]",
     "",
+    "theorem tsOption_or_some {α : Type} (v : α) (b : Option α) : Option.or (some v) b = some v := rfl",
+    "",
+    "theorem tsOption_or_none {α : Type} (b : Option α) : Option.or none b = b := rfl",
+    "",
+    "theorem tsFoldl_isSome_cons {α β : Type} (f : Option β → α → Option β) (x : α) (xs : List α) :",
+    "    List.foldl (fun (acc : Option β) (y : α) => if acc.isSome then acc else f acc y) none (x :: xs) =",
+    "    Option.or (f none x) (List.foldl (fun (acc : Option β) (y : α) => if acc.isSome then acc else f acc y) none xs) := by",
+    "  simp only [List.foldl_cons, Option.isSome_none, Bool.false_eq_true, ↓reduceIte]",
+    "  cases hx : f none x with",
+    "  | none => rfl",
+    "  | some v =>",
+    "    simp only [Option.or]",
+    "    induction xs with",
+    "    | nil => rfl",
+    "    | cons _ _ ih => exact ih",
+    "",
+    "theorem tsFoldl_match_cons {α β : Type} (f : Option β → α → Option β) (x : α) (xs : List α) :",
+    "    List.foldl (fun (acc : Option β) (y : α) => match acc with | some _ => acc | none => f acc y) none (x :: xs) =",
+    "    Option.or (f none x) (List.foldl (fun (acc : Option β) (y : α) => match acc with | some _ => acc | none => f acc y) none xs) := by",
+    "  simp only [List.foldl_cons]",
+    "  cases hx : f none x with",
+    "  | none => rfl",
+    "  | some v =>",
+    "    simp only [Option.or]",
+    "    induction xs with",
+    "    | nil => rfl",
+    "    | cons _ _ ih => exact ih",
+    "",
     "theorem tsIte_or {α : Type} (p q : Prop) [Decidable p] [Decidable q] (t e : α) :",
     "    (if p ∨ q then t else e) = (if p then t else if q then t else e) := by",
     "  by_cases hp : p <;> by_cases hq : q <;> simp [hp, hq]",
@@ -2023,6 +2055,51 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     }
   }
 
+  const ruleTableCandidates: string[] = [];
+  const bothForTables = `${oldUnit.defsCode}\n${newUnit.defsCode}`;
+  if (
+    bothForTables.includes("tsRegexTest_") &&
+    (bothForTables.includes("List.foldl") || bothForTables.includes("List.find?"))
+  ) {
+    // Linear-time O(N) rule-table unfolding (omits List.foldl_cons so tsFoldl_isSome_cons /
+    // tsFoldl_match_cons fire first and short-circuit each row via Option.or without 2^N blowup).
+    const ruleTableDefs = [
+      ...defsList.filter((d) => d !== "Option.orElse" && d !== "tsOption_elim_eq_match"),
+      "tsFoldl_isSome_cons",
+      "tsFoldl_match_cons",
+      "List.foldl_nil",
+      "tsListFind?_cons",
+      "List.find?_nil",
+      "tsOption_or_ite",
+      "tsOption_or_some",
+      "tsOption_or_none",
+      "tsOption_getD_ite",
+      "tsOption_elim_ite",
+      "tsOption_map_ite",
+      "tsOption_bind_ite",
+      "Option.elim_none",
+      "Option.elim_some",
+      "Option.getD_none",
+      "Option.getD_some",
+      "Option.map_some",
+      "Option.map_none",
+      "Bool.or_false",
+      "Bool.false_or",
+      "Bool.and_true",
+      "Bool.true_and",
+      "Bool.or_true",
+      "Bool.true_or",
+      "Bool.and_false",
+      "Bool.false_and",
+      "Bool.false_eq_true",
+      "↓reduceIte",
+    ].join(", ");
+    ruleTableCandidates.push(
+      `by ${intro}simp only [${ruleTableDefs}]`,
+      `by ${intro}simp only [${ruleTableDefs}, Bool.or_eq_true, tsIte_or]`,
+      `by ${intro}simp only [${ruleTableDefs}]; grind (splits := 32)`,
+    );
+  }
   const findCandidates: string[] = [];
   if (oldUnit.defsCode.includes("List.find?") || newUnit.defsCode.includes("List.find?")) {
     // Keep Option.orElse and Option.elim folded so tsOption_or_ite / tsOption_elim_ite fire.
@@ -2323,6 +2400,7 @@ export function proofCandidates(oldUnit: TranslatedUnit, newUnit: TranslatedUnit
     // Definitional equality: rename / extract-variable / extract-function /
     // if<->ternary often make both sides the same term once unfolded.
     `by ${intro}rfl`,
+    ...ruleTableCandidates,
     `by ${intro}cases ${boolParams[0] ?? ""} <;> simp [${defs}]`,
     `by ${intro}simp [${defs}]`,
     ...partialHelperCandidates,

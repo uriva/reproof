@@ -3,6 +3,7 @@
 // TS versions in the parent and execute them inside an isolated zero-permission
 // `node --permission` subprocess (`env: {}`, no fs/child_process/net/worker) so
 // untrusted PR code can never execute in the host Node.js process.
+import ts from "typescript";
 import type { VirtualFileReader } from "./resolve-types.js";
 import { collectTranspiledBundle, runSandboxSync } from "./sandbox-exec.js";
 import type { CounterexampleSandboxJob } from "./sandbox-worker.js";
@@ -78,6 +79,55 @@ interface CounterexampleSandboxResult {
   error?: string;
 }
 
+function extractRegexSeedStrings(sources: string[]): string[] {
+  const tokens: string[] = [];
+  const seen = new Set<string>();
+  const push = (s: string): void => {
+    if (!s || s.length > 32 || seen.has(s) || tokens.length >= 24) return;
+    seen.add(s);
+    tokens.push(s);
+  };
+  const baseWords: string[] = [];
+  for (const src of sources) {
+    const sf = ts.createSourceFile("cx.ts", src, ts.ScriptTarget.Latest, false);
+    const walk = (n: ts.Node): void => {
+      if (ts.isRegularExpressionLiteral(n)) {
+        const raw = n.text;
+        const lastSlash = raw.lastIndexOf("/");
+        if (lastSlash > 1) {
+          const pat = raw.slice(1, lastSlash);
+          const cleaned = pat
+            .replace(/^\^+|\$+$/g, "")
+            .replace(/\\([./_-])/g, "$1")
+            .replace(/\\d/g, "0")
+            .replace(/\\w/g, "a")
+            .replace(/\\s/g, " ");
+          if (!/[\\[\](){}*+?|^$]/.test(cleaned)) {
+            if (cleaned.length > 0 && cleaned.length <= 24) {
+              push(cleaned);
+              if (baseWords.length < 8 && !baseWords.includes(cleaned)) baseWords.push(cleaned);
+            }
+          } else {
+            for (const m of cleaned.matchAll(/[A-Za-z0-9._-]{2,16}/g)) {
+              push(m[0]!);
+              if (baseWords.length < 8 && !baseWords.includes(m[0]!)) baseWords.push(m[0]!);
+            }
+          }
+        }
+      }
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+  }
+  for (let i = 0; i < baseWords.length && tokens.length < 24; i++) {
+    for (let j = i + 1; j < baseWords.length && tokens.length < 24; j++) {
+      push(`${baseWords[i]}${baseWords[j]}`);
+      push(`${baseWords[i]}_${baseWords[j]}`);
+    }
+  }
+  return tokens;
+}
+
 export function findCounterexample(
   beforeText: string,
   afterText: string,
@@ -107,6 +157,7 @@ export function findCounterexample(
   });
 
   const allowUndefined = /\bundefined\b/.test(beforeText) || /\bundefined\b/.test(afterText);
+  const extraStrings = extractRegexSeedStrings([beforeText, afterText]);
   const job: CounterexampleSandboxJob = {
     mode: "counterexample",
     beforeBundle,
@@ -117,6 +168,7 @@ export function findCounterexample(
     allowUndefined,
     maxCombos,
     intBounds,
+    ...(extraStrings.length ? { extraStrings } : {}),
   };
 
   const res = runSandboxSync<CounterexampleSandboxResult>(job, 10000);
