@@ -612,12 +612,21 @@ function domainFor(
   return [];
 }
 
+function errorCtorName(v: { name: string; message: string }): string {
+  const ctor = (v as { constructor?: { name?: unknown } }).constructor;
+  return typeof ctor?.name === "string" && ctor.name.length > 0 ? ctor.name : v.name;
+}
+
 function valuesEqual(a: unknown, b: unknown): boolean {
   if (isThrownOutcome(a) || isThrownOutcome(b)) {
     if (!isThrownOutcome(a) || !isThrownOutcome(b)) return false;
     if (isErrorObject(a.error) || isErrorObject(b.error)) {
       if (!isErrorObject(a.error) || !isErrorObject(b.error)) return false;
-      return a.error.name === b.error.name && a.error.message === b.error.message;
+      return (
+        errorCtorName(a.error) === errorCtorName(b.error) &&
+        a.error.name === b.error.name &&
+        a.error.message === b.error.message
+      );
     }
     return valuesEqual(a.error, b.error);
   }
@@ -625,7 +634,7 @@ function valuesEqual(a: unknown, b: unknown): boolean {
   if (typeof a === "number" && typeof b === "number" && Number.isNaN(a) && Number.isNaN(b)) return true;
   if (isErrorObject(a) || isErrorObject(b)) {
     if (!isErrorObject(a) || !isErrorObject(b)) return false;
-    return a.name === b.name && a.message === b.message;
+    return errorCtorName(a) === errorCtorName(b) && a.name === b.name && a.message === b.message;
   }
   if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
     if (Array.isArray(a) !== Array.isArray(b)) return false;
@@ -663,7 +672,9 @@ function serializeCxValue(v: unknown, depth = 0): unknown {
     return { __reproofVal: "Thrown", error: serializeCxValue(v.error, depth + 1) };
   }
   if (isErrorObject(v)) {
-    return { __reproofVal: "Error", name: v.name, message: v.message };
+    const ctor = errorCtorName(v);
+    const label = ctor !== v.name ? `${ctor} (${v.name})` : v.name;
+    return { __reproofVal: "Error", name: label, message: v.message };
   }
   if (Array.isArray(v)) {
     return v.map((item) => serializeCxValue(item, depth + 1));

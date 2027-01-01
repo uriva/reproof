@@ -1862,6 +1862,10 @@ export class NoisyChannel {
   }
 }
 export class CustomFailure extends Error {}
+export class UnsupportedBox {
+  public readonly id: number;
+  constructor(id: number) { this.id = id; }
+}
 `,
   );
   writeRel(
@@ -1878,6 +1882,10 @@ export declare class NoisyChannel {
   get rawStream(): RawStream;
 }
 export declare class CustomFailure extends Error {}
+export declare class UnsupportedBox {
+  readonly id: number;
+  constructor(id: number);
+}
 `,
   );
   writeRel(
@@ -1895,7 +1903,7 @@ export const formatCode = readCode;
   );
   writeRel(
     "src/stream-adapter.ts",
-    `import { CustomFailure, NoisyChannel, StreamChannel } from "./stream-types.js";
+    `import { CustomFailure, NoisyChannel, StreamChannel, UnsupportedBox } from "./stream-types.js";
 import { READY_ERR } from "./stream-helpers.js";
 
 abstract class BaseStreamAdapter {
@@ -1929,6 +1937,10 @@ export function throwCustom(flag: boolean): number {
   if (flag) throw new CustomFailure("bad");
   return 1;
 }
+
+export function makeBox(n: number): number {
+  return new UnsupportedBox(n).id;
+}
 `,
   );
   git("add", "-A");
@@ -1937,7 +1949,7 @@ export function throwCustom(flag: boolean): number {
 
   writeRel(
     "src/stream-adapter.ts",
-    `import { CustomFailure, NoisyChannel, StreamChannel } from "./stream-types.js";
+    `import { CustomFailure, NoisyChannel, StreamChannel, UnsupportedBox } from "./stream-types.js";
 import { formatCode, READY_ERR, requireReady } from "./stream-helpers.js";
 
 abstract class BaseStreamAdapter {
@@ -1966,6 +1978,11 @@ export function throwCustom(flag: boolean): number {
   if (!flag) return 1;
   throw new CustomFailure("bad");
 }
+
+export function makeBox(n: number): number {
+  const b = new UnsupportedBox(n);
+  return b.id;
+}
 `,
   );
   git("add", "-A");
@@ -1978,7 +1995,7 @@ export function throwCustom(flag: boolean): number {
     const report = JSON.parse(res.stdout);
     assert.equal(report.counts.semanticChange, 0, `unexpected semantic-change: ${JSON.stringify(report.entries.filter((e) => e.verdict === "semantic-change"))}`);
 
-    for (const goodName of ["StreamAdapter.unwrap", "normalizeTag"]) {
+    for (const goodName of ["StreamAdapter.unwrap", "normalizeTag", "throwCustom"]) {
       const entry = report.entries.find((e) => e.displayName === goodName);
       assert.ok(entry, `expected ${goodName} entry`);
       assert.equal(entry.verdict, "proven", `expected ${goodName} proven, got ${JSON.stringify(entry)}`);
@@ -1993,12 +2010,12 @@ export function throwCustom(flag: boolean): number {
     assert.equal(noisyEntry.verdict, "unverified", `expected StreamAdapter.unwrapNoisy unverified, got ${JSON.stringify(noisyEntry)}`);
 
     // Accurate ClassDeclaration skipped-decl diagnostic (must NOT say "not found").
-    const customEntry = report.entries.find((e) => e.displayName === "throwCustom");
-    assert.ok(customEntry, "expected throwCustom entry");
-    assert.equal(customEntry.verdict, "unverified");
-    const msgText = (customEntry.reasons ?? []).map((r) => r.message).join("\n");
+    const boxEntry = report.entries.find((e) => e.displayName === "makeBox");
+    assert.ok(boxEntry, "expected makeBox entry");
+    assert.equal(boxEntry.verdict, "unverified");
+    const msgText = (boxEntry.reasons ?? []).map((r) => r.message).join("\n");
     assert.ok(!msgText.includes("not found"), `expected accurate ClassDeclaration reason instead of 'not found', got: ${msgText}`);
-    assert.ok(msgText.includes("CustomFailure"), `expected CustomFailure diagnostic, got: ${msgText}`);
+    assert.ok(msgText.includes("UnsupportedBox"), `expected UnsupportedBox diagnostic, got: ${msgText}`);
   });
 
   // ---- PR #22 unit checks: cross-file base import hygiene, mutable let/var reject, transitive __self projection ----
