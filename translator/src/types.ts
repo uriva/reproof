@@ -4,6 +4,9 @@
 export interface RecordField {
   name: string;
   type: LeanType;
+  /** When `type` is `Option T`, records whether `none` represents strictly `undefined`
+   *  (`a?: T` / `a: T | undefined`) or strictly `null` (`a: T | null`). */
+  nullability?: "undef" | "null";
 }
 
 export interface TaggedBranch {

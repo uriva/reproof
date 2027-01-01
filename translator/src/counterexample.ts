@@ -171,7 +171,26 @@ export function findCounterexample(
     pruneUnusedImports: true,
   });
 
-  const allowUndefined = /\bundefined\b/.test(beforeText) || /\bundefined\b/.test(afterText);
+  const sourceUsesOptionalOrDefault = (src: string): boolean => {
+    if (/\bundefined\b/.test(src)) return true;
+    const sf = ts.createSourceFile("cx_opt.ts", src, ts.ScriptTarget.Latest, false);
+    let found = false;
+    const scan = (n: ts.Node): void => {
+      if (found) return;
+      if (
+        (ts.isParameter(n) && (n.initializer !== undefined || n.questionToken !== undefined)) ||
+        (ts.isBindingElement(n) && n.initializer !== undefined) ||
+        (ts.isPropertySignature(n) && n.questionToken !== undefined)
+      ) {
+        found = true;
+        return;
+      }
+      ts.forEachChild(n, scan);
+    };
+    scan(sf);
+    return found;
+  };
+  const allowUndefined = sourceUsesOptionalOrDefault(beforeText) || sourceUsesOptionalOrDefault(afterText);
   const extraStrings = extractRegexSeedStrings([beforeText, afterText]);
   const probeUnsafeInts = /\bisSafeInteger\b/.test(beforeText) || /\bisSafeInteger\b/.test(afterText);
   const probeNonFinite = /\bisFinite\b/.test(beforeText) || /\bisFinite\b/.test(afterText);
