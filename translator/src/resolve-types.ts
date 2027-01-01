@@ -1256,6 +1256,47 @@ export class CrossFileTypeLoader {
   }
 }
 
+/** Resolve a top-level immutable `const` or unmodified `let` declaration
+ *  (initializer + optional explicit type annotation) across file/import/re-export chains. */
+export function resolveConstDeclCrossFile(
+  env: ModuleTypeEnv,
+  name: string,
+  loader: CrossFileTypeLoader,
+  visited = new Set<string>(),
+): { init: ts.Expression; typeNode?: ts.TypeNode; env: ModuleTypeEnv } | undefined {
+  const key = `${env.sf.fileName}:cdecl:${name}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  const direct = env.constInits.get(name);
+  if (direct) return { init: direct, typeNode: env.varDecls.get(name)?.type, env };
+
+  const aliased = env.localExports.get(name);
+  if (aliased && env.constInits.has(aliased)) {
+    return { init: env.constInits.get(aliased)!, typeNode: env.varDecls.get(aliased)?.type, env };
+  }
+
+  const reexp = env.reexports.get(name);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveConstDeclCrossFile(next, reexp.exportedName, loader, visited);
+  }
+
+  const imp = env.importedFrom.get(name);
+  if (imp) {
+    const next = loader.loadModule(env.dir, imp.spec);
+    if (next) return resolveConstDeclCrossFile(next, imp.exportedName, loader, visited);
+  }
+
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveConstDeclCrossFile(next, name, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 /** Resolve a top-level `const` initializer across file/import/re-export chains
  *  (e.g. `type Mode = typeof MODE_CHOICES[number]` where `MODE_CHOICES` is imported). */
 export function resolveConstInitCrossFile(
@@ -1264,37 +1305,8 @@ export function resolveConstInitCrossFile(
   loader: CrossFileTypeLoader,
   visited = new Set<string>(),
 ): { init: ts.Expression; env: ModuleTypeEnv } | undefined {
-  const key = `${env.sf.fileName}:${name}`;
-  if (visited.has(key)) return undefined;
-  visited.add(key);
-
-  const direct = env.constInits.get(name);
-  if (direct) return { init: direct, env };
-
-  const aliased = env.localExports.get(name);
-  if (aliased && env.constInits.has(aliased)) {
-    return { init: env.constInits.get(aliased)!, env };
-  }
-
-  const reexp = env.reexports.get(name);
-  if (reexp) {
-    const next = loader.loadModule(env.dir, reexp.spec);
-    if (next) return resolveConstInitCrossFile(next, reexp.exportedName, loader, visited);
-  }
-
-  const imp = env.importedFrom.get(name);
-  if (imp) {
-    const next = loader.loadModule(env.dir, imp.spec);
-    if (next) return resolveConstInitCrossFile(next, imp.exportedName, loader, visited);
-  }
-
-  for (const starSpec of env.starReexports) {
-    const next = loader.loadModule(env.dir, starSpec);
-    if (!next) continue;
-    const hit = resolveConstInitCrossFile(next, name, loader, visited);
-    if (hit) return hit;
-  }
-  return undefined;
+  const hit = resolveConstDeclCrossFile(env, name, loader, visited);
+  return hit ? { init: hit.init, env: hit.env } : undefined;
 }
 
 export interface TypeArgSubstEntry {

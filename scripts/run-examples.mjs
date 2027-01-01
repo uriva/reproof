@@ -380,6 +380,19 @@ const cases = [
   { dir: "327-replaceall-string-and-regex-equiv", entry: "normalizeGlob", expect: 0 },
   { dir: "328-replaceall-dollar-pattern-reject", entry: "wrapMatches", expect: 1 },
   { dir: "329-replaceall-nonglobal-regex-reject", entry: "collapseSpaces", expect: 1 },
+  { dir: "330-default-param-const-and-expr-equiv", entry: "renderList", expect: 0 },
+  { dir: "331-default-param-mismatch-refute", entry: "computeScore", expect: 2 },
+  { dir: "332-default-param-ambiguous-array-reject", entry: "countItems", expect: 1 },
+  { dir: "333-default-param-null-or-impure-reject", entry: "pickLabel", expect: 1 },
+  { dir: "334-default-param-mutable-let-reject", entry: "withFallback", expect: 1 },
+  { dir: "335-object-destructure-defaults-equiv", entry: "buildSummary", expect: 0 },
+  { dir: "336-object-destructure-nullable-undef-only-equiv", entry: "resolveValue", expect: 0 },
+  { dir: "337-object-destructure-default-mismatch-refute", entry: "getLimit", expect: 2 },
+  { dir: "338-object-destructure-null-vs-undef-refute", entry: "resolveValue", expect: 2 },
+  { dir: "339-object-destructure-default-null-only-reject", entry: "getOrDefault", expect: 1 },
+  { dir: "340-object-destructure-default-tdz-reject", entry: "pairSum", expect: 1 },
+  { dir: "341-default-param-impure-call-reject", entry: "stamp", expect: 1 },
+  { dir: "342-param-object-destructure-defaults-equiv", entry: "formatQuery", expect: 0 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");
