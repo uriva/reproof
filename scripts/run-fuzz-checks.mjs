@@ -2687,6 +2687,83 @@ export function PanelCard({ title, tone }: { title: string; tone: PanelTone }) {
     "addOne",
     0,
   );
+
+  // 74. boolean | 'literal' indexed access union refactor passes fuzzing
+  check(
+    "bool-literal-union-indexed-access-equiv",
+    `export interface FetchCfg { mode?: boolean | "local-only"; }
+    export function normalizeMode(mode: FetchCfg["mode"]): true | false | "local-only" {
+      if (mode === true || mode === false || mode === "local-only") return mode;
+      return "local-only";
+    }`,
+    `export interface FetchCfg { mode?: boolean | "local-only"; }
+    export function normalizeMode(mode: FetchCfg["mode"]): true | false | "local-only" {
+      if (mode !== true && mode !== false && mode !== "local-only") return "local-only";
+      return mode;
+    }`,
+    "normalizeMode",
+    0,
+  );
+
+  // 75. boolean | 'literal' bug dropping `false` is caught by fuzzing
+  check(
+    "bool-literal-union-false-drop-caught",
+    `export interface FetchCfg { mode?: boolean | "local-only"; }
+    export function normalizeMode(mode: FetchCfg["mode"]): true | false | "local-only" {
+      if (mode === true || mode === false || mode === "local-only") return mode;
+      return "local-only";
+    }`,
+    `export interface FetchCfg { mode?: boolean | "local-only"; }
+    export function normalizeMode(mode: FetchCfg["mode"]): true | false | "local-only" {
+      if (mode === true || mode === "local-only") return mode;
+      return "local-only";
+    }`,
+    "normalizeMode",
+    2,
+  );
+
+  // 76. boolean | 'literal' bug mishandling untyped non-matching string is caught by fuzzing
+  check(
+    "bool-literal-union-extra-string-caught",
+    `export interface FetchCfg { mode?: boolean | "local-only"; }
+    export function normalizeMode(mode: FetchCfg["mode"]): true | false | "local-only" {
+      if (mode === true || mode === false || mode === "local-only") return mode;
+      return "local-only";
+    }`,
+    `export interface FetchCfg { mode?: boolean | "local-only"; }
+    export function normalizeMode(mode: FetchCfg["mode"]): true | false | "local-only" {
+      if (typeof mode === "boolean" || typeof mode === "string") return mode as true | false | "local-only";
+      return "local-only";
+    }`,
+    "normalizeMode",
+    2,
+  );
+
+  // 77. Static-init Uint8Array lookup table bug is caught by fuzzing
+  check(
+    "static-init-uint8array-bug-caught",
+    `const WEIGHTS = { a: 7, h: 1 };
+    const weightsByCode = new Uint8Array(128);
+    for (const [k, v] of Object.entries(WEIGHTS)) {
+      const c = k.charCodeAt(0);
+      weightsByCode[c] = v;
+      weightsByCode[c - 32] = v;
+    }
+    export function lookupWeight(s: string): number {
+      return weightsByCode[s.charCodeAt(0)] ?? 0;
+    }`,
+    `const WEIGHTS = { a: 7, h: 1 };
+    const weightsByCode = new Uint8Array(128);
+    for (const [k, v] of Object.entries(WEIGHTS)) {
+      const c = k.charCodeAt(0);
+      weightsByCode[c] = v;
+    }
+    export function lookupWeight(s: string): number {
+      return weightsByCode[s.charCodeAt(0)] ?? 0;
+    }`,
+    "lookupWeight",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

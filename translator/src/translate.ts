@@ -2424,6 +2424,64 @@ export function translateSource(
     return cur && ts.isArrayLiteralExpression(cur) ? cur : undefined;
   };
 
+  const unwrapConstObjectInit = (e: ts.Expression | undefined): ts.ObjectLiteralExpression | undefined => {
+    let cur = e;
+    while (cur) {
+      if (
+        ts.isParenthesizedExpression(cur) ||
+        ts.isAsExpression(cur) ||
+        ts.isTypeAssertionExpression(cur) ||
+        ts.isSatisfiesExpression(cur) ||
+        ts.isNonNullExpression(cur)
+      ) {
+        cur = cur.expression;
+        continue;
+      }
+      if (
+        ts.isCallExpression(cur) &&
+        ts.isPropertyAccessExpression(cur.expression) &&
+        ts.isIdentifier(cur.expression.expression) &&
+        cur.expression.expression.text === "Object" &&
+        cur.expression.name.text === "freeze" &&
+        cur.arguments.length === 1
+      ) {
+        cur = cur.arguments[0];
+        continue;
+      }
+      break;
+    }
+    return cur && ts.isObjectLiteralExpression(cur) ? cur : undefined;
+  };
+
+  const resolveTypeQueryObjectKeys = (
+    qName: string,
+    typeEnv: ModuleTypeEnv,
+  ): string[] | undefined => {
+    let obj: ts.ObjectLiteralExpression | undefined;
+    if (typeEnv === rootTypeEnv) {
+      const gd = currentMod.globalDecls.get(qName) ?? globalDeclMap.get(qName);
+      if (gd) obj = unwrapConstObjectInit(gd.init);
+    }
+    if (!obj) {
+      const found = resolveConstInitCrossFile(typeEnv, qName, typeLoader);
+      if (found) obj = unwrapConstObjectInit(found.init);
+    }
+    if (!obj || obj.properties.length === 0) return undefined;
+    const keys: string[] = [];
+    for (const p of obj.properties) {
+      if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) {
+        if (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name) || ts.isNoSubstitutionTemplateLiteral(p.name)) {
+          keys.push(p.name.text);
+        } else {
+          return undefined;
+        }
+      } else {
+        return undefined;
+      }
+    }
+    return keys.length > 0 ? keys : undefined;
+  };
+
   const resolveTypeQueryArrayInit = (
     qName: string,
     typeEnv: ModuleTypeEnv,
@@ -2465,7 +2523,7 @@ export function translateSource(
     typeEnv: ModuleTypeEnv,
   ): TypeofUnionLeanType | undefined => {
     if (branches.length < 2) return undefined;
-    const seenTags = new Set<TypeofTag>();
+    const byTag = new Map<TypeofTag, LeanType>();
     const parsed: TypeofBranch[] = [];
     for (const m of branches) {
       let mt: LeanType | undefined;
@@ -2476,10 +2534,19 @@ export function translateSource(
       }
       if (!mt) return undefined;
       const tag = typeofTagOf(mt);
-      if (!tag || seenTags.has(tag)) return undefined;
-      seenTags.add(tag);
+      if (!tag) return undefined;
+      const existing = byTag.get(tag);
+      if (existing !== undefined) {
+        // Soundly collapse duplicate primitive branches of the same typeof tag
+        // (e.g. `true | false | "same-origin"` or `boolean | "a" | "b"` -> `Bool ⊕ String`).
+        // Never collapse `"object"` branches since distinct object shapes are not typeof-distinguishable.
+        if (tag !== "object" && sameLeanType(existing, mt)) continue;
+        return undefined;
+      }
+      byTag.set(tag, mt);
       parsed.push({ tag, type: mt });
     }
+    if (parsed.length < 2) return undefined;
     return typeofUnionType(parsed);
   };
 
@@ -3642,6 +3709,11 @@ export function translateSource(
       return annotationType(node.type, what, at, resolving, typeEnv);
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
+      const target = ts.isParenthesizedTypeNode(node.type) ? node.type.type : node.type;
+      if (ts.isTypeQueryNode(target) && ts.isIdentifier(target.exprName)) {
+        const objKeys = resolveTypeQueryObjectKeys(target.exprName.text, typeEnv);
+        if (objKeys) return "String";
+      }
       const inner = annotationType(node.type, `${what} keyof target`, at, resolving, typeEnv);
       if (inner && isRecordType(inner) && !isOpenRecordType(inner) && inner.fields.length > 0) return "String";
       return fail(at, `${what}: 'keyof' is only supported on closed concrete record types (got ${node.getText(typeEnv.sf)})`);
@@ -3961,6 +4033,11 @@ export function translateSource(
       return extractClosedStringUnion(node.type, typeEnv, resolving);
     }
     if (ts.isTypeOperatorNode(node) && node.operator === ts.SyntaxKind.KeyOfKeyword) {
+      const target = ts.isParenthesizedTypeNode(node.type) ? node.type.type : node.type;
+      if (ts.isTypeQueryNode(target) && ts.isIdentifier(target.exprName)) {
+        const objKeys = resolveTypeQueryObjectKeys(target.exprName.text, typeEnv);
+        if (objKeys) return objKeys;
+      }
       try {
         const inner = annotationType(node.type, "keyof union", node, resolving, typeEnv);
         if (inner && isRecordType(inner) && inner.fields.length > 0) {
@@ -7148,6 +7225,123 @@ export function translateSource(
     };
   };
 
+  /** Parse a strict equality check (or disjunction of `===` / conjunction of `!==`) comparing an
+   *  immutable `Option T` variable against non-nullish primitive literals.
+   *  - `x === lit1 || x === lit2`: when TRUE, `x` is guaranteed to be `some v : T` (never `none`).
+   *  - `x !== lit1 && x !== lit2`: when FALSE (else branch), `x` is guaranteed to be `some v : T`. */
+  const parseStrictPrimEqOptionCheck = (
+    cond: ts.Expression,
+    env: Map<string, LeanType>,
+    mutVars: ReadonlySet<string>,
+  ): { varName: string; innerType: LeanType; negated: boolean; matchExprs: string[] } | undefined => {
+    const unwrapP = (e: ts.Expression): ts.Expression => {
+      let c = e;
+      while (ts.isParenthesizedExpression(c)) c = c.expression;
+      return c;
+    };
+    const isPrimEqInner = (t: LeanType): boolean =>
+      t === "Bool" ||
+      t === "String" ||
+      t === "Int" ||
+      (isTypeofUnionType(t) && t.branches.every((b) => b.type === "Bool" || b.type === "String" || b.type === "Int"));
+    const literalForInner = (litNode: ts.Expression, innerType: LeanType): string | undefined => {
+      const u = unwrapP(litNode);
+      let litCode: string | undefined;
+      let litType: "Bool" | "String" | "Int" | undefined;
+      if (u.kind === ts.SyntaxKind.TrueKeyword) {
+        litCode = "true";
+        litType = "Bool";
+      } else if (u.kind === ts.SyntaxKind.FalseKeyword) {
+        litCode = "false";
+        litType = "Bool";
+      } else if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) {
+        litCode = JSON.stringify(u.text);
+        litType = "String";
+      } else {
+        const iv = literalIntValue(u);
+        if (iv !== undefined) {
+          litCode = iv < 0 ? `(${iv})` : `${iv}`;
+          litType = "Int";
+        }
+      }
+      if (!litCode || !litType) return undefined;
+      if (innerType === litType) return litCode;
+      if (isTypeofUnionType(innerType)) {
+        const bi = innerType.branches.findIndex((b) => b.type === litType);
+        if (bi !== -1) return taggedUnionInj(bi, innerType.branches.length, litCode);
+      }
+      return undefined;
+    };
+    const parseAtom = (
+      atom: ts.Expression,
+      wantOp: ts.SyntaxKind.EqualsEqualsEqualsToken | ts.SyntaxKind.ExclamationEqualsEqualsToken,
+    ): { varName: string; innerType: LeanType; rhsCode: string } | undefined => {
+      const u = unwrapP(atom);
+      if (!ts.isBinaryExpression(u) || u.operatorToken.kind !== wantOp) return undefined;
+      const tryPair = (lhs: ts.Expression, rhs: ts.Expression) => {
+        const id = unwrapP(lhs);
+        if (!ts.isIdentifier(id) || mutVars.has(id.text)) return undefined;
+        const t = env.get(id.text);
+        if (!t || !isOptionType(t) || !isPrimEqInner(t.elem)) return undefined;
+        const rhsCode = literalForInner(rhs, t.elem);
+        if (!rhsCode) return undefined;
+        return { varName: id.text, innerType: t.elem, rhsCode };
+      };
+      return tryPair(u.left, u.right) ?? tryPair(u.right, u.left);
+    };
+    const u = unwrapP(cond);
+    if (ts.isBinaryExpression(u)) {
+      const op = u.operatorToken.kind;
+      if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) {
+        const a = parseAtom(u, ts.SyntaxKind.EqualsEqualsEqualsToken);
+        if (a) return { varName: a.varName, innerType: a.innerType, negated: false, matchExprs: [a.rhsCode] };
+      } else if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+        const a = parseAtom(u, ts.SyntaxKind.ExclamationEqualsEqualsToken);
+        if (a) return { varName: a.varName, innerType: a.innerType, negated: true, matchExprs: [a.rhsCode] };
+      } else if (op === ts.SyntaxKind.BarBarToken) {
+        const parts = flattenLogicalChain(u, ts.SyntaxKind.BarBarToken);
+        const first = parseAtom(parts[0]!, ts.SyntaxKind.EqualsEqualsEqualsToken);
+        if (!first) return undefined;
+        const matchExprs = [first.rhsCode];
+        for (let i = 1; i < parts.length; i++) {
+          const a = parseAtom(parts[i]!, ts.SyntaxKind.EqualsEqualsEqualsToken);
+          if (!a || a.varName !== first.varName) return undefined;
+          matchExprs.push(a.rhsCode);
+        }
+        return { varName: first.varName, innerType: first.innerType, negated: false, matchExprs };
+      } else if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+        const parts = flattenLogicalChain(u, ts.SyntaxKind.AmpersandAmpersandToken);
+        const first = parseAtom(parts[0]!, ts.SyntaxKind.ExclamationEqualsEqualsToken);
+        if (!first) return undefined;
+        const matchExprs = [first.rhsCode];
+        for (let i = 1; i < parts.length; i++) {
+          const a = parseAtom(parts[i]!, ts.SyntaxKind.ExclamationEqualsEqualsToken);
+          if (!a || a.varName !== first.varName) return undefined;
+          matchExprs.push(a.rhsCode);
+        }
+        return { varName: first.varName, innerType: first.innerType, negated: true, matchExprs };
+      }
+    }
+    return undefined;
+  };
+
+  const emitStrictPrimEqOptionBranch = (
+    check: { varName: string; innerType: LeanType; negated: boolean; matchExprs: string[] },
+    matchedCode: string,
+    unmatchedCode: string,
+    resultType: LeanType,
+    env: Map<string, LeanType>,
+  ): TypedExpr => {
+    const vLean = leanIdent(check.varName);
+    const valVar = freshVar("optVal", env);
+    const unmatchedVar = freshVar("unmatchBr", env);
+    const condCode = check.matchExprs.map((m) => `(decide (${valVar} = ${m}))`).join(" || ");
+    return {
+      code: `(let ${unmatchedVar} : ${leanTypeCode(resultType)} := ${unmatchedCode}; match ${vLean} with | none => ${unmatchedVar} | some ${valVar} => (if (${condCode}) then (let ${vLean} : ${leanTypeCode(check.innerType)} := ${valVar}; ${matchedCode}) else ${unmatchedVar}))`,
+      type: resultType,
+    };
+  };
+
   const flattenLogicalChain = (
     e: ts.Expression,
     kind: ts.SyntaxKind.AmpersandAmpersandToken | ts.SyntaxKind.BarBarToken,
@@ -8252,6 +8446,22 @@ export function translateSource(
           return transExpr(takeThen ? expr.whenTrue : expr.whenFalse, armEnv, expected, sctx);
         });
       }
+      // Narrow `mode === true || mode === false || mode === 'same-origin' ? mode : fallback` on Option
+      const optEqTernary = parseStrictPrimEqOptionCheck(expr.condition, env, sctx.mutVars);
+      if (optEqTernary) {
+        const narrowEnv = new Map(env);
+        narrowEnv.set(optEqTernary.varName, optEqTernary.innerType);
+        const thenRaw = transExpr(expr.whenTrue, optEqTernary.negated ? env : narrowEnv, expected, sctx);
+        const elseRaw = transExpr(expr.whenFalse, optEqTernary.negated ? narrowEnv : env, expected ?? thenRaw.type, sctx);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, expr, "ternary");
+        return emitStrictPrimEqOptionBranch(
+          optEqTernary,
+          optEqTernary.negated ? elseT.code : thenT.code,
+          optEqTernary.negated ? thenT.code : elseT.code,
+          thenT.type,
+          env,
+        );
+      }
       // Narrow `err instanceof Error ? err.message : "unknown"`
       const iofCheck = parseInstanceOfErrorCheck(expr.condition, env, sctx.mutVars);
       if (iofCheck) {
@@ -8746,6 +8956,36 @@ export function translateSource(
             tryTransDtsWorldCall(prop, nsSpec, expr, env, sctx) ??
             tryTransDtsWorldCall("default", nsSpec, expr, env, sctx, prop);
           if (dtsRes) return dtsRes;
+        }
+
+        if (ts.isIdentifier(objNode) && objNode.text === "Object" && isUnshadowedBuiltinInMod(currentMod, "Object", env) && prop === "keys") {
+          if (expr.arguments.length !== 1) fail(expr, "Object.keys() takes exactly 1 argument");
+          const argRaw = transExpr(expr.arguments[0]!, env, undefined, sctx);
+          return bindExcept(argRaw, env, (_aCode, aType) => {
+            if (!argRaw.staticMap) {
+              return fail(
+                expr,
+                `Object.keys() is only supported on static finite-map object literals (got ${leanTypeCode(aType)})`,
+              );
+            }
+            recordPureNonPrimRead(expr, aType);
+            const sm = argRaw.staticMap;
+            const rawKeysList = sm.keyCodes.map((kc) =>
+              sm.keyType === "String" ? (JSON.parse(kc) as string) : kc.replace(/^\(|\)$/g, ""),
+            );
+            const arrayIdxKeys: string[] = [];
+            const otherKeys: string[] = [];
+            for (const k of rawKeysList) {
+              if (/^(?:0|[1-9]\d*)$/.test(k) && Number(k) <= 0xfffffffe) arrayIdxKeys.push(k);
+              else otherKeys.push(k);
+            }
+            arrayIdxKeys.sort((a, b) => Number(a) - Number(b));
+            const ordered = [...arrayIdxKeys, ...otherKeys];
+            return {
+              code: `[${ordered.map((k) => JSON.stringify(k)).join(", ")}]`,
+              type: listType("String"),
+            };
+          });
         }
 
         if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "entries") {
@@ -10654,6 +10894,21 @@ export function translateSource(
         if (isListType(objType)) {
           const idxRaw = transExpr(expr.argumentExpression, env, "Int", sctx);
           return bindExcept(idxRaw, env, (idxCode, idxType) => {
+            if (isCharCodeType(idxType)) {
+              const elem = objType.elem;
+              const ccVar = freshVar("ccIdx", env);
+              if (isOptionType(elem)) {
+                return {
+                  code: `(Option.bind ${idxCode} (fun (${ccVar} : Int) => (Option.join (tsListGet ${objCode} ${ccVar}))))`,
+                  type: elem,
+                };
+              }
+              return {
+                code: `(Option.bind ${idxCode} (fun (${ccVar} : Int) => (tsListGet ${objCode} ${ccVar})))`,
+                type: optionType(elem),
+                undefOnly: true,
+              };
+            }
             if (idxType !== "Int") return fail(expr.argumentExpression, `list index must be a number (got ${leanTypeCode(idxType)})`);
             const elem = objType.elem;
             const isListOptUse = (p: ts.Node | undefined, child: ts.Node): boolean => {
@@ -11308,18 +11563,84 @@ export function translateSource(
           !OBJECT_PROTO_KEYS.has(prop.initializer.text);
         mapSteps.push({ kind: "prop", keyCode, rawKey, prop, valExpr: v, isProtoFreeStringLit });
       }
+      const unifyClosedRecordTypes = (recs: readonly RecordLeanType[]): RecordLeanType | undefined => {
+        const allFieldNames = new Set<string>();
+        for (const r of recs) {
+          for (const f of r.fields) allFieldNames.add(f.name);
+        }
+        const sortedNames = [...allFieldNames].sort();
+        const unifiedFields: RecordField[] = [];
+        for (const fname of sortedNames) {
+          const presentTypes: LeanType[] = [];
+          for (const r of recs) {
+            const f = r.fields.find((ff) => ff.name === fname);
+            if (f) presentTypes.push(f.type);
+          }
+          const omittedInSome = presentTypes.length < recs.length;
+          if (presentTypes.every((t) => isRecordType(t) && !isOpenRecordType(t))) {
+            const sub = unifyClosedRecordTypes(presentTypes as RecordLeanType[]);
+            if (!sub) return undefined;
+            unifiedFields.push({ name: fname, type: omittedInSome ? optionType(sub) : sub });
+            continue;
+          }
+          const anyOpt = omittedInSome || presentTypes.some((t) => isOptionType(t));
+          const baseTypes = presentTypes.map((t) => (isOptionType(t) ? t.elem : t));
+          if (
+            baseTypes.some(
+              (b) =>
+                isOptionType(b) ||
+                isNullishType(b) ||
+                b === "TsErr" ||
+                (isOpaqueType(b) && (b.name === "any" || b.name === "unknown")),
+            )
+          ) {
+            return undefined;
+          }
+          const base = baseTypes[0]!;
+          if (!baseTypes.every((b) => sameLeanType(b, base))) return undefined;
+          unifiedFields.push({ name: fname, type: anyOpt ? optionType(base) : base });
+        }
+        return recordType(unifiedFields);
+      };
+      const liftClosedRecordExpr = (
+        code: string,
+        fromRec: RecordLeanType,
+        toRec: RecordLeanType,
+      ): string => {
+        if (sameLeanType(fromRec, toRec)) return code;
+        if (fromRec.fields.length === 0) {
+          return tupleExpr(toRec.fields.map(() => "none"));
+        }
+        const tmp = freshVar("recMapVal", env);
+        const parts = toRec.fields.map((tf) => {
+          const sfIdx = fromRec.fields.findIndex((f) => f.name === tf.name);
+          if (sfIdx === -1) return "none";
+          const proj = tupleProj(tmp, sfIdx, fromRec.fields.length);
+          const sf = fromRec.fields[sfIdx]!;
+          if (sameLeanType(sf.type, tf.type)) return proj;
+          if (isOptionType(tf.type) && sameLeanType(sf.type, tf.type.elem)) return `(some ${proj})`;
+          if (isRecordType(sf.type) && isRecordType(tf.type)) {
+            return liftClosedRecordExpr(proj, sf.type, tf.type);
+          }
+          if (isOptionType(tf.type) && isRecordType(sf.type) && isRecordType(tf.type.elem)) {
+            return `(some ${liftClosedRecordExpr(proj, sf.type, tf.type.elem)})`;
+          }
+          return fail(expr, `internal error lifting finite-map record field '${tf.name}'`);
+        });
+        return `(let ${tmp} : ${leanTypeCode(fromRec)} := ${code}; ${tupleExpr(parts)})`;
+      };
       return bindExceptList(
         mapSteps.map((s) => (s.kind === "prop" ? s.valExpr : s.spExpr)),
         env,
         (codes, types) => {
-          const rawEntries: { keyCode: string; rawKey: string; valCode: string }[] = [];
+          const rawEntries: { keyCode: string; rawKey: string; valCode: string; valType: LeanType; node: ts.Node }[] = [];
           let valType: LeanType | undefined = boxToUnknown ? opaqueType("unknown") : undefined;
           let allValuesProtoFree = true;
           const pushValueEntry = (keyCode: string, rawKey: string, c: string, t: LeanType, node: ts.Node, protoFreeVal: boolean): void => {
             if (!protoFreeVal) allValuesProtoFree = false;
             if (boxToUnknown) {
               if (isOpaqueType(t) && t.name === "unknown") {
-                rawEntries.push({ keyCode, rawKey, valCode: c });
+                rawEntries.push({ keyCode, rawKey, valCode: c, valType: t, node });
               } else {
                 if (!canBoxToUnknown(t)) {
                   fail(
@@ -11328,12 +11649,10 @@ export function translateSource(
                   );
                 }
                 const boxFn = requireBoxUnknownParam(t);
-                rawEntries.push({ keyCode, rawKey, valCode: `(${boxFn} ${c})` });
+                rawEntries.push({ keyCode, rawKey, valCode: `(${boxFn} ${c})`, valType: opaqueType("unknown"), node });
               }
             } else {
-              if (valType === undefined) valType = t;
-              else if (!sameLeanType(valType, t)) fail(node, "finite-map object literal values must all have the same type");
-              rawEntries.push({ keyCode, rawKey, valCode: c });
+              rawEntries.push({ keyCode, rawKey, valCode: c, valType: t, node });
             }
           };
           for (let i = 0; i < mapSteps.length; i++) {
@@ -11363,6 +11682,23 @@ export function translateSource(
               } else {
                 return fail(st.prop, `Record/lookup object spread requires a static Record/map or closed record value (got ${leanTypeCode(t)})`);
               }
+            }
+          }
+          if (!boxToUnknown && rawEntries.length > 0) {
+            const firstType = rawEntries[0]!.valType;
+            const mismatch = rawEntries.find((e) => !sameLeanType(e.valType, firstType));
+            if (!mismatch) {
+              valType = firstType;
+            } else if (rawEntries.every((e) => isRecordType(e.valType) && !isOpenRecordType(e.valType))) {
+              const unified = unifyClosedRecordTypes(rawEntries.map((e) => e.valType as RecordLeanType));
+              if (!unified) return fail(mismatch.node, "finite-map object literal values must all have the same type");
+              valType = unified;
+              for (const ent of rawEntries) {
+                ent.valCode = liftClosedRecordExpr(ent.valCode, ent.valType as RecordLeanType, unified);
+                ent.valType = unified;
+              }
+            } else {
+              fail(mismatch.node, "finite-map object literal values must all have the same type");
             }
           }
           // Deduplicate keys with JS last-write-wins semantics while preserving first-seen key order.
@@ -11464,6 +11800,16 @@ export function translateSource(
             const len = t.fields.length;
             for (let j = 0; j < len; j++) {
               const f = t.fields[j]!;
+              if (
+                fieldMap.has(f.name) &&
+                isOptionType(f.type) &&
+                !(st.expr.staticRecord?.ownKeys.has(f.name))
+              ) {
+                return fail(
+                  st.prop,
+                  `cannot spread optional record field '${f.name}' over an existing property of the same name (omitted keys preserve the earlier property in JS whereas explicit undefined overwrites it)`,
+                );
+              }
               fieldMap.set(f.name, { code: tupleProj(c, j, len), type: f.type });
             }
           } else {
@@ -12395,6 +12741,30 @@ export function translateSource(
             const bi = r.type.branches.findIndex((b) => sameLeanType(b.type, l.type));
             if (bi !== -1) {
               return { code: `(decide (${taggedUnionInj(bi, r.type.branches.length, l.code)} ${eqSym} ${r.code}))`, type: "Bool" };
+            }
+          }
+          if (isOptionType(l.type) && isTypeofUnionType(l.type.elem) && !isOptionType(r.type) && !isTypeofUnionType(r.type) && isStrict) {
+            if (!isPrimValueType(r.type)) {
+              fail(expr, `strict ${isEq ? "equality" : "inequality"} on optional typeof-discriminated union against non-primitive ${leanTypeCode(r.type)} is not supported (JS compares objects by reference)`);
+            }
+            const bi = l.type.elem.branches.findIndex((b) => sameLeanType(b.type, r.type));
+            if (bi !== -1) {
+              return {
+                code: `(decide (${l.code} ${eqSym} some ${taggedUnionInj(bi, l.type.elem.branches.length, r.code)}))`,
+                type: "Bool",
+              };
+            }
+          }
+          if (isOptionType(r.type) && isTypeofUnionType(r.type.elem) && !isOptionType(l.type) && !isTypeofUnionType(l.type) && isStrict) {
+            if (!isPrimValueType(l.type)) {
+              fail(expr, `strict ${isEq ? "equality" : "inequality"} on optional typeof-discriminated union against non-primitive ${leanTypeCode(l.type)} is not supported (JS compares objects by reference)`);
+            }
+            const bi = r.type.elem.branches.findIndex((b) => sameLeanType(b.type, l.type));
+            if (bi !== -1) {
+              return {
+                code: `(decide (some ${taggedUnionInj(bi, r.type.elem.branches.length, l.code)} ${eqSym} ${r.code}))`,
+                type: "Bool",
+              };
             }
           }
           if (typeContainsObjectTypeofUnion(l.type) || typeContainsObjectTypeofUnion(r.type)) {
@@ -14998,6 +15368,37 @@ export function translateSource(
         }
       }
 
+      // Sound strict primitive-literal equality narrowing on `Option T`:
+      // `if (x === true || x === false || x === 'same-origin')` narrows `x : T` in `then` (never `else`);
+      // `if (x !== true && x !== false)` narrows `x : T` in `else` (never `then`).
+      const optEqCheck = parseStrictPrimEqOptionCheck(first.expression, envIn, sctx.mutVars);
+      if (optEqCheck) {
+        const narrowEnv = new Map(envIn);
+        narrowEnv.set(optEqCheck.varName, optEqCheck.innerType);
+        const thenRaw = transStmts(
+          [...branchStmts(first.thenStatement), ...rest],
+          optEqCheck.negated ? new Map(envIn) : narrowEnv,
+          sctx,
+          loopStateVars,
+        );
+        const elseRaw = first.elseStatement
+          ? transStmts(
+            [...branchStmts(first.elseStatement), ...rest],
+            optEqCheck.negated ? narrowEnv : new Map(envIn),
+            sctx,
+            loopStateVars,
+          )
+          : transStmts(rest, optEqCheck.negated ? narrowEnv : new Map(envIn), sctx, loopStateVars);
+        const [thenT, elseT] = unifyBranches(thenRaw, elseRaw, first, "'if'");
+        return emitStrictPrimEqOptionBranch(
+          optEqCheck,
+          optEqCheck.negated ? elseT.code : thenT.code,
+          optEqCheck.negated ? thenT.code : elseT.code,
+          thenT.type,
+          envIn,
+        );
+      }
+
       // Sound truthy-only narrowing across `&&` / `||` chains (e.g. `if (Number.isSafeInteger(x) && x >= 0)` / `if (!Number.isSafeInteger(x) || x < 0)`)
       const chainIf = tryEmitOptionGuardChainBranch(
         first.expression,
@@ -16132,7 +16533,7 @@ export function translateSource(
       ts.isPropertyAccessExpression(e.expression) &&
       ts.isIdentifier(e.expression.expression) &&
       e.expression.expression.text === "Object" &&
-      e.expression.name.text === "freeze" &&
+      (e.expression.name.text === "freeze" || e.expression.name.text === "keys") &&
       e.arguments.length === 1 &&
       isUnshadowedBuiltinInMod(mod, "Object")
     ) {
@@ -16225,6 +16626,886 @@ export function translateSource(
   }
   for (const gName of usedGlobals) visitGlobal(gName, []);
 
+  // Pure static module-init evaluator for top-level `const` lookup tables
+  // (e.g. `const table = new Uint8Array(128); for (const [k, v] of Object.entries(src)) { ... }`).
+  // Only accepts deterministic, pure startup loops whose target tables are provably
+  // never mutated or aliased/escaped outside their startup init loops in the defining
+  // module or any linked importing module.
+  type StaticTypedArrayKind = "Uint8Array" | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array";
+  type StaticInitVal =
+    | { kind: "int"; value: number }
+    | { kind: "string"; value: string }
+    | { kind: "bool"; value: boolean }
+    | { kind: "array"; elems: StaticInitVal[] }
+    | { kind: "typedArray"; ctor: StaticTypedArrayKind; elems: number[] }
+    | { kind: "object"; nullProto: boolean; entries: Map<string, StaticInitVal> };
+  interface FrozenStaticTable {
+    val: Extract<StaticInitVal, { kind: "typedArray" | "object" }>;
+    initStmts: Set<ts.Statement>;
+    lastInitStmtIdx: number;
+    readDeps: Set<string>;
+  }
+  interface ModuleStaticInitAnalysis {
+    frozenTables: Map<string, FrozenStaticTable>;
+    consumedInitStmts: Set<ts.Statement>;
+  }
+  const TYPED_ARRAY_CTORS = new Set<StaticTypedArrayKind>([
+    "Uint8Array",
+    "Int8Array",
+    "Uint16Array",
+    "Int16Array",
+    "Uint32Array",
+    "Int32Array",
+  ]);
+  const MAX_STATIC_TABLE_LEN = 4096;
+  const MAX_STATIC_INIT_STEPS = 10000;
+  const clampStaticTypedElem = (ctor: StaticTypedArrayKind, v: number): number => {
+    switch (ctor) {
+      case "Uint8Array": return v & 0xff;
+      case "Int8Array": return (v << 24) >> 24;
+      case "Uint16Array": return v & 0xffff;
+      case "Int16Array": return (v << 16) >> 16;
+      case "Uint32Array": return v >>> 0;
+      case "Int32Array": return v | 0;
+    }
+  };
+  const cloneStaticInitVal = (v: StaticInitVal): StaticInitVal => {
+    if (v.kind === "array") return { kind: "array", elems: v.elems.map(cloneStaticInitVal) };
+    if (v.kind === "typedArray") return { kind: "typedArray", ctor: v.ctor, elems: [...v.elems] };
+    if (v.kind === "object") {
+      const m = new Map<string, StaticInitVal>();
+      for (const [k, ev] of v.entries) m.set(k, cloneStaticInitVal(ev));
+      return { kind: "object", nullProto: v.nullProto, entries: m };
+    }
+    return v;
+  };
+  const isAssignmentOpKind = (k: ts.SyntaxKind): boolean =>
+    k === ts.SyntaxKind.EqualsToken ||
+    k === ts.SyntaxKind.PlusEqualsToken ||
+    k === ts.SyntaxKind.MinusEqualsToken ||
+    k === ts.SyntaxKind.AsteriskEqualsToken ||
+    k === ts.SyntaxKind.SlashEqualsToken ||
+    k === ts.SyntaxKind.PercentEqualsToken ||
+    k === ts.SyntaxKind.AmpersandEqualsToken ||
+    k === ts.SyntaxKind.BarEqualsToken ||
+    k === ts.SyntaxKind.CaretEqualsToken ||
+    k === ts.SyntaxKind.LessThanLessThanEqualsToken ||
+    k === ts.SyntaxKind.GreaterThanGreaterThanEqualsToken ||
+    k === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken ||
+    k === ts.SyntaxKind.AsteriskAsteriskEqualsToken ||
+    k === ts.SyntaxKind.BarBarEqualsToken ||
+    k === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+    k === ts.SyntaxKind.QuestionQuestionEqualsToken;
+
+  const isStaticTableReadOnlyInMod = (
+    mod: LoadedModule,
+    localName: string,
+    initStmts: ReadonlySet<ts.Statement>,
+    lastInitStmtIdx: number,
+  ): boolean => {
+    if (mod.hasEval) return false;
+    // If class desugaring produced a distinct AST, reject if any skipped class in rawSf references `localName`.
+    if (mod.rawSf !== mod.sf) {
+      let skippedRef = false;
+      for (const st of mod.rawSf.statements) {
+        if (ts.isClassDeclaration(st) && st.name && mod.skippedDecls.has(st.name.text)) {
+          if (collectReferencedIds(st).has(localName)) skippedRef = true;
+        }
+      }
+      if (skippedRef) return false;
+    }
+    const topStmtOf = (n: ts.Node): number => {
+      let cur: ts.Node | undefined = n;
+      while (cur && cur.parent !== mod.sf) cur = cur.parent;
+      return cur ? mod.sf.statements.indexOf(cur as ts.Statement) : -1;
+    };
+    const isMutatedLhs = (exprNode: ts.Node): boolean => {
+      let cur: ts.Node = exprNode;
+      while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isNonNullExpression(cur.parent) || ts.isAsExpression(cur.parent))) {
+        cur = cur.parent;
+      }
+      const p = cur.parent;
+      if (!p) return false;
+      if (ts.isBinaryExpression(p) && p.left === cur && isAssignmentOpKind(p.operatorToken.kind)) return true;
+      if (ts.isPrefixUnaryExpression(p) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)) return true;
+      if (ts.isPostfixUnaryExpression(p) && (p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)) return true;
+      if (ts.isDeleteExpression(p)) return true;
+      return false;
+    };
+    let ok = true;
+    const walk = (n: ts.Node, shadowed: ReadonlySet<string>): void => {
+      if (!ok) return;
+      if (ts.isTypeNode(n)) return;
+      if (initStmts.has(n as ts.Statement)) return;
+      if (ts.isWithStatement(n)) {
+        ok = false;
+        return;
+      }
+      if (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) return;
+      if (ts.isFunctionLike(n)) {
+        const inner = new Set(shadowed);
+        if ((ts.isFunctionDeclaration(n) || ts.isFunctionExpression(n)) && n.name) inner.add(n.name.text);
+        for (const p of n.parameters) {
+          if (p.initializer) walk(p.initializer, inner);
+          collectBindingNames(p.name, inner);
+        }
+        const fnBody = (n as ts.FunctionLikeDeclarationBase).body;
+        if (fnBody) walk(fnBody, inner);
+        return;
+      }
+      if (ts.isBlock(n)) {
+        const inner = new Set(shadowed);
+        for (const st of n.statements) {
+          if (ts.isFunctionDeclaration(st) && st.name) inner.add(st.name.text);
+        }
+        for (const st of n.statements) {
+          if (ts.isVariableStatement(st)) {
+            for (const d of st.declarationList.declarations) {
+              if (d.initializer) walk(d.initializer, inner);
+              collectBindingNames(d.name, inner);
+            }
+          } else {
+            walk(st, inner);
+          }
+        }
+        return;
+      }
+      if (ts.isForStatement(n)) {
+        const inner = new Set(shadowed);
+        if (n.initializer) {
+          if (ts.isVariableDeclarationList(n.initializer)) {
+            for (const d of n.initializer.declarations) {
+              if (d.initializer) walk(d.initializer, inner);
+              collectBindingNames(d.name, inner);
+            }
+          } else {
+            walk(n.initializer, inner);
+          }
+        }
+        if (n.condition) walk(n.condition, inner);
+        if (n.incrementor) walk(n.incrementor, inner);
+        walk(n.statement, inner);
+        return;
+      }
+      if (ts.isForOfStatement(n) || ts.isForInStatement(n)) {
+        walk(n.expression, shadowed);
+        const inner = new Set(shadowed);
+        if (ts.isVariableDeclarationList(n.initializer)) {
+          for (const d of n.initializer.declarations) collectBindingNames(d.name, inner);
+        } else {
+          walk(n.initializer, inner);
+        }
+        walk(n.statement, inner);
+        return;
+      }
+      if (ts.isCatchClause(n)) {
+        const inner = new Set(shadowed);
+        if (n.variableDeclaration) collectBindingNames(n.variableDeclaration.name, inner);
+        walk(n.block, inner);
+        return;
+      }
+      if (ts.isIdentifier(n) && n.text === localName && !shadowed.has(localName)) {
+        const p = n.parent;
+        if (!p) {
+          ok = false;
+          return;
+        }
+        // Own top-level declaration binding name
+        if (
+          ts.isVariableDeclaration(p) &&
+          p.name === n &&
+          p.parent &&
+          ts.isVariableDeclarationList(p.parent) &&
+          p.parent.parent &&
+          ts.isVariableStatement(p.parent.parent) &&
+          p.parent.parent.parent === mod.sf
+        ) {
+          return;
+        }
+        // Property/key label positions (not value reads)
+        if (ts.isPropertyAccessExpression(p) && p.name === n) return;
+        if (ts.isPropertyAssignment(p) && p.name === n) return;
+        if (ts.isLabeledStatement(p) && p.label === n) return;
+        if (ts.isBreakOrContinueStatement(p) && p.label === n) return;
+        // Top-level read before startup init finishes is unsound.
+        const stmtIdx = topStmtOf(n);
+        if (lastInitStmtIdx >= 0 && stmtIdx >= 0 && stmtIdx < lastInitStmtIdx) {
+          // Allow reads inside hoisted function declarations (only execute after module init).
+          let inFn = false;
+          let cur: ts.Node | undefined = p;
+          while (cur && cur !== mod.sf) {
+            if (ts.isFunctionLike(cur)) {
+              inFn = true;
+              break;
+            }
+            cur = cur.parent;
+          }
+          if (!inFn) {
+            ok = false;
+            return;
+          }
+        }
+        // Allow only provably read-only, non-escaping usages:
+        // 1. `table[idx]` (not mutated)
+        if (ts.isElementAccessExpression(p) && p.expression === n) {
+          if (isMutatedLhs(p)) ok = false;
+          return;
+        }
+        // 2. `table.length` (not mutated) or read-only methods `at`/`includes`/`indexOf`
+        if (ts.isPropertyAccessExpression(p) && p.expression === n) {
+          const prop = p.name.text;
+          if (prop === "length") {
+            if (isMutatedLhs(p)) ok = false;
+            return;
+          }
+          if (
+            (prop === "at" || prop === "includes" || prop === "indexOf") &&
+            p.parent &&
+            ts.isCallExpression(p.parent) &&
+            p.parent.expression === p
+          ) {
+            return;
+          }
+          ok = false;
+          return;
+        }
+        // 3. `k in table`
+        if (ts.isBinaryExpression(p) && p.operatorToken.kind === ts.SyntaxKind.InKeyword && p.right === n) {
+          return;
+        }
+        // 4. `Object.keys/values/entries/hasOwn(table, ...)`
+        if (
+          ts.isCallExpression(p) &&
+          p.arguments[0] === n &&
+          ts.isPropertyAccessExpression(p.expression) &&
+          ts.isIdentifier(p.expression.expression) &&
+          p.expression.expression.text === "Object" &&
+          !shadowed.has("Object") &&
+          isUnshadowedBuiltinInMod(mod, "Object") &&
+          (p.expression.name.text === "keys" ||
+            p.expression.name.text === "values" ||
+            p.expression.name.text === "entries" ||
+            p.expression.name.text === "hasOwn")
+        ) {
+          return;
+        }
+        // Anything else (aliasing, escaping to a call/return/property, or mutation) is rejected.
+        ok = false;
+        return;
+      }
+      ts.forEachChild(n, (child) => walk(child, shadowed));
+    };
+    walk(mod.sf, new Set());
+    return ok;
+  };
+
+  const moduleStaticInitCache = new Map<LoadedModule, ModuleStaticInitAnalysis>();
+  const analyzeModuleStaticInits = (mod: LoadedModule): ModuleStaticInitAnalysis => {
+    const cached = moduleStaticInitCache.get(mod);
+    if (cached) return cached;
+    const empty: ModuleStaticInitAnalysis = { frozenTables: new Map(), consumedInitStmts: new Set() };
+    if (mod.hasEval) {
+      moduleStaticInitCache.set(mod, empty);
+      return empty;
+    }
+    const staticVals = new Map<string, StaticInitVal>();
+    const candidates = new Map<
+      string,
+      {
+        kind: "typedArray" | "object";
+        initStmts: Set<ts.Statement>;
+        lastInitStmtIdx: number;
+        readDeps: Set<string>;
+        written: boolean;
+      }
+    >();
+    const consumedInitStmts = new Set<ts.Statement>();
+    const ignoredSet = new Set<ts.Statement>(mod.ignoredTopLevelStmts);
+
+    const unwrapInit = (e: ts.Expression): ts.Expression => {
+      let cur = e;
+      for (;;) {
+        if (
+          ts.isParenthesizedExpression(cur) ||
+          ts.isAsExpression(cur) ||
+          ts.isTypeAssertionExpression(cur) ||
+          ts.isSatisfiesExpression(cur) ||
+          ts.isNonNullExpression(cur)
+        ) {
+          cur = cur.expression;
+          continue;
+        }
+        if (
+          ts.isCallExpression(cur) &&
+          ts.isPropertyAccessExpression(cur.expression) &&
+          ts.isIdentifier(cur.expression.expression) &&
+          cur.expression.expression.text === "Object" &&
+          cur.expression.name.text === "freeze" &&
+          cur.arguments.length === 1 &&
+          isUnshadowedBuiltinInMod(mod, "Object")
+        ) {
+          cur = cur.arguments[0]!;
+          continue;
+        }
+        break;
+      }
+      return cur;
+    };
+
+    const evalExpr = (
+      e: ts.Expression,
+      vals: Map<string, StaticInitVal>,
+      locals: Map<string, StaticInitVal>,
+      readDeps?: Set<string>,
+    ): StaticInitVal | undefined => {
+      const cur = unwrapInit(e);
+      if (ts.isNumericLiteral(cur)) {
+        const v = Number(cur.text);
+        return Number.isInteger(v) && Number.isSafeInteger(v) ? { kind: "int", value: v } : undefined;
+      }
+      if (ts.isStringLiteral(cur) || ts.isNoSubstitutionTemplateLiteral(cur)) {
+        return { kind: "string", value: cur.text };
+      }
+      if (cur.kind === ts.SyntaxKind.TrueKeyword) return { kind: "bool", value: true };
+      if (cur.kind === ts.SyntaxKind.FalseKeyword) return { kind: "bool", value: false };
+      if (ts.isIdentifier(cur)) {
+        if (locals.has(cur.text)) return locals.get(cur.text);
+        if (vals.has(cur.text)) {
+          readDeps?.add(cur.text);
+          return vals.get(cur.text);
+        }
+        return undefined;
+      }
+      if (ts.isPrefixUnaryExpression(cur)) {
+        const v = evalExpr(cur.operand, vals, locals, readDeps);
+        if (!v) return undefined;
+        if (cur.operator === ts.SyntaxKind.MinusToken && v.kind === "int") {
+          const r = -v.value;
+          return Number.isSafeInteger(r) ? { kind: "int", value: r } : undefined;
+        }
+        if (cur.operator === ts.SyntaxKind.PlusToken && v.kind === "int") return v;
+        if (cur.operator === ts.SyntaxKind.TildeToken && v.kind === "int") return { kind: "int", value: ~v.value };
+        if (cur.operator === ts.SyntaxKind.ExclamationToken && v.kind === "bool") return { kind: "bool", value: !v.value };
+        return undefined;
+      }
+      if (ts.isBinaryExpression(cur)) {
+        const op = cur.operatorToken.kind;
+        if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
+          const lv = evalExpr(cur.left, vals, locals, readDeps);
+          if (!lv || lv.kind !== "bool") return undefined;
+          return lv.value ? evalExpr(cur.right, vals, locals, readDeps) : lv;
+        }
+        if (op === ts.SyntaxKind.BarBarToken) {
+          const lv = evalExpr(cur.left, vals, locals, readDeps);
+          if (!lv || lv.kind !== "bool") return undefined;
+          return lv.value ? lv : evalExpr(cur.right, vals, locals, readDeps);
+        }
+        const lv = evalExpr(cur.left, vals, locals, readDeps);
+        const rv = evalExpr(cur.right, vals, locals, readDeps);
+        if (!lv || !rv) return undefined;
+        if (lv.kind === "int" && rv.kind === "int") {
+          let r: number | undefined;
+          switch (op) {
+            case ts.SyntaxKind.PlusToken: r = lv.value + rv.value; break;
+            case ts.SyntaxKind.MinusToken: r = lv.value - rv.value; break;
+            case ts.SyntaxKind.AsteriskToken: r = lv.value * rv.value; break;
+            case ts.SyntaxKind.PercentToken: r = rv.value === 0 ? undefined : lv.value % rv.value; break;
+            case ts.SyntaxKind.AmpersandToken: r = lv.value & rv.value; break;
+            case ts.SyntaxKind.BarToken: r = lv.value | rv.value; break;
+            case ts.SyntaxKind.CaretToken: r = lv.value ^ rv.value; break;
+            case ts.SyntaxKind.LessThanLessThanToken: r = lv.value << rv.value; break;
+            case ts.SyntaxKind.GreaterThanGreaterThanToken: r = lv.value >> rv.value; break;
+            case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken: r = lv.value >>> rv.value; break;
+            case ts.SyntaxKind.LessThanToken: return { kind: "bool", value: lv.value < rv.value };
+            case ts.SyntaxKind.LessThanEqualsToken: return { kind: "bool", value: lv.value <= rv.value };
+            case ts.SyntaxKind.GreaterThanToken: return { kind: "bool", value: lv.value > rv.value };
+            case ts.SyntaxKind.GreaterThanEqualsToken: return { kind: "bool", value: lv.value >= rv.value };
+            case ts.SyntaxKind.EqualsEqualsEqualsToken: return { kind: "bool", value: lv.value === rv.value };
+            case ts.SyntaxKind.ExclamationEqualsEqualsToken: return { kind: "bool", value: lv.value !== rv.value };
+            default: return undefined;
+          }
+          return r !== undefined && Number.isInteger(r) && Number.isSafeInteger(r) ? { kind: "int", value: r } : undefined;
+        }
+        if (lv.kind === "string" && rv.kind === "string") {
+          if (op === ts.SyntaxKind.PlusToken) return { kind: "string", value: lv.value + rv.value };
+          if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) return { kind: "bool", value: lv.value === rv.value };
+          if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) return { kind: "bool", value: lv.value !== rv.value };
+          if (op === ts.SyntaxKind.LessThanToken) return { kind: "bool", value: lv.value < rv.value };
+          if (op === ts.SyntaxKind.LessThanEqualsToken) return { kind: "bool", value: lv.value <= rv.value };
+          if (op === ts.SyntaxKind.GreaterThanToken) return { kind: "bool", value: lv.value > rv.value };
+          if (op === ts.SyntaxKind.GreaterThanEqualsToken) return { kind: "bool", value: lv.value >= rv.value };
+        }
+        if (lv.kind === "bool" && rv.kind === "bool") {
+          if (op === ts.SyntaxKind.EqualsEqualsEqualsToken) return { kind: "bool", value: lv.value === rv.value };
+          if (op === ts.SyntaxKind.ExclamationEqualsEqualsToken) return { kind: "bool", value: lv.value !== rv.value };
+        }
+        return undefined;
+      }
+      if (ts.isConditionalExpression(cur)) {
+        const c = evalExpr(cur.condition, vals, locals, readDeps);
+        if (!c || c.kind !== "bool") return undefined;
+        return evalExpr(c.value ? cur.whenTrue : cur.whenFalse, vals, locals, readDeps);
+      }
+      if (ts.isArrayLiteralExpression(cur)) {
+        const elems: StaticInitVal[] = [];
+        for (const el of cur.elements) {
+          if (ts.isOmittedExpression(el)) return undefined;
+          if (ts.isSpreadElement(el)) {
+            const sv = evalExpr(el.expression, vals, locals, readDeps);
+            if (!sv || sv.kind !== "array") return undefined;
+            elems.push(...sv.elems);
+          } else {
+            const ev = evalExpr(el, vals, locals, readDeps);
+            if (!ev) return undefined;
+            elems.push(ev);
+          }
+        }
+        return { kind: "array", elems };
+      }
+      if (ts.isObjectLiteralExpression(cur)) {
+        const entries = new Map<string, StaticInitVal>();
+        for (const prop of cur.properties) {
+          if (ts.isPropertyAssignment(prop)) {
+            let k: string | undefined;
+            if (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) || ts.isNoSubstitutionTemplateLiteral(prop.name)) {
+              k = prop.name.text;
+            } else if (ts.isNumericLiteral(prop.name)) {
+              const kv = Number(prop.name.text);
+              if (!Number.isInteger(kv) || !Number.isSafeInteger(kv)) return undefined;
+              k = String(kv);
+            }
+            if (k === undefined || k === "__proto__") return undefined;
+            const v = evalExpr(prop.initializer, vals, locals, readDeps);
+            if (!v) return undefined;
+            entries.set(k, v);
+          } else if (ts.isShorthandPropertyAssignment(prop)) {
+            const k = prop.name.text;
+            if (k === "__proto__") return undefined;
+            const v = evalExpr(prop.name, vals, locals, readDeps);
+            if (!v) return undefined;
+            entries.set(k, v);
+          } else if (ts.isSpreadAssignment(prop)) {
+            const sv = evalExpr(prop.expression, vals, locals, readDeps);
+            if (!sv || sv.kind !== "object") return undefined;
+            for (const [k, v] of sv.entries) entries.set(k, cloneStaticInitVal(v));
+          } else {
+            return undefined;
+          }
+        }
+        return { kind: "object", nullProto: false, entries };
+      }
+      if (ts.isPropertyAccessExpression(cur) && !cur.questionDotToken) {
+        const recv = evalExpr(cur.expression, vals, locals, readDeps);
+        if (!recv) return undefined;
+        if (cur.name.text === "length") {
+          if (recv.kind === "string") return { kind: "int", value: recv.value.length };
+          if (recv.kind === "array") return { kind: "int", value: recv.elems.length };
+          if (recv.kind === "typedArray") return { kind: "int", value: recv.elems.length };
+        }
+        if (recv.kind === "object" && recv.entries.has(cur.name.text)) {
+          return recv.entries.get(cur.name.text);
+        }
+        return undefined;
+      }
+      if (ts.isElementAccessExpression(cur) && !cur.questionDotToken) {
+        const recv = evalExpr(cur.expression, vals, locals, readDeps);
+        const idx = evalExpr(cur.argumentExpression, vals, locals, readDeps);
+        if (!recv || !idx) return undefined;
+        if (recv.kind === "array" && idx.kind === "int" && idx.value >= 0 && idx.value < recv.elems.length) {
+          return recv.elems[idx.value];
+        }
+        if (recv.kind === "typedArray" && idx.kind === "int" && idx.value >= 0 && idx.value < recv.elems.length) {
+          return { kind: "int", value: recv.elems[idx.value]! };
+        }
+        if (recv.kind === "string" && idx.kind === "int" && idx.value >= 0 && idx.value < recv.value.length) {
+          return { kind: "string", value: recv.value[idx.value]! };
+        }
+        if (recv.kind === "object" && (idx.kind === "string" || idx.kind === "int")) {
+          const ks = idx.kind === "string" ? idx.value : String(idx.value);
+          if (recv.entries.has(ks)) return recv.entries.get(ks);
+        }
+        return undefined;
+      }
+      if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression) && !cur.expression.questionDotToken) {
+        const prop = cur.expression.name.text;
+        if (
+          ts.isIdentifier(cur.expression.expression) &&
+          cur.expression.expression.text === "String" &&
+          !locals.has("String") &&
+          isUnshadowedBuiltinInMod(mod, "String") &&
+          prop === "fromCharCode" &&
+          cur.arguments.length === 1
+        ) {
+          const a = evalExpr(cur.arguments[0]!, vals, locals, readDeps);
+          if (a && a.kind === "int" && a.value >= 0 && a.value <= 0xffff) {
+            return { kind: "string", value: String.fromCharCode(a.value) };
+          }
+          return undefined;
+        }
+        const recv = evalExpr(cur.expression.expression, vals, locals, readDeps);
+        if (recv && recv.kind === "string") {
+          if (prop === "charCodeAt" && cur.arguments.length === 1) {
+            const a = evalExpr(cur.arguments[0]!, vals, locals, readDeps);
+            if (!a || a.kind !== "int" || a.value < 0 || a.value >= recv.value.length) return undefined;
+            return { kind: "int", value: recv.value.charCodeAt(a.value) };
+          }
+          if (prop === "toUpperCase" && cur.arguments.length === 0) {
+            return { kind: "string", value: recv.value.toUpperCase() };
+          }
+          if (prop === "toLowerCase" && cur.arguments.length === 0) {
+            return { kind: "string", value: recv.value.toLowerCase() };
+          }
+        }
+      }
+      return undefined;
+    };
+
+    for (let stmtIdx = 0; stmtIdx < mod.sf.statements.length; stmtIdx++) {
+      const stmt = mod.sf.statements[stmtIdx]!;
+      if (ts.isVariableStatement(stmt)) {
+        const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        if (!isConst) continue;
+        for (const decl of stmt.declarationList.declarations) {
+          if (!ts.isIdentifier(decl.name) || !decl.initializer) continue;
+          const dname = decl.name.text;
+          const initU = unwrapInit(decl.initializer);
+          if (
+            ts.isNewExpression(initU) &&
+            ts.isIdentifier(initU.expression) &&
+            TYPED_ARRAY_CTORS.has(initU.expression.text as StaticTypedArrayKind) &&
+            isUnshadowedBuiltinInMod(mod, initU.expression.text) &&
+            (initU.arguments?.length ?? 0) === 1
+          ) {
+            const lenVal = evalExpr(initU.arguments![0]!, staticVals, new Map());
+            if (lenVal && lenVal.kind === "int" && lenVal.value >= 0 && lenVal.value <= MAX_STATIC_TABLE_LEN) {
+              const ctor = initU.expression.text as StaticTypedArrayKind;
+              staticVals.set(dname, { kind: "typedArray", ctor, elems: new Array<number>(lenVal.value).fill(0) });
+              candidates.set(dname, { kind: "typedArray", initStmts: new Set(), lastInitStmtIdx: stmtIdx, readDeps: new Set(), written: false });
+              continue;
+            }
+          }
+          if (isObjectCreateNull(initU, mod)) {
+            staticVals.set(dname, { kind: "object", nullProto: true, entries: new Map() });
+            candidates.set(dname, { kind: "object", initStmts: new Set(), lastInitStmtIdx: stmtIdx, readDeps: new Set(), written: false });
+            continue;
+          }
+          if (ts.isObjectLiteralExpression(initU) && initU.properties.length === 0) {
+            staticVals.set(dname, { kind: "object", nullProto: false, entries: new Map() });
+            candidates.set(dname, { kind: "object", initStmts: new Set(), lastInitStmtIdx: stmtIdx, readDeps: new Set(), written: false });
+            continue;
+          }
+          const v = evalExpr(decl.initializer, staticVals, new Map());
+          if (v) staticVals.set(dname, v);
+        }
+        continue;
+      }
+      if (!ignoredSet.has(stmt)) continue;
+      if (!ts.isForOfStatement(stmt) && !ts.isForStatement(stmt)) continue;
+
+      // Transactionally execute pure static startup loop on a snapshot of `staticVals`.
+      const txVals = new Map<string, StaticInitVal>();
+      for (const [k, v] of staticVals) txVals.set(k, cloneStaticInitVal(v));
+      const writtenTargets = new Set<string>();
+      const loopReadDeps = new Set<string>();
+      let steps = 0;
+
+      const execBodyStmt = (s: ts.Statement, locals: Map<string, StaticInitVal>, mutableLocals: Set<string>): boolean => {
+        if (++steps > MAX_STATIC_INIT_STEPS) return false;
+        if (ts.isEmptyStatement(s)) return true;
+        if (ts.isBlock(s)) {
+          const innerLocals = new Map(locals);
+          const innerMut = new Set(mutableLocals);
+          for (const st of s.statements) {
+            if (!execBodyStmt(st, innerLocals, innerMut)) return false;
+          }
+          for (const k of mutableLocals) {
+            if (innerLocals.has(k)) locals.set(k, innerLocals.get(k)!);
+          }
+          return true;
+        }
+        if (ts.isVariableStatement(s)) {
+          const isConst = (s.declarationList.flags & ts.NodeFlags.Const) !== 0;
+          const isLet = (s.declarationList.flags & ts.NodeFlags.Let) !== 0;
+          if (!isConst && !isLet) return false;
+          for (const d of s.declarationList.declarations) {
+            if (!d.initializer) return false;
+            const v = evalExpr(d.initializer, txVals, locals, loopReadDeps);
+            if (!v) return false;
+            if (ts.isIdentifier(d.name)) {
+              locals.set(d.name.text, v);
+              if (isLet) mutableLocals.add(d.name.text);
+            } else {
+              return false;
+            }
+          }
+          return true;
+        }
+        if (ts.isIfStatement(s)) {
+          const cond = evalExpr(s.expression, txVals, locals, loopReadDeps);
+          if (!cond || cond.kind !== "bool") return false;
+          if (cond.value) return execBodyStmt(s.thenStatement, locals, mutableLocals);
+          if (s.elseStatement) return execBodyStmt(s.elseStatement, locals, mutableLocals);
+          return true;
+        }
+        if (ts.isExpressionStatement(s)) {
+          const ex = s.expression;
+          if (ts.isBinaryExpression(ex) && ex.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+            if (ts.isIdentifier(ex.left)) {
+              if (!mutableLocals.has(ex.left.text)) return false;
+              const v = evalExpr(ex.right, txVals, locals, loopReadDeps);
+              if (!v) return false;
+              locals.set(ex.left.text, v);
+              return true;
+            }
+            if (ts.isElementAccessExpression(ex.left) && !ex.left.questionDotToken && ts.isIdentifier(ex.left.expression)) {
+              const tName = ex.left.expression.text;
+              if (locals.has(tName) || !candidates.has(tName)) return false;
+              const tVal = txVals.get(tName);
+              const idxV = evalExpr(ex.left.argumentExpression, txVals, locals, loopReadDeps);
+              const rhsV = evalExpr(ex.right, txVals, locals, loopReadDeps);
+              if (!tVal || !idxV || !rhsV) return false;
+              if (tVal.kind === "typedArray") {
+                if (idxV.kind !== "int" || idxV.value < 0 || idxV.value >= tVal.elems.length) return false;
+                if (rhsV.kind !== "int") return false;
+                tVal.elems[idxV.value] = clampStaticTypedElem(tVal.ctor, rhsV.value);
+                writtenTargets.add(tName);
+                return true;
+              }
+              if (tVal.kind === "object") {
+                if (idxV.kind !== "string" && idxV.kind !== "int") return false;
+                const keyStr = idxV.kind === "string" ? idxV.value : String(idxV.value);
+                if (keyStr === "__proto__") return false;
+                if (rhsV.kind !== "int" && rhsV.kind !== "string" && rhsV.kind !== "bool") return false;
+                tVal.entries.set(keyStr, rhsV);
+                writtenTargets.add(tName);
+                return true;
+              }
+            }
+          }
+          return false;
+        }
+        return false;
+      };
+
+      let loopOk = false;
+      if (ts.isForOfStatement(stmt) && !stmt.awaitModifier) {
+        if (ts.isVariableDeclarationList(stmt.initializer) && stmt.initializer.declarations.length === 1) {
+          const decl = stmt.initializer.declarations[0]!;
+          const isConstOrLet =
+            (stmt.initializer.flags & ts.NodeFlags.Const) !== 0 ||
+            (stmt.initializer.flags & ts.NodeFlags.Let) !== 0;
+          const iterU = unwrapInit(stmt.expression);
+          let items: StaticInitVal[] | undefined;
+          if (
+            isConstOrLet &&
+            ts.isCallExpression(iterU) &&
+            ts.isPropertyAccessExpression(iterU.expression) &&
+            ts.isIdentifier(iterU.expression.expression) &&
+            iterU.expression.expression.text === "Object" &&
+            isUnshadowedBuiltinInMod(mod, "Object") &&
+            iterU.arguments.length === 1
+          ) {
+            const prop = iterU.expression.name.text;
+            const srcObj = evalExpr(iterU.arguments[0]!, txVals, new Map(), loopReadDeps);
+            if (srcObj && srcObj.kind === "object") {
+              if (prop === "entries") {
+                items = [...srcObj.entries.entries()].map(([k, v]) => ({
+                  kind: "array",
+                  elems: [{ kind: "string", value: k }, cloneStaticInitVal(v)],
+                }));
+              } else if (prop === "keys") {
+                items = [...srcObj.entries.keys()].map((k) => ({ kind: "string", value: k }));
+              } else if (prop === "values") {
+                items = [...srcObj.entries.values()].map(cloneStaticInitVal);
+              }
+            }
+          } else if (isConstOrLet) {
+            const srcVal = evalExpr(iterU, txVals, new Map(), loopReadDeps);
+            if (srcVal?.kind === "array") {
+              items = srcVal.elems.map(cloneStaticInitVal);
+            } else if (srcVal?.kind === "typedArray") {
+              items = srcVal.elems.map((n) => ({ kind: "int", value: n }));
+            } else if (srcVal?.kind === "string") {
+              items = [...srcVal.value].map((ch) => ({ kind: "string", value: ch }));
+            }
+          }
+          if (items) {
+            loopOk = true;
+            for (const item of items) {
+              const iterLocals = new Map<string, StaticInitVal>();
+              const iterMut = new Set<string>();
+              if (ts.isIdentifier(decl.name)) {
+                iterLocals.set(decl.name.text, item);
+              } else if (ts.isArrayBindingPattern(decl.name)) {
+                if (item.kind !== "array" || decl.name.elements.length > item.elems.length) {
+                  loopOk = false;
+                  break;
+                }
+                for (let bi = 0; bi < decl.name.elements.length; bi++) {
+                  const be = decl.name.elements[bi]!;
+                  if (ts.isOmittedExpression(be)) continue;
+                  if (!ts.isIdentifier(be.name) || be.dotDotDotToken || be.initializer) {
+                    loopOk = false;
+                    break;
+                  }
+                  iterLocals.set(be.name.text, item.elems[bi]!);
+                }
+                if (!loopOk) break;
+              } else {
+                loopOk = false;
+                break;
+              }
+              if (!execBodyStmt(stmt.statement, iterLocals, iterMut)) {
+                loopOk = false;
+                break;
+              }
+            }
+          }
+        }
+      } else if (ts.isForStatement(stmt)) {
+        if (
+          stmt.initializer &&
+          ts.isVariableDeclarationList(stmt.initializer) &&
+          (stmt.initializer.flags & ts.NodeFlags.Let) !== 0 &&
+          stmt.initializer.declarations.length === 1 &&
+          stmt.condition &&
+          stmt.incrementor
+        ) {
+          const decl = stmt.initializer.declarations[0]!;
+          if (ts.isIdentifier(decl.name) && decl.initializer) {
+            const iName = decl.name.text;
+            const startV = evalExpr(decl.initializer, txVals, new Map(), loopReadDeps);
+            if (startV && startV.kind === "int") {
+              const loopLocals = new Map<string, StaticInitVal>([[iName, startV]]);
+              const loopMut = new Set<string>([iName]);
+              loopOk = true;
+              for (;;) {
+                if (++steps > MAX_STATIC_INIT_STEPS) {
+                  loopOk = false;
+                  break;
+                }
+                const cVal = evalExpr(stmt.condition, txVals, loopLocals, loopReadDeps);
+                if (!cVal || cVal.kind !== "bool") {
+                  loopOk = false;
+                  break;
+                }
+                if (!cVal.value) break;
+                if (!execBodyStmt(stmt.statement, loopLocals, loopMut)) {
+                  loopOk = false;
+                  break;
+                }
+                const inc = stmt.incrementor;
+                const curI = loopLocals.get(iName);
+                if (!curI || curI.kind !== "int") {
+                  loopOk = false;
+                  break;
+                }
+                let nextI: number | undefined;
+                if (
+                  (ts.isPostfixUnaryExpression(inc) || ts.isPrefixUnaryExpression(inc)) &&
+                  ts.isIdentifier(inc.operand) &&
+                  inc.operand.text === iName
+                ) {
+                  if (inc.operator === ts.SyntaxKind.PlusPlusToken) nextI = curI.value + 1;
+                  else if (inc.operator === ts.SyntaxKind.MinusMinusToken) nextI = curI.value - 1;
+                } else if (ts.isBinaryExpression(inc) && ts.isIdentifier(inc.left) && inc.left.text === iName) {
+                  const rv = evalExpr(inc.right, txVals, loopLocals, loopReadDeps);
+                  if (rv && rv.kind === "int") {
+                    if (inc.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken) nextI = curI.value + rv.value;
+                    else if (inc.operatorToken.kind === ts.SyntaxKind.MinusEqualsToken) nextI = curI.value - rv.value;
+                    else if (inc.operatorToken.kind === ts.SyntaxKind.EqualsToken) nextI = rv.value;
+                  }
+                }
+                if (nextI === undefined || !Number.isSafeInteger(nextI)) {
+                  loopOk = false;
+                  break;
+                }
+                loopLocals.set(iName, { kind: "int", value: nextI });
+              }
+            }
+          }
+        }
+      }
+
+      if (loopOk && writtenTargets.size > 0) {
+        // Verify no read-only non-table source dependency is mutated anywhere in `mod`.
+        let depsImmutable = true;
+        for (const dep of loopReadDeps) {
+          if (!candidates.has(dep) && mod.mutatedIds.has(dep)) {
+            depsImmutable = false;
+            break;
+          }
+        }
+        if (depsImmutable) {
+          for (const tName of writtenTargets) {
+            staticVals.set(tName, txVals.get(tName)!);
+            const c = candidates.get(tName)!;
+            c.written = true;
+            c.initStmts.add(stmt);
+            c.lastInitStmtIdx = stmtIdx;
+            for (const dep of loopReadDeps) c.readDeps.add(dep);
+          }
+          consumedInitStmts.add(stmt);
+        }
+      }
+    }
+
+    // Build candidate frozen tables (typedArrays always; objects only when populated by an init loop).
+    const frozenTables = new Map<string, FrozenStaticTable>();
+    for (const [name, c] of candidates) {
+      if (c.kind === "object" && !c.written) continue;
+      const val = staticVals.get(name);
+      if (!val || (val.kind !== "typedArray" && val.kind !== "object")) continue;
+      frozenTables.set(name, {
+        val,
+        initStmts: new Set(c.initStmts),
+        lastInitStmtIdx: c.lastInitStmtIdx,
+        readDeps: new Set(c.readDeps),
+      });
+    }
+
+    // Verify strict post-init read-only & non-escaping invariants in `mod` AND every loaded importing module.
+    const invalidateTable = (badName: string): void => {
+      const ft = frozenTables.get(badName);
+      if (!ft) return;
+      frozenTables.delete(badName);
+      for (const s of ft.initStmts) consumedInitStmts.delete(s);
+      // Cascade invalidation to any other frozen table that depended on `badName` or shared an init statement.
+      for (const [otherName, otherFt] of [...frozenTables.entries()]) {
+        if (otherFt.readDeps.has(badName) || [...otherFt.initStmts].some((s) => ft.initStmts.has(s))) {
+          invalidateTable(otherName);
+        }
+      }
+    };
+    for (const [name, ft] of [...frozenTables.entries()]) {
+      if (!frozenTables.has(name)) continue;
+      if (!isStaticTableReadOnlyInMod(mod, name, ft.initStmts, ft.lastInitStmtIdx)) {
+        invalidateTable(name);
+        continue;
+      }
+      const canon = canonName(mod, name);
+      let importersOk = true;
+      for (const otherMod of loadedModules.values()) {
+        if (otherMod === mod) continue;
+        for (const localAlias of otherMod.imports.keys()) {
+          const res = withModule(otherMod, () => resolveIdentInMod(otherMod, localAlias, otherMod.sf));
+          if (res?.kind === "global" && res.canon === canon) {
+            if (!isStaticTableReadOnlyInMod(otherMod, localAlias, new Set(), -1)) {
+              importersOk = false;
+              break;
+            }
+          }
+        }
+        if (!importersOk) break;
+      }
+      if (!importersOk) invalidateTable(name);
+    }
+
+    const analysis: ModuleStaticInitAnalysis = { frozenTables, consumedInitStmts };
+    moduleStaticInitCache.set(mod, analysis);
+    return analysis;
+  };
+
   // Soundness guard: for EVERY module supplying a reachable global binding,
   // reject if it's mutable (reassigned/mutated `let`, any `var`, or module with `eval`)
   // or if any ignored top-level statement in that module references it (e.g. `table.push(...)`).
@@ -16247,8 +17528,10 @@ export function translateSource(
   }
   for (const [mod, localNames] of usedLocalGlobalsByMod) {
     if (mod.ignoredTopLevelStmts.length === 0) continue;
+    const staticInit = analyzeModuleStaticInits(mod);
     withModule(mod, () => {
       for (const igStmt of mod.ignoredTopLevelStmts) {
+        if (staticInit.consumedInitStmts.has(igStmt)) continue;
         for (const ref of collectReferencedIds(igStmt)) {
           if (localNames.has(ref)) {
             fail(
@@ -16294,6 +17577,79 @@ export function translateSource(
       if (globals.has(gd.name) || pointFreeFns.has(gd.name)) fail(gd.node, `duplicate top-level const '${gd.localName}'`);
       if (gd.mod.fnLikes.has(gd.localName)) fail(gd.node, `'${gd.localName}' is both a function and a top-level const`);
       if (gd.mod.imports.has(gd.localName)) fail(gd.node, `'${gd.localName}' is both imported and a top-level const`);
+      const staticInit = analyzeModuleStaticInits(gd.mod);
+      const frozenTable = staticInit.frozenTables.get(gd.localName);
+      if (frozenTable && gd.isConst) {
+        const leanName = `${prefix}${leanIdent(gd.name)}`;
+        if (frozenTable.val.kind === "typedArray") {
+          const listCode = `[${frozenTable.val.elems.map((n) => (n < 0 ? `(${n})` : `${n}`)).join(", ")}]`;
+          const t = listType("Int");
+          globals.set(gd.name, { type: t });
+          constLeanNames.push(leanName);
+          globalDefs.push(`def ${leanName} : ${leanTypeCode(t)} := ${listCode}`);
+          return;
+        }
+        // Statically populated object/Record lookup table.
+        const annotated = annotationType(gd.typeNode, `const '${gd.localName}'`, gd.node);
+        const funMapAnn = annotated && isFunType(annotated) && (annotated.dom === "String" || annotated.dom === "Int")
+          ? annotated
+          : undefined;
+        const entriesArr = [...frozenTable.val.entries.entries()];
+        if (entriesArr.length > 0) {
+          const firstValKind = entriesArr[0]![1].kind;
+          if (
+            (firstValKind === "int" || firstValKind === "string" || firstValKind === "bool") &&
+            entriesArr.every(([, v]) => v.kind === firstValKind)
+          ) {
+            const vt: LeanType = firstValKind === "int" ? "Int" : firstValKind === "string" ? "String" : "Bool";
+            const keyType: "Int" | "String" =
+              funMapAnn?.dom === "Int" && entriesArr.every(([k]) => /^-?(?:0|[1-9]\d*)$/.test(k))
+                ? "Int"
+                : "String";
+            const wrapOption = Boolean(funMapAnn && isOptionType(funMapAnn.cod));
+            const dflt = wrapOption ? "none" : defaultCode(vt);
+            if (dflt !== undefined) {
+              const kvName = freshVar("objKey", new Map());
+              const staticEntries = entriesArr.map(([k, v]) => {
+                const keyCode = keyType === "Int" ? (Number(k) < 0 ? `(${Number(k)})` : `${Number(k)}`) : JSON.stringify(k);
+                const valCode =
+                  v.kind === "int"
+                    ? (v.value < 0 ? `(${v.value})` : `${v.value}`)
+                    : v.kind === "string"
+                    ? JSON.stringify(v.value)
+                    : (v.kind === "bool" ? (v.value ? "true" : "false") : "");
+                return { rawKey: k, keyCode, valCode };
+              });
+              let code = dflt;
+              for (let i = staticEntries.length - 1; i >= 0; i--) {
+                const ent = staticEntries[i]!;
+                const vCode = wrapOption ? `(some ${ent.valCode})` : ent.valCode;
+                code = `(if (decide (${kvName} = ${ent.keyCode})) then ${vCode} else ${code})`;
+              }
+              const codType = wrapOption ? optionType(vt) : vt;
+              const t = funType(keyType, codType);
+              const allValuesProtoFree =
+                vt === "String" &&
+                entriesArr.every(([, v]) => v.kind === "string" && !OBJECT_PROTO_KEYS.has(v.value));
+              globals.set(gd.name, {
+                type: t,
+                staticMap: {
+                  keyType,
+                  keyCodes: staticEntries.map((e) => e.keyCode),
+                  rawKeys: new Set(staticEntries.map((e) => e.rawKey)),
+                  nullProto: frozenTable.val.nullProto,
+                  entries: staticEntries.map((e) => ({ keyCode: e.keyCode, valCode: e.valCode })),
+                  valType: vt,
+                  allValuesProtoFree,
+                },
+              });
+              constLeanNames.push(leanName);
+              globalDefs.push(`def ${leanName} : ${leanTypeCode(t)} := (fun (${kvName} : ${keyType}) => ${code})`);
+              return;
+            }
+          }
+        }
+      }
       let unwrappedReInit: ts.Expression = gd.init;
       while (
         ts.isParenthesizedExpression(unwrappedReInit) ||
