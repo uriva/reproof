@@ -546,7 +546,10 @@ export async function auditGitDiff(opts: DiffAuditOptions): Promise<DiffAuditRep
     entry.customAxioms = 0;
     entry.axioms = cong.axioms;
     entry.reasons = [];
-    entry.summary = `congruence: unchanged body; all modified callees proven (${cong.provenCallees.join(", ")})${fuzzDesc}`;
+    entry.summary =
+      cong.provenCallees.length > 0
+        ? `congruence: unchanged body; all modified callees proven (${cong.provenCallees.join(", ")})${fuzzDesc}`
+        : `congruence: unchanged body; only type declarations changed${fuzzDesc}`;
   }
 
   if (addedPairs.length > 0) {
