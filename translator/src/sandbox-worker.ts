@@ -69,6 +69,7 @@ export interface CounterexampleSandboxJob {
   maxCombos: number;
   intBounds?: Array<{ lo: number; hi: number } | undefined>;
   extraStrings?: string[];
+  numberProbes?: { unsafeInts?: boolean; nonFinite?: boolean; floats?: boolean };
 }
 
 export interface FuzzSandboxJob {
@@ -440,8 +441,13 @@ function formatCxValue(v: unknown): string {
 const INT_DOMAIN = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6, 7, -7, 8, -8, 9, -9, 10, -10];
 const STRING_DOMAIN = ["", "0", "5", "05", "a", "ab", "aa", "hello", ":", "-1"];
 
-function domainFor(t: LeanType, allowUndefined = false, extraStrings: string[] = []): unknown[] {
-  if (t === "Int") return INT_DOMAIN;
+function domainFor(
+  t: LeanType,
+  allowUndefined = false,
+  extraStrings: string[] = [],
+  extraInts: number[] = [],
+): unknown[] {
+  if (t === "Int") return extraInts.length ? [...extraInts, ...INT_DOMAIN] : INT_DOMAIN;
   if (t === "Bool") return [false, true];
   if (t === "String") {
     if (extraStrings.length === 0) return STRING_DOMAIN;
@@ -538,10 +544,12 @@ function domainFor(t: LeanType, allowUndefined = false, extraStrings: string[] =
   }
   if (t.kind === "option") {
     const base = allowUndefined ? [undefined, null] : [null];
-    return [...base, ...domainFor(t.elem, allowUndefined).slice(0, 5)];
+    const elemDom = domainFor(t.elem, allowUndefined, extraStrings, extraInts);
+    return [...base, ...elemDom.slice(0, Math.max(5, extraInts.length + 3))];
   }
   if (t.kind === "nullish") {
-    return [undefined, null, ...domainFor(t.elem, allowUndefined).slice(0, 5)];
+    const elemDom = domainFor(t.elem, allowUndefined, extraStrings, extraInts);
+    return [undefined, null, ...elemDom.slice(0, Math.max(5, extraInts.length + 3))];
   }
   if (t.kind === "async") return domainFor(t.elem, allowUndefined).slice(0, 5);
   if (t.kind === "record") {
@@ -701,9 +709,15 @@ function runCounterexampleJob(host: SandboxHostBridge, job: CounterexampleSandbo
       }
     };
 
+    const extraInts: number[] = [];
+    if (job.numberProbes?.unsafeInts) extraInts.push(9007199254740992, -9007199254740992, 9007199254740991);
+    if (job.numberProbes?.nonFinite) extraInts.push(Infinity, -Infinity, NaN);
+    if (job.numberProbes?.floats) extraInts.push(1.5, -0.5, NaN, Infinity);
     const domains = job.params.map((p, i) => {
       const b = job.intBounds?.[i];
-      return b && p.type === "Int" ? boundedIntDomain(b.lo, b.hi) : domainFor(p.type, job.allowUndefined, job.extraStrings ?? []);
+      return b && p.type === "Int"
+        ? boundedIntDomain(b.lo, b.hi)
+        : domainFor(p.type, job.allowUndefined, job.extraStrings ?? [], extraInts);
     });
     let tried = 0;
     const args: unknown[] = new Array(job.params.length);

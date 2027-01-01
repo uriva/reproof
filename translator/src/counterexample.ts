@@ -158,6 +158,17 @@ export function findCounterexample(
 
   const allowUndefined = /\bundefined\b/.test(beforeText) || /\bundefined\b/.test(afterText);
   const extraStrings = extractRegexSeedStrings([beforeText, afterText]);
+  const probeUnsafeInts = /\bisSafeInteger\b/.test(beforeText) || /\bisSafeInteger\b/.test(afterText);
+  const probeNonFinite = /\bisFinite\b/.test(beforeText) || /\bisFinite\b/.test(afterText);
+  const probeFloats = /\bisInteger\b/.test(beforeText) || /\bisInteger\b/.test(afterText);
+  const numberProbes =
+    probeUnsafeInts || probeNonFinite || probeFloats
+      ? {
+          ...(probeUnsafeInts ? { unsafeInts: true } : {}),
+          ...(probeNonFinite ? { nonFinite: true } : {}),
+          ...(probeFloats ? { floats: true } : {}),
+        }
+      : undefined;
   const job: CounterexampleSandboxJob = {
     mode: "counterexample",
     beforeBundle,
@@ -169,6 +180,7 @@ export function findCounterexample(
     maxCombos,
     intBounds,
     ...(extraStrings.length ? { extraStrings } : {}),
+    ...(numberProbes ? { numberProbes } : {}),
   };
 
   const res = runSandboxSync<CounterexampleSandboxResult>(job, 10000);

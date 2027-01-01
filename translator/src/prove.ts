@@ -897,14 +897,17 @@ export function provePair(
 
   const oAbs = o.abstractParams ?? [];
   const nAbs = n.abstractParams ?? [];
-  const isSortImplAbstract = (p: { leanName: string }): boolean => p.leanName.startsWith("tsImplSort_");
-  const oStrictAbs = oAbs.filter((p) => !isSortImplAbstract(p));
-  const nStrictAbs = nAbs.filter((p) => !isSortImplAbstract(p));
+  const isRelaxedAbstract = (p: { leanName: string }): boolean =>
+    p.leanName.startsWith("tsImplSort_") ||
+    p.leanName === "tsNumberIsFinite" ||
+    p.leanName === "tsNumberIsInteger";
+  const oStrictAbs = oAbs.filter((p) => !isRelaxedAbstract(p));
+  const nStrictAbs = nAbs.filter((p) => !isRelaxedAbstract(p));
   const sameAbstracts =
     oStrictAbs.length === nStrictAbs.length &&
     oStrictAbs.every((p, i) => p.leanName === nStrictAbs[i]!.leanName && sameLeanType(p.type, nStrictAbs[i]!.type)) &&
     oAbs
-      .filter(isSortImplAbstract)
+      .filter(isRelaxedAbstract)
       .every((p) => {
         const m = nAbs.find((q) => q.leanName === p.leanName);
         return !m || sameLeanType(p.type, m.type);
