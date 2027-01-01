@@ -38,14 +38,19 @@ import {
 import { InferError, inferLibraryFunction, type RuntimeTypePredKind, type Term } from "./inferlib.js";
 import { collectReferencedIds, desugarClasses } from "./desugar-classes.js";
 import {
+  buildTypeArgSubst,
   collectModuleTypes,
   CrossFileTypeLoader,
   extractStringKeys,
   isRelativeSpecifier,
   resolveConstInitCrossFile,
   resolvePackageDtsExport,
+  resolveReturnTypeNode,
   resolveTsModuleFile,
+  typeNodeRefsAny,
+  unwrapSubstTypeNode,
   type ModuleTypeEnv,
+  type TypeArgSubst,
   type VirtualFileReader,
 } from "./resolve-types.js";
 import {
@@ -2860,6 +2865,19 @@ export function translateSource(
       if (el === undefined) return fail(at, `${what} Promise element needs a type`);
       return asyncType(el);
     }
+    if (refName === "ReturnType" && typeArguments?.length === 1) {
+      const ret = resolveReturnTypeNode(typeArguments[0]!, typeEnv, typeLoader);
+      if (ret) {
+        const retPos = at.pos >= 0 ? String(at.pos) : "synth";
+        const retKey = `ReturnType:${typeEnv.sf.fileName}:${retPos}`;
+        if (resolving.has(retKey)) {
+          return fail(at, `recursive ReturnType '${at.getText(typeEnv.sf)}' is not supported`);
+        }
+        const next = new Set(resolving);
+        next.add(retKey);
+        return evalWithTypeArgSubst(ret.node, ret.env, ret.subst, what, at, next);
+      }
+    }
     if (!typeArguments?.length) {
       if (refName.includes(".")) {
         const parts = refName.split(".");
@@ -3018,9 +3036,63 @@ export function translateSource(
     return undefined;
   };
 
+  const evalWithTypeArgSubst = (
+    node: ts.TypeNode,
+    env: ModuleTypeEnv,
+    subst: TypeArgSubst | undefined,
+    what: string,
+    at: ts.Node,
+    resolving: Set<string>,
+  ): LeanType | undefined => {
+    const unwrapped = unwrapSubstTypeNode(node, env, subst);
+    if (!unwrapped.subst || unwrapped.subst.size === 0) {
+      return annotationType(unwrapped.node, what, at, resolving, unwrapped.env);
+    }
+    const referenced = new Set<string>();
+    const scanRefs = (n: ts.Node): void => {
+      if (ts.isTypeReferenceNode(n) && ts.isIdentifier(n.typeName) && !n.typeArguments?.length) {
+        if (unwrapped.subst!.has(n.typeName.text)) referenced.add(n.typeName.text);
+      }
+      ts.forEachChild(n, scanRefs);
+    };
+    scanRefs(unwrapped.node);
+    if (referenced.size === 0) {
+      return annotationType(unwrapped.node, what, at, resolving, unwrapped.env);
+    }
+    // Resolve every referenced type argument before updating `currentTypeParams`
+    // so simultaneous substitutions like `<A, B>` -> `<B, A>` never clobber each other.
+    const resolvedBindings = new Map<string, LeanType>();
+    for (const tpName of referenced) {
+      const entry = unwrapped.subst.get(tpName)!;
+      const resolvedArg = evalWithTypeArgSubst(
+        entry.node,
+        entry.env,
+        entry.subst,
+        `${what} type argument '${tpName}'`,
+        at,
+        resolving,
+      );
+      if (!resolvedArg) return undefined;
+      resolvedBindings.set(tpName, resolvedArg);
+    }
+    const saved = new Map<string, LeanType | undefined>();
+    for (const [k, v] of resolvedBindings) {
+      saved.set(k, currentTypeParams.get(k));
+      currentTypeParams.set(k, v);
+    }
+    try {
+      return annotationType(unwrapped.node, what, at, resolving, unwrapped.env);
+    } finally {
+      for (const [k, prev] of saved) {
+        if (prev === undefined) currentTypeParams.delete(k);
+        else currentTypeParams.set(k, prev);
+      }
+    }
+  };
+
   /** Resolve a single property `fieldName` directly from a TypeScript type AST
    *  (handling `Required<T>`, `Readonly<T>`, `Partial<T>`, `NonNullable<T>`,
-   *  chained `T['a']['b']`, `TypeLiteralNode`, unions with a common property,
+   *  `ReturnType<T>`, chained `T['a']['b']`, `TypeLiteralNode`, unions with a common property,
    *  intersections, qualified `NS.Type` references, generic interface type-arg
    *  substitution, and local/cross-file `interface` / `type` aliases) without
    *  failing on unrelated sibling fields. */
@@ -3030,36 +3102,13 @@ export function translateSource(
     typeEnv: ModuleTypeEnv,
     resolving: Set<string>,
   ): { node: ts.TypeNode; optional: boolean; env: ModuleTypeEnv } | undefined => {
-    type TypeArgSubst = Map<string, { node: ts.TypeNode; env: ModuleTypeEnv }>;
     const applySubst = (
       propNode: ts.TypeNode,
       propEnv: ModuleTypeEnv,
       subst?: TypeArgSubst,
     ): { node: ts.TypeNode; env: ModuleTypeEnv } => {
-      if (!subst || subst.size === 0) return { node: propNode, env: propEnv };
-      let cur = propNode;
-      while (ts.isParenthesizedTypeNode(cur)) cur = cur.type;
-      if (ts.isTypeReferenceNode(cur) && ts.isIdentifier(cur.typeName) && !cur.typeArguments?.length) {
-        const hit = subst.get(cur.typeName.text);
-        if (hit) return hit;
-      }
-      return { node: propNode, env: propEnv };
-    };
-    const buildSubstForDecl = (
-      tps: readonly ts.TypeParameterDeclaration[] | undefined,
-      typeArgs: readonly ts.TypeNode[] | undefined,
-      callEnv: ModuleTypeEnv,
-      declEnv: ModuleTypeEnv,
-    ): TypeArgSubst => {
-      const subst: TypeArgSubst = new Map();
-      if (!tps) return subst;
-      for (let i = 0; i < tps.length; i++) {
-        const tp = tps[i]!;
-        const arg = typeArgs?.[i];
-        if (arg) subst.set(tp.name.text, { node: arg, env: callEnv });
-        else if (tp.default) subst.set(tp.name.text, { node: tp.default, env: declEnv });
-      }
-      return subst;
+      const u = unwrapSubstTypeNode(propNode, propEnv, subst);
+      return { node: u.node, env: u.env };
     };
     const unwrapArrayElem = (n: ts.TypeNode): ts.TypeNode | undefined => {
       let cur = n;
@@ -3199,6 +3248,10 @@ export function translateSource(
         if (refName === "Exclude" && n.typeArguments?.length === 2) {
           return unwrapObj(n.typeArguments[0]!, env, seen, mode, subst);
         }
+        if (refName === "ReturnType" && n.typeArguments?.length === 1) {
+          const ret = resolveReturnTypeNode(n.typeArguments[0]!, env, typeLoader, seen, subst);
+          if (ret) return unwrapObj(ret.node, ret.env, seen, mode, ret.subst);
+        }
         const key = `${env.sf.fileName}:${refName}`;
         if (seen.has(key) || resolving.has(key)) return undefined;
         const nextSeen = new Set(seen);
@@ -3252,25 +3305,6 @@ export function translateSource(
             return ts.factory.createKeywordTypeNode(ts.SyntaxKind.BooleanKeyword);
           }
           return undefined;
-        };
-
-        const typeNodeRefsAny = (root: ts.TypeNode, names: ReadonlySet<string>): boolean => {
-          if (names.size === 0) return false;
-          let found = false;
-          const scan = (n: ts.Node): void => {
-            if (found) return;
-            if (ts.isTypeReferenceNode(n)) {
-              let base: ts.EntityName = n.typeName;
-              while (ts.isQualifiedName(base)) base = base.left;
-              if (names.has(base.text)) {
-                found = true;
-                return;
-              }
-            }
-            ts.forEachChild(n, scan);
-          };
-          scan(root);
-          return found;
         };
 
         /** Check whether `propName` is declared as a non-static data property
@@ -3500,12 +3534,12 @@ export function translateSource(
         }
         const localGenAlias = env.genericTypeAliases.get(refName);
         if (localGenAlias) {
-          const nextSubst = buildSubstForDecl(localGenAlias.typeParameters, n.typeArguments, env, env);
+          const nextSubst = buildTypeArgSubst(localGenAlias.typeParameters, n.typeArguments, env, env, subst);
           return unwrapObj(localGenAlias.type, env, nextSeen, mode, nextSubst);
         }
         const localGenIface = env.genericInterfaces.get(refName);
         if (localGenIface) {
-          const nextSubst = buildSubstForDecl(localGenIface.typeParameters, n.typeArguments, env, env);
+          const nextSubst = buildTypeArgSubst(localGenIface.typeParameters, n.typeArguments, env, env, subst);
           return checkIface(localGenIface, env, nextSubst);
         }
         const localCls = !n.typeArguments?.length
@@ -3521,12 +3555,12 @@ export function translateSource(
             const hit = resolveCrossFileTypeDecl(ext, imp.exportedName, new Set());
             if (hit?.kind === "alias" && !n.typeArguments?.length) return unwrapObj(hit.node, hit.env, nextSeen, mode);
             if (hit?.kind === "genericAlias") {
-              const nextSubst = buildSubstForDecl(hit.node.typeParameters, n.typeArguments, env, hit.env);
+              const nextSubst = buildTypeArgSubst(hit.node.typeParameters, n.typeArguments, env, hit.env, subst);
               return unwrapObj(hit.node.type, hit.env, nextSeen, mode, nextSubst);
             }
             if (hit?.kind === "interface" && !n.typeArguments?.length) return checkIface(hit.node, hit.env);
             if (hit?.kind === "genericInterface") {
-              const nextSubst = buildSubstForDecl(hit.node.typeParameters, n.typeArguments, env, hit.env);
+              const nextSubst = buildTypeArgSubst(hit.node.typeParameters, n.typeArguments, env, hit.env, subst);
               return checkIface(hit.node, hit.env, nextSubst);
             }
             if (hit?.kind === "class" && !n.typeArguments?.length) return resolveClassPropWithDtsFallback(hit.node, hit.env);
@@ -3910,6 +3944,12 @@ export function translateSource(
         }
       }
     }
+    if (ts.isIndexedAccessTypeNode(node) && ts.isLiteralTypeNode(node.indexType) && ts.isStringLiteral(node.indexType.literal)) {
+      const directProp = resolveIndexedPropertyTypeNode(node.objectType, node.indexType.literal.text, typeEnv, resolving);
+      if (directProp && !directProp.optional) {
+        return extractClosedStringUnion(directProp.node, directProp.env, resolving);
+      }
+    }
     if (ts.isTypeReferenceNode(node) && ts.isQualifiedName(node.typeName) && ts.isIdentifier(node.typeName.left) && !node.typeArguments?.length) {
       const enumInfo = resolveEnumInTypeEnv(typeEnv, node.typeName.left.text);
       if (enumInfo?.kind === "string") {
@@ -3927,6 +3967,12 @@ export function translateSource(
       }
       if (refName === "Readonly" && node.typeArguments?.length === 1) {
         return extractClosedStringUnion(node.typeArguments[0], typeEnv, resolving);
+      }
+      if (refName === "ReturnType" && node.typeArguments?.length === 1) {
+        const ret = resolveReturnTypeNode(node.typeArguments[0]!, typeEnv, typeLoader);
+        if (ret && !ret.subst?.size) {
+          return extractClosedStringUnion(ret.node, ret.env, resolving);
+        }
       }
       if (refName === "Exclude" && node.typeArguments?.length === 2) {
         const base = extractClosedStringUnion(node.typeArguments[0], typeEnv, resolving);

@@ -5229,6 +5229,109 @@ export function detectLabel(name: string, ext: string): string {
       rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
+
+  test("integration: reproof diff proves refactor and catches bug across cross-file ReturnType<typeof reducer> store state", () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), "reproof-diff-returntype-"));
+    const runGitIn = (...args) => {
+      const r = spawnSync("git", args, { cwd: tmpRepo, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+    try {
+      runGitIn("init", "-q");
+      runGitIn("config", "user.email", "ci@example.com");
+      runGitIn("config", "user.name", "CI");
+
+      writeFileSync(
+        join(tmpRepo, "reducerTypes.ts"),
+        `export type Action = { type: string };
+export type StateReducer<S = any, A extends Action = Action> = (state: S | undefined, action: A) => S;
+`,
+      );
+      writeFileSync(
+        join(tmpRepo, "layoutSlice.ts"),
+        `import { StateReducer } from "./reducerTypes";
+export type LayoutState = { width: number; height: number; margin: number };
+export const layoutReducer: StateReducer<LayoutState> = (s = { width: 0, height: 0, margin: 0 }) => s;
+`,
+      );
+      writeFileSync(
+        join(tmpRepo, "store.ts"),
+        `import { layoutReducer } from "./layoutSlice";
+export type RootState = { layout: ReturnType<typeof layoutReducer> };
+`,
+      );
+      writeFileSync(
+        join(tmpRepo, "selectors.ts"),
+        `import { RootState } from "./store";
+
+export function selectInnerWidth(state: RootState): number {
+  const w = state.layout.width;
+  const m = state.layout.margin;
+  return w - m - m;
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "initial store and selector");
+      const c1 = runGitIn("rev-parse", "HEAD");
+
+      writeFileSync(
+        join(tmpRepo, "selectors.ts"),
+        `import { RootState } from "./store";
+
+export function selectInnerWidth(state: RootState): number {
+  return state.layout.width - 2 * state.layout.margin;
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "pure refactor on ReturnType selector");
+      const c2 = runGitIn("rev-parse", "HEAD");
+
+      const okRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${c1}..${c2}`, "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(okRes.status, 0, `expected exit 0 for pure ReturnType selector refactor, got ${okRes.status}\n${okRes.stdout}\n${okRes.stderr}`);
+      const okReport = JSON.parse(okRes.stdout);
+      assert.equal(okReport.counts.total, 1);
+      assert.equal(okReport.counts.proven, 1);
+      assert.equal(okReport.counts.semanticChange, 0);
+      assert.equal(okReport.entries[0].name, "selectInnerWidth");
+      assert.equal(okReport.entries[0].verdict, "proven");
+      assert.equal(okReport.entries[0].proofMethod, "lean");
+      assert.equal(okReport.entries[0].customAxioms, 0);
+
+      // Semantic regression on the ReturnType-typed selector must be refuted.
+      writeFileSync(
+        join(tmpRepo, "selectors.ts"),
+        `import { RootState } from "./store";
+
+export function selectInnerWidth(state: RootState): number {
+  return state.layout.width - state.layout.margin;
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "semantic bug on ReturnType selector");
+      const c3 = runGitIn("rev-parse", "HEAD");
+
+      const badRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${c2}..${c3}`, "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(badRes.status, 2, `expected exit 2 for ReturnType selector semantic change, got ${badRes.status}\n${badRes.stdout}\n${badRes.stderr}`);
+      const badReport = JSON.parse(badRes.stdout);
+      assert.equal(badReport.counts.semanticChange, 1);
+      assert.equal(badReport.entries[0].name, "selectInnerWidth");
+      assert.equal(badReport.entries[0].verdict, "semantic-change");
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
