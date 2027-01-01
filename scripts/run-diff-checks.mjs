@@ -5460,6 +5460,108 @@ export function PanelHeader({ pos, title }: { pos: Alignment; title: string }) {
       rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
+
+  // Coverage upgrade: finite-map optional fields + static-init Uint8Array + boolean|'literal' union
+  test("diff proves pure refactors across finite-map optional fields, static-init Uint8Array, and boolean-literal union", () => {
+    const tmpRepo = mkdtempSync(join(work, "cov43-"));
+    try {
+      const runGitIn = (...args) => {
+        const res = spawnSync("git", args, { cwd: tmpRepo, encoding: "utf8" });
+        if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
+        return res.stdout.trim();
+      };
+      runGitIn("init", "-q");
+      runGitIn("config", "user.email", "test@example.com");
+      runGitIn("config", "user.name", "Test");
+
+      writeFileSync(
+        join(tmpRepo, "tables.ts"),
+        `export const REGION_MAP = Object.freeze({
+  "east": { code: "e", note: "primary" },
+  "west": { code: "w" },
+} as const);
+export type RegionKey = keyof typeof REGION_MAP;
+
+export const TOKEN_ARITIES = { a: 7, m: 2, z: 0 };
+export const TOKEN_ARITIES_BY_CODE = new Uint8Array(128);
+for (const [k, v] of Object.entries(TOKEN_ARITIES)) {
+  const c = k.charCodeAt(0);
+  TOKEN_ARITIES_BY_CODE[c] = v;
+  TOKEN_ARITIES_BY_CODE[c - 32] = v;
+}
+
+export interface ModeOpts {
+  mode?: boolean | "same-origin";
+}
+`,
+      );
+      writeFileSync(
+        join(tmpRepo, "logic.ts"),
+        `import { REGION_MAP, TOKEN_ARITIES_BY_CODE, type RegionKey, type ModeOpts } from "./tables.ts";
+
+export function describeRegion(k: RegionKey): string {
+  const item = REGION_MAP[k];
+  return item.note !== undefined ? \`\${item.code}:\${item.note}\` : \`\${item.code}:none\`;
+}
+
+export function lookupTokenArity(s: string, i: number): number {
+  const n = TOKEN_ARITIES_BY_CODE[s.charCodeAt(i)];
+  if (!n) return 0;
+  return n;
+}
+
+export function normalizeMode(mode: ModeOpts["mode"]): true | false | "same-origin" {
+  if (mode === true || mode === false || mode === "same-origin") {
+    return mode;
+  }
+  return "same-origin";
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "initial");
+      const c1 = runGitIn("rev-parse", "HEAD");
+
+      writeFileSync(
+        join(tmpRepo, "logic.ts"),
+        `import { REGION_MAP, TOKEN_ARITIES_BY_CODE, type RegionKey, type ModeOpts } from "./tables.ts";
+
+export function describeRegion(k: RegionKey): string {
+  const { code, note } = REGION_MAP[k];
+  return \`\${code}:\${note ?? "none"}\`;
+}
+
+export function lookupTokenArity(s: string, i: number): number {
+  const n = TOKEN_ARITIES_BY_CODE[s.charCodeAt(i)];
+  return n ? n : 0;
+}
+
+export function normalizeMode(mode: ModeOpts["mode"]): true | false | "same-origin" {
+  if (mode !== true && mode !== false && mode !== "same-origin") {
+    return "same-origin";
+  }
+  return mode;
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "pure refactor");
+      const c2 = runGitIn("rev-parse", "HEAD");
+
+      const okRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${c1}..${c2}`, "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(okRes.status, 0, `expected exit 0, got ${okRes.status}\n${okRes.stdout}\n${okRes.stderr}`);
+      const okReport = JSON.parse(okRes.stdout);
+      assert.equal(okReport.counts.total, 3);
+      assert.equal(okReport.counts.proven, 3);
+      assert.equal(okReport.counts.semanticChange, 0);
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

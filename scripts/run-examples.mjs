@@ -349,6 +349,20 @@ const cases = [
   { dir: "296-const-table-div-float-reject", entry: "readHalf", expect: 1 },
   { dir: "297-const-table-shadowed-object-reject", entry: "readFrozen", expect: 1 },
   { dir: "298-const-table-exp-reject", entry: "readPower", expect: 1 },
+  { dir: "299-finite-map-optional-fields-equiv", entry: "describeRegion", expect: 0 },
+  { dir: "300-finite-map-optional-fields-refute", entry: "regionTag", expect: 2 },
+  { dir: "301-finite-map-incompatible-field-reject", entry: "readCode", expect: 1 },
+  { dir: "302-spread-optional-overwrite-reject", entry: "mergeRegion", expect: 1 },
+  { dir: "303-static-init-uint8array-equiv", entry: "lookupArity", expect: 0 },
+  { dir: "304-static-init-record-loop-equiv", entry: "getTierRank", expect: 0 },
+  { dir: "305-static-init-uint8array-refute", entry: "readWeight", expect: 2 },
+  { dir: "306-static-init-post-mutation-reject", entry: "readWeight", expect: 1 },
+  { dir: "307-static-init-alias-escape-reject", entry: "readWeight", expect: 1 },
+  { dir: "308-static-init-oob-write-reject", entry: "readWeight", expect: 1 },
+  { dir: "309-bool-literal-union-normalize-equiv", entry: "normalizeMode", expect: 0 },
+  { dir: "310-bool-literal-union-branch-equiv", entry: "resolvePolicy", expect: 0 },
+  { dir: "311-bool-literal-union-refute", entry: "normalizeMode", expect: 2 },
+  { dir: "312-bool-literal-union-loose-eq-reject", entry: "isLocalOnly", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

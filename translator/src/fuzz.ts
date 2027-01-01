@@ -167,6 +167,17 @@ function unwrapConstExpr(e: ts.Expression): ts.Expression {
       cur = cur.expression;
       continue;
     }
+    if (
+      ts.isCallExpression(cur) &&
+      ts.isPropertyAccessExpression(cur.expression) &&
+      ts.isIdentifier(cur.expression.expression) &&
+      cur.expression.expression.text === "Object" &&
+      cur.expression.name.text === "freeze" &&
+      cur.arguments.length === 1
+    ) {
+      cur = cur.arguments[0]!;
+      continue;
+    }
     break;
   }
   return cur;
@@ -378,6 +389,18 @@ function classifyTypeNode(
         }
         if (allLit && lits.length > 0) return { kind: "literal-union", literals: lits.slice(0, 24) };
       }
+    }
+  }
+  if (
+    ts.isIndexedAccessTypeNode(t) &&
+    ts.isLiteralTypeNode(t.indexType) &&
+    (ts.isStringLiteral(t.indexType.literal) || ts.isNoSubstitutionTemplateLiteral(t.indexType.literal))
+  ) {
+    const keyText = t.indexType.literal.text;
+    const objHint = classifyTypeNode(t.objectType, env, loader, seen, ctx);
+    if (objHint.kind === "record" && objHint.fields) {
+      const f = objHint.fields.find((ff) => ff.name === keyText);
+      if (f) return f.hint;
     }
   }
   if (ts.isIntersectionTypeNode(t)) {

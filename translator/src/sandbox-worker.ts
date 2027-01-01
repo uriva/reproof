@@ -898,7 +898,7 @@ function sampleValuesForHint(hint: SandboxParamHint, depth = 0): Array<[string, 
       out.push(["0", () => 0], ["-0", () => -0], ["1", () => 1], ["-1", () => -1], ["2.5", () => 2.5], ["NaN", () => NaN], ["Infinity", () => Infinity]);
       break;
     case "string":
-      out.push(["''", () => ""], ["'a'", () => "a"], ["'0'", () => "0"], ["'fallback'", () => "fallback"], ["'ab'", () => "ab"]);
+      out.push(["''", () => ""], ["'a'", () => "a"], ["'A'", () => "A"], ["'0'", () => "0"], ["'fallback'", () => "fallback"], ["'ab'", () => "ab"]);
       break;
     case "boolean":
       out.push(["false", () => false], ["true", () => true]);
@@ -912,9 +912,17 @@ function sampleValuesForHint(hint: SandboxParamHint, depth = 0): Array<[string, 
         seen.add(lbl);
         out.push([lbl, () => lit]);
       }
-      // For string-literal unions, also probe untyped-caller edge strings after all valid members.
+      // For literal unions containing strings, also probe untyped-caller edge strings after all valid members.
       if (lits.length > 0 && lits.every((v) => typeof v === "string")) {
         for (const extra of ["", "toString", "__proto__"]) {
+          const lbl = JSON.stringify(extra);
+          if (!seen.has(lbl)) {
+            seen.add(lbl);
+            out.push([lbl, () => extra]);
+          }
+        }
+      } else if (lits.length > 0 && lits.some((v) => typeof v === "string")) {
+        for (const extra of ["", "__other__"]) {
           const lbl = JSON.stringify(extra);
           if (!seen.has(lbl)) {
             seen.add(lbl);
@@ -1060,7 +1068,7 @@ function buildProbes(sig: SandboxFnSignatureHints): ProbeCase[] {
     return cases;
   }
   if (hints.length === 1 && hints[0]!.kind === "string" && !hints[0]!.nullable) {
-    for (const s of ["", "a", "a,b", "a,b,c", "0", "toString", "constructor", "__proto__", "hasOwnProperty", "valueOf"]) {
+    for (const s of ["", "a", "A", "a,b", "a,b,c", "0", "toString", "constructor", "__proto__", "hasOwnProperty", "valueOf"]) {
       cases.push({ label: `(${JSON.stringify(s)})`, makeArgs: () => [s] });
     }
     return cases;

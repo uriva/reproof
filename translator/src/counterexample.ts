@@ -91,7 +91,22 @@ function extractRegexSeedStrings(sources: string[]): string[] {
   for (const src of sources) {
     const sf = ts.createSourceFile("cx.ts", src, ts.ScriptTarget.Latest, false);
     const walk = (n: ts.Node): void => {
-      if (ts.isRegularExpressionLiteral(n)) {
+      if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+        if (n.text.length > 0 && n.text.length <= 24) {
+          push(n.text);
+          if (n.text.length === 1 && n.text >= "a" && n.text <= "z") {
+            push(n.text.toUpperCase());
+          }
+        }
+      } else if (ts.isPropertyAssignment(n) && ts.isIdentifier(n.name)) {
+        const k = n.name.text;
+        if (k.length > 0 && k.length <= 24) {
+          push(k);
+          if (k.length === 1 && k >= "a" && k <= "z") {
+            push(k.toUpperCase());
+          }
+        }
+      } else if (ts.isRegularExpressionLiteral(n)) {
         const raw = n.text;
         const lastSlash = raw.lastIndexOf("/");
         if (lastSlash > 1) {
