@@ -139,7 +139,7 @@ function resolveFileCandidate(base: string): string | undefined {
   const stripped =
     base.endsWith(".js")
       ? base.slice(0, -3)
-      : base.endsWith(".mjs") || base.endsWith(".cjs")
+      : base.endsWith(".mjs") || base.endsWith(".cjs") || base.endsWith(".jsx")
         ? base.slice(0, -4)
         : undefined;
   const candidates = [
@@ -148,6 +148,7 @@ function resolveFileCandidate(base: string): string | undefined {
     `${base}.js`,
     `${base}.cjs`,
     `${base}.mjs`,
+    `${base}.jsx`,
     `${base}.ts`,
     `${base}.tsx`,
     `${base}.mts`,
@@ -155,6 +156,7 @@ function resolveFileCandidate(base: string): string | undefined {
     join(base, "index.js"),
     join(base, "index.cjs"),
     join(base, "index.mjs"),
+    join(base, "index.jsx"),
     join(base, "index.ts"),
     join(base, "index.tsx"),
   ];
@@ -882,6 +884,37 @@ function makeRenameCjsWrapperCollisionsTransformer(absPath: string): ts.Transfor
       if (ts.isLabeledStatement(node)) {
         return f.updateLabeledStatement(node, node.label, ts.visitNode(node.statement, visit) as ts.Statement);
       }
+      if (ts.isJsxAttribute(node)) {
+        const newInit = node.initializer
+          ? (ts.visitNode(node.initializer, visit) as ts.JsxAttributeValue)
+          : undefined;
+        return newInit === node.initializer ? node : f.updateJsxAttribute(node, node.name, newInit);
+      }
+      if (ts.isJsxOpeningElement(node)) {
+        const newTag =
+          ts.isIdentifier(node.tagName) && /^[a-z]/.test(node.tagName.text)
+            ? node.tagName
+            : (ts.visitNode(node.tagName, visit) as ts.JsxTagNameExpression);
+        const newAttrs = ts.visitNode(node.attributes, visit) as ts.JsxAttributes;
+        return newTag === node.tagName && newAttrs === node.attributes
+          ? node
+          : f.updateJsxOpeningElement(node, newTag, node.typeArguments, newAttrs);
+      }
+      if (ts.isJsxSelfClosingElement(node)) {
+        const newTag =
+          ts.isIdentifier(node.tagName) && /^[a-z]/.test(node.tagName.text)
+            ? node.tagName
+            : (ts.visitNode(node.tagName, visit) as ts.JsxTagNameExpression);
+        const newAttrs = ts.visitNode(node.attributes, visit) as ts.JsxAttributes;
+        return newTag === node.tagName && newAttrs === node.attributes
+          ? node
+          : f.updateJsxSelfClosingElement(node, newTag, node.typeArguments, newAttrs);
+      }
+      if (ts.isJsxClosingElement(node)) {
+        if (ts.isIdentifier(node.tagName) && /^[a-z]/.test(node.tagName.text)) return node;
+        const newTag = ts.visitNode(node.tagName, visit) as ts.JsxTagNameExpression;
+        return newTag === node.tagName ? node : f.updateJsxClosingElement(node, newTag);
+      }
       if (ts.isBreakOrContinueStatement(node)) {
         return node;
       }
@@ -1245,6 +1278,7 @@ export function transpileToCommonJs(source: string, absPath: string): string {
       module: ts.ModuleKind.CommonJS,
       target: ts.ScriptTarget.ES2022,
       esModuleInterop: true,
+      jsx: ts.JsxEmit.React,
     },
     transformers: { before: [makeRenameCjsWrapperCollisionsTransformer(absPath), rewriteImportMetaTransformer] },
   });

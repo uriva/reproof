@@ -12,9 +12,9 @@ const tmp = mkdtempSync(join(tmpdir(), "reproof-fuzz-test-"));
 
 let failures = 0;
 
-function check(name, beforeCode, afterCode, entry, expectExit, expectSubstr) {
-  const b = join(tmp, `${name}_before.ts`);
-  const a = join(tmp, `${name}_after.ts`);
+function check(name, beforeCode, afterCode, entry, expectExit, expectSubstr, ext = ".ts") {
+  const b = join(tmp, `${name}_before${ext}`);
+  const a = join(tmp, `${name}_after${ext}`);
   writeFileSync(b, beforeCode);
   writeFileSync(a, afterCode);
   const res = spawnSync("node", [cli, "fuzz", b, a, "--entry", entry, "--timeout-ms", "150"], {
@@ -2551,6 +2551,141 @@ export function tierScore(t: SharedTier, f: LocalFlag): number {
     }`,
     "selectSpan",
     2,
+  );
+
+  // 69. Pure helper inside a .tsx file with JSX component & fragments passes fuzz cleanly
+  check(
+    "tsx-pure-helper-with-jsx-component-equiv",
+    `import React from "react";
+    type Align = "left" | "right" | "center";
+    export function resolveAnchor(align: Align): string {
+      if (align === "left") return "start";
+      if (align === "right") return "end";
+      return "middle";
+    }
+    export function Badge({ label, align }: { label: string; align: Align }) {
+      const anchor = resolveAnchor(align);
+      return (
+        <>
+          <svg className="badge" data-anchor={anchor}>
+            <text textAnchor={anchor}>{label}</text>
+          </svg>
+        </>
+      );
+    }`,
+    `import React from "react";
+    type Align = "left" | "right" | "center";
+    export function resolveAnchor(align: Align): string {
+      switch (align) {
+        case "left":
+          return "start";
+        case "right":
+          return "end";
+        default:
+          return "middle";
+      }
+    }
+    export function Badge({ label, align }: { label: string; align: Align }) {
+      const anchor = resolveAnchor(align);
+      return (
+        <>
+          <svg className="badge" data-anchor={anchor}>
+            <text textAnchor={anchor}>{label}</text>
+          </svg>
+        </>
+      );
+    }`,
+    "resolveAnchor",
+    0,
+    undefined,
+    ".tsx",
+  );
+
+  // 70. Semantic bug in pure helper inside a .tsx file with JSX component is caught by fuzz
+  check(
+    "tsx-pure-helper-with-jsx-component-bug-caught",
+    `import React from "react";
+    type Align = "left" | "right" | "center";
+    export function resolveAnchor(align: Align): string {
+      if (align === "left") return "start";
+      if (align === "right") return "end";
+      return "middle";
+    }
+    export const Badge = ({ label }: { label: string }) => <div className="badge">{label}</div>;`,
+    `import React from "react";
+    type Align = "left" | "right" | "center";
+    export function resolveAnchor(align: Align): string {
+      if (align === "left") return "end";
+      if (align === "right") return "end";
+      return "middle";
+    }
+    export const Badge = ({ label }: { label: string }) => <div className="badge">{label}</div>;`,
+    "resolveAnchor",
+    2,
+    "left",
+    ".tsx",
+  );
+
+  // 71. .ts file importing a pure helper and type from a .tsx file containing JSX passes fuzz cleanly
+  writeFileSync(
+    join(tmp, "widget_panel.tsx"),
+    `import React from "react";
+export type PanelTone = "info" | "warn" | "error";
+export function toneWeight(tone: PanelTone): number {
+  if (tone === "error") return 3;
+  if (tone === "warn") return 2;
+  return 1;
+}
+export function PanelCard({ title, tone }: { title: string; tone: PanelTone }) {
+  return (
+    <section data-weight={toneWeight(tone)}>
+      <h3>{title}</h3>
+    </section>
+  );
+}
+`,
+  );
+  check(
+    "ts-importing-tsx-helper-and-type-equiv",
+    `import { toneWeight, type PanelTone } from "./widget_panel";
+    export function scorePanel(tone: PanelTone, count: number): number {
+      return toneWeight(tone) * count + count;
+    }`,
+    `import { toneWeight, type PanelTone } from "./widget_panel";
+    export function scorePanel(tone: PanelTone, count: number): number {
+      return (toneWeight(tone) + 1) * count;
+    }`,
+    "scorePanel",
+    0,
+  );
+
+  // 72. .ts file importing a pure helper and type from a .tsx file catches semantic regression
+  check(
+    "ts-importing-tsx-helper-and-type-bug-caught",
+    `import { toneWeight, type PanelTone } from "./widget_panel";
+    export function scorePanel(tone: PanelTone, count: number): number {
+      return toneWeight(tone) * count + count;
+    }`,
+    `import { toneWeight, type PanelTone } from "./widget_panel";
+    export function scorePanel(tone: PanelTone, count: number): number {
+      return toneWeight(tone) * count;
+    }`,
+    "scorePanel",
+    2,
+  );
+
+  // 73. Non-TSX .ts files with legacy angle-bracket type assertions still transpile and fuzz cleanly
+  check(
+    "non-tsx-angle-bracket-assertion-equiv",
+    `export function addOne(x: number): number {
+      const v = <number>x;
+      return v + 1;
+    }`,
+    `export function addOne(x: number): number {
+      return 1 + <number>x;
+    }`,
+    "addOne",
+    0,
   );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
