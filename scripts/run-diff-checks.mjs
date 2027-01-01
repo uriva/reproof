@@ -5332,6 +5332,134 @@ export function selectInnerWidth(state: RootState): number {
       rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
+
+  await test("e2e: reproof diff proves pure helper refactor inside .tsx file with JSX and catches regression", () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), "reproof-diff-tsx-jsx-"));
+    try {
+      const runGitIn = (...args) =>
+        execFileSync("git", args, { cwd: tmpRepo, encoding: "utf8" }).trim();
+      runGitIn("init", "-q");
+      runGitIn("config", "user.email", "ci@example.com");
+      runGitIn("config", "user.name", "CI");
+
+      writeFileSync(
+        join(tmpRepo, "PanelHeader.tsx"),
+        `import React from "react";
+
+export type Alignment = "top" | "bottom" | "left" | "right";
+
+export function resolveAlignment(pos: Alignment): string {
+  if (pos === "left") return "end";
+  if (pos === "right") return "start";
+  return "middle";
+}
+
+export function PanelHeader({ pos, title }: { pos: Alignment; title: string }) {
+  const align = resolveAlignment(pos);
+  return (
+    <header className="panel-header" data-align={align}>
+      <span>{title}</span>
+    </header>
+  );
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "initial tsx panel header");
+      const c1 = runGitIn("rev-parse", "HEAD");
+
+      writeFileSync(
+        join(tmpRepo, "PanelHeader.tsx"),
+        `import React from "react";
+
+export type Alignment = "top" | "bottom" | "left" | "right";
+
+export function resolveAlignment(pos: Alignment): string {
+  switch (pos) {
+    case "left":
+      return "end";
+    case "right":
+      return "start";
+    default:
+      return "middle";
+  }
+}
+
+export function PanelHeader({ pos, title }: { pos: Alignment; title: string }) {
+  const align = resolveAlignment(pos);
+  return (
+    <header className="panel-header" data-align={align}>
+      <span>{title}</span>
+    </header>
+  );
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "refactor resolveAlignment to switch");
+      const c2 = runGitIn("rev-parse", "HEAD");
+
+      const okRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${c1}..${c2}`, "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(okRes.status, 0, `expected exit 0 for pure .tsx refactor, got ${okRes.status}\n${okRes.stdout}\n${okRes.stderr}`);
+      const okReport = JSON.parse(okRes.stdout);
+      assert.equal(okReport.counts.total, 2);
+      assert.equal(okReport.counts.proven, 2);
+      assert.equal(okReport.counts.semanticChange, 0);
+      const okHelper = okReport.entries.find((e) => e.name === "resolveAlignment");
+      assert.equal(okHelper?.verdict, "proven");
+      assert.equal(okHelper?.fuzz.status, "passed");
+      const okComp = okReport.entries.find((e) => e.name === "PanelHeader");
+      assert.equal(okComp?.verdict, "proven");
+
+      writeFileSync(
+        join(tmpRepo, "PanelHeader.tsx"),
+        `import React from "react";
+
+export type Alignment = "top" | "bottom" | "left" | "right";
+
+export function resolveAlignment(pos: Alignment): string {
+  switch (pos) {
+    case "left":
+      return "start";
+    case "right":
+      return "start";
+    default:
+      return "middle";
+  }
+}
+
+export function PanelHeader({ pos, title }: { pos: Alignment; title: string }) {
+  const align = resolveAlignment(pos);
+  return (
+    <header className="panel-header" data-align={align}>
+      <span>{title}</span>
+    </header>
+  );
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "semantic bug in resolveAlignment");
+      const c3 = runGitIn("rev-parse", "HEAD");
+
+      const badRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${c2}..${c3}`, "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(badRes.status, 2, `expected exit 2 for .tsx semantic regression, got ${badRes.status}\n${badRes.stdout}\n${badRes.stderr}`);
+      const badReport = JSON.parse(badRes.stdout);
+      assert.ok(badReport.counts.semanticChange >= 1);
+      const badHelper = badReport.entries.find((e) => e.name === "resolveAlignment");
+      assert.equal(badHelper?.verdict, "semantic-change");
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

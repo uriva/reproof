@@ -860,8 +860,13 @@ function isTrivialFieldInitExpr(expr: ts.Expression, ctorParamNames: ReadonlySet
   return { ok: false };
 }
 
-function scanCodeTokens(text: string): string {
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, text);
+function scanCodeTokens(text: string, isJsx = false): string {
+  const scanner = ts.createScanner(
+    ts.ScriptTarget.Latest,
+    true,
+    isJsx ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard,
+    text,
+  );
   const toks: string[] = [];
   while (scanner.scan() !== ts.SyntaxKind.EndOfFileToken) {
     toks.push(scanner.getTokenText());
@@ -1349,18 +1354,19 @@ function analyzeDirectClassMember(
     return p.questionToken || p.initializer ? { ...h, nullable: true } : h;
   });
 
-  const ctorTokenSig = ctorDecl ? scanCodeTokens(ctorDecl.getText(sf)) : "";
+  const isJsxFile = /\.[cm]?[jt]sx$/i.test(abs);
+  const ctorTokenSig = ctorDecl ? scanCodeTokens(ctorDecl.getText(sf), isJsxFile) : "";
 
   const fieldDeclSigs: string[] = [];
   for (const m of clsDecl.members) {
     if (ts.isPropertyDeclaration(m) && !hasMod(m, ts.SyntaxKind.StaticKeyword)) {
-      const nameTok = scanCodeTokens(m.name.getText(sf));
+      const nameTok = scanCodeTokens(m.name.getText(sf), isJsxFile);
       const runtimeMods = (ts.getModifiers(m) ?? [])
         .map((mod) => mod.getText(sf))
         .filter((k) => k === "readonly" || k === "accessor" || k === "override")
         .sort()
         .join(" ");
-      const initTok = m.initializer ? scanCodeTokens(m.initializer.getText(sf)) : "";
+      const initTok = m.initializer ? scanCodeTokens(m.initializer.getText(sf), isJsxFile) : "";
       fieldDeclSigs.push(`prop:${runtimeMods}|${nameTok}${m.questionToken ? "?" : ""}=${initTok}`);
     }
   }
@@ -1372,7 +1378,7 @@ function analyzeDirectClassMember(
         hasMod(p, ts.SyntaxKind.ProtectedKeyword) ||
         hasMod(p, ts.SyntaxKind.ReadonlyKeyword);
       if (isParamProp && ts.isIdentifier(p.name)) {
-        const initTok = p.initializer ? scanCodeTokens(p.initializer.getText(sf)) : "";
+        const initTok = p.initializer ? scanCodeTokens(p.initializer.getText(sf), isJsxFile) : "";
         fieldDeclSigs.push(`param:${hasMod(p, ts.SyntaxKind.ReadonlyKeyword) ? "readonly" : ""}|${p.name.text}${p.questionToken ? "?" : ""}=${initTok}`);
       }
     }

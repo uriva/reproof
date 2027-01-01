@@ -209,6 +209,23 @@ function collectValueIdentifiers(root: ts.Node, out: Set<string>): void {
       if (n.objectAssignmentInitializer) walk(n.objectAssignmentInitializer);
       return;
     }
+    if (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n)) {
+      out.add("React");
+    }
+    if (ts.isJsxAttribute(n)) {
+      if (n.initializer) walk(n.initializer);
+      return;
+    }
+    if (ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) {
+      if (!ts.isIdentifier(n.tagName) || !/^[a-z]/.test(n.tagName.text)) {
+        walk(n.tagName);
+      }
+      walk(n.attributes);
+      return;
+    }
+    if (ts.isJsxClosingElement(n)) {
+      return;
+    }
     if (ts.isLabeledStatement(n)) {
       walk(n.statement);
       return;
@@ -727,7 +744,7 @@ function tryResolveVirtualLocal(
   const stripped =
     baseAbs.endsWith(".js")
       ? baseAbs.slice(0, -3)
-      : baseAbs.endsWith(".mjs") || baseAbs.endsWith(".cjs")
+      : baseAbs.endsWith(".mjs") || baseAbs.endsWith(".cjs") || baseAbs.endsWith(".jsx")
         ? baseAbs.slice(0, -4)
         : undefined;
   const candidates = [
@@ -742,11 +759,13 @@ function tryResolveVirtualLocal(
     `${baseAbs}.js`,
     `${baseAbs}.mjs`,
     `${baseAbs}.cjs`,
+    `${baseAbs}.jsx`,
     resolve(baseAbs, "index.ts"),
     resolve(baseAbs, "index.tsx"),
     resolve(baseAbs, "index.js"),
     resolve(baseAbs, "index.cjs"),
     resolve(baseAbs, "index.mjs"),
+    resolve(baseAbs, "index.jsx"),
   ];
   for (const c of candidates) {
     const text = readFile(c);
