@@ -29,6 +29,7 @@ export interface ModuleTypeEnv {
   constInits: Map<string, ts.Expression>;
   varDecls: Map<string, ts.VariableDeclaration>;
   functions: Map<string, ts.FunctionDeclaration[]>;
+  defaultExportExpr?: ts.Expression;
   localExports: Map<string, string>;
   exportEquals?: string;
   namespaces: Map<string, ts.ModuleDeclaration[]>;
@@ -728,6 +729,7 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
   const constInits = new Map<string, ts.Expression>();
   const varDecls = new Map<string, ts.VariableDeclaration>();
   const functions = new Map<string, ts.FunctionDeclaration[]>();
+  let defaultExportExpr: ts.Expression | undefined;
   const localExports = new Map<string, string>();
   const namespaces = new Map<string, ts.ModuleDeclaration[]>();
   const namespaceImports = new Map<string, string>();
@@ -765,6 +767,8 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
         exportEquals = stmt.expression.text;
       } else if (!stmt.isExportEquals && ts.isIdentifier(stmt.expression)) {
         localExports.set("default", stmt.expression.text);
+      } else if (!stmt.isExportEquals) {
+        defaultExportExpr = stmt.expression;
       }
     } else if (ts.isExportDeclaration(stmt) && stmt.moduleSpecifier && ts.isStringLiteral(stmt.moduleSpecifier)) {
       const spec = stmt.moduleSpecifier.text;
@@ -795,10 +799,21 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
       classes.set(stmt.name.text, stmt);
     } else if (ts.isEnumDeclaration(stmt)) {
       enums.set(stmt.name.text, stmt);
-    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
-      const list = functions.get(stmt.name.text);
-      if (list) list.push(stmt);
-      else functions.set(stmt.name.text, [stmt]);
+    } else if (ts.isFunctionDeclaration(stmt)) {
+      const mods = ts.canHaveModifiers(stmt) ? ts.getModifiers(stmt) : undefined;
+      const isDefault = Boolean(mods?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword));
+      if (stmt.name) {
+        const list = functions.get(stmt.name.text);
+        if (list) list.push(stmt);
+        else functions.set(stmt.name.text, [stmt]);
+        if (isDefault && !localExports.has("default")) {
+          localExports.set("default", stmt.name.text);
+        }
+      } else if (isDefault) {
+        const list = functions.get("default");
+        if (list) list.push(stmt);
+        else functions.set("default", [stmt]);
+      }
     } else if (ts.isVariableStatement(stmt)) {
       const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
       for (const decl of stmt.declarationList.declarations) {
@@ -845,6 +860,7 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
     constInits,
     varDecls,
     functions,
+    defaultExportExpr,
     localExports,
     exportEquals,
     namespaces,
@@ -1196,6 +1212,532 @@ export function resolveConstInitCrossFile(
     const hit = resolveConstInitCrossFile(next, name, loader, visited);
     if (hit) return hit;
   }
+  return undefined;
+}
+
+export interface TypeArgSubstEntry {
+  node: ts.TypeNode;
+  env: ModuleTypeEnv;
+  subst?: TypeArgSubst;
+}
+
+export type TypeArgSubst = Map<string, TypeArgSubstEntry>;
+
+/** True iff `root` contains a type reference whose root identifier is in `names`. */
+export function typeNodeRefsAny(root: ts.TypeNode, names: ReadonlySet<string>): boolean {
+  if (names.size === 0) return false;
+  let found = false;
+  const scan = (n: ts.Node): void => {
+    if (found) return;
+    if (ts.isTypeReferenceNode(n)) {
+      let base: ts.EntityName = n.typeName;
+      while (ts.isQualifiedName(base)) base = base.left;
+      if (names.has(base.text)) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(n, scan);
+  };
+  scan(root);
+  return found;
+}
+
+/** Build a type-parameter substitution map for instantiating a generic declaration
+ *  with optional explicit `typeArgs` and parameter defaults. */
+export function buildTypeArgSubst(
+  tps: readonly ts.TypeParameterDeclaration[] | undefined,
+  typeArgs: readonly ts.TypeNode[] | undefined,
+  callEnv: ModuleTypeEnv,
+  declEnv: ModuleTypeEnv,
+  callSubst?: TypeArgSubst,
+): TypeArgSubst {
+  const subst: TypeArgSubst = new Map();
+  if (!tps) return subst;
+  for (let i = 0; i < tps.length; i++) {
+    const tp = tps[i]!;
+    const arg = typeArgs?.[i];
+    if (arg) {
+      subst.set(tp.name.text, { node: arg, env: callEnv, subst: callSubst });
+    } else if (tp.default) {
+      subst.set(tp.name.text, { node: tp.default, env: declEnv, subst: subst.size > 0 ? new Map(subst) : undefined });
+    }
+  }
+  return subst;
+}
+
+/** Unwrap parens and top-level type-parameter substitutions (`S` -> `Arg`) while
+ *  preserving any remaining substitution environment for compound types. */
+export function unwrapSubstTypeNode(
+  node: ts.TypeNode,
+  env: ModuleTypeEnv,
+  subst?: TypeArgSubst,
+): { node: ts.TypeNode; env: ModuleTypeEnv; subst?: TypeArgSubst } {
+  let curNode = node;
+  let curEnv = env;
+  let curSubst = subst;
+  for (let depth = 0; depth < 16; depth++) {
+    while (ts.isParenthesizedTypeNode(curNode)) curNode = curNode.type;
+    if (
+      curSubst &&
+      curSubst.size > 0 &&
+      ts.isTypeReferenceNode(curNode) &&
+      ts.isIdentifier(curNode.typeName) &&
+      !curNode.typeArguments?.length
+    ) {
+      const hit = curSubst.get(curNode.typeName.text);
+      if (hit) {
+        curNode = hit.node;
+        curEnv = hit.env;
+        curSubst = hit.subst;
+        continue;
+      }
+    }
+    break;
+  }
+  return { node: curNode, env: curEnv, subst: curSubst };
+}
+
+export type ResolvedValueDecl =
+  | { kind: "function"; decls: ts.FunctionDeclaration[]; env: ModuleTypeEnv }
+  | { kind: "var"; decl: ts.VariableDeclaration; env: ModuleTypeEnv }
+  | { kind: "defaultExpr"; expr: ts.Expression; env: ModuleTypeEnv };
+
+/** Resolve a value binding (`function`, `const`/`let`/`var`, or `export default`)
+ *  across imports, local aliases, named re-exports, and `export *` barrels. */
+export function resolveValueDeclCrossFile(
+  env: ModuleTypeEnv,
+  name: string,
+  loader: CrossFileTypeLoader,
+  visited = new Set<string>(),
+): ResolvedValueDecl | undefined {
+  const key = `${env.sf.fileName}:val:${name}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  if (name === "default" && env.exportEquals) {
+    const impEq = env.importedFrom.get(env.exportEquals);
+    if (impEq) {
+      const next = loader.loadModule(env.dir, impEq.spec);
+      if (next) return resolveValueDeclCrossFile(next, impEq.exportedName, loader, visited);
+    }
+    const eqHit = resolveValueDeclCrossFile(env, env.exportEquals, loader, visited);
+    if (eqHit) return eqHit;
+  }
+
+  const fns = env.functions.get(name);
+  if (fns && fns.length > 0) return { kind: "function", decls: fns, env };
+
+  const vd = env.varDecls.get(name);
+  if (vd) return { kind: "var", decl: vd, env };
+
+  if (name === "default" && env.defaultExportExpr) {
+    return { kind: "defaultExpr", expr: env.defaultExportExpr, env };
+  }
+
+  const aliased = env.localExports.get(name);
+  if (aliased && aliased !== name) {
+    const hit = resolveValueDeclCrossFile(env, aliased, loader, visited);
+    if (hit) return hit;
+  }
+
+  const reexp = env.reexports.get(name);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveValueDeclCrossFile(next, reexp.exportedName, loader, visited);
+  }
+
+  const imp = env.importedFrom.get(name);
+  if (imp) {
+    const next = loader.loadModule(env.dir, imp.spec);
+    if (next) return resolveValueDeclCrossFile(next, imp.exportedName, loader, visited);
+  }
+
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveValueDeclCrossFile(next, name, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** Resolve a qualified value `ns.member` across namespace imports (`import * as ns`),
+ *  `namespace ns { ... }` declarations, and namespace re-exports (`export * as ns`). */
+export function resolveQualifiedValueDeclCrossFile(
+  env: ModuleTypeEnv,
+  nsName: string,
+  memberName: string,
+  loader: CrossFileTypeLoader,
+  visited = new Set<string>(),
+): ResolvedValueDecl | undefined {
+  const key = `${env.sf.fileName}:qval:${nsName}.${memberName}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  const nsSpec = env.namespaceImports.get(nsName);
+  if (nsSpec) {
+    const target = loader.loadModule(env.dir, nsSpec);
+    if (target) return resolveValueDeclCrossFile(target, memberName, loader, visited);
+  }
+
+  const nsReexp = env.namespaceReexports.get(nsName);
+  if (nsReexp) {
+    const target = loader.loadModule(env.dir, nsReexp);
+    if (target) return resolveValueDeclCrossFile(target, memberName, loader, visited);
+  }
+
+  const localNs = env.namespaces.get(nsName);
+  if (localNs && localNs.length > 0) {
+    const fns: ts.FunctionDeclaration[] = [];
+    for (const ns of localNs) {
+      if (!ns.body || !ts.isModuleBlock(ns.body)) continue;
+      for (const stmt of ns.body.statements) {
+        if (ts.isFunctionDeclaration(stmt) && stmt.name?.text === memberName) {
+          fns.push(stmt);
+        } else if (ts.isVariableStatement(stmt)) {
+          for (const d of stmt.declarationList.declarations) {
+            if (ts.isIdentifier(d.name) && d.name.text === memberName) {
+              return { kind: "var", decl: d, env };
+            }
+          }
+        }
+      }
+    }
+    if (fns.length > 0) return { kind: "function", decls: fns, env };
+  }
+
+  const imp = env.importedFrom.get(nsName);
+  if (imp) {
+    const next = loader.loadModule(env.dir, imp.spec);
+    if (next) return resolveQualifiedValueDeclCrossFile(next, imp.exportedName, memberName, loader, visited);
+  }
+
+  const reexp = env.reexports.get(nsName);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveQualifiedValueDeclCrossFile(next, reexp.exportedName, memberName, loader, visited);
+  }
+
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveQualifiedValueDeclCrossFile(next, nsName, memberName, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+export interface ResolvedReturnType {
+  node: ts.TypeNode;
+  env: ModuleTypeEnv;
+  subst?: TypeArgSubst;
+}
+
+type ResolvedCallableTypeDecl =
+  | { kind: "genericAlias"; node: ts.TypeAliasDeclaration; env: ModuleTypeEnv }
+  | { kind: "alias"; node: ts.TypeNode; env: ModuleTypeEnv }
+  | { kind: "interface"; node: ts.InterfaceDeclaration; env: ModuleTypeEnv };
+
+function resolveTypeDeclForReturnType(
+  env: ModuleTypeEnv,
+  name: string,
+  loader: CrossFileTypeLoader,
+  visited = new Set<string>(),
+): ResolvedCallableTypeDecl | undefined {
+  const key = `${env.sf.fileName}:rtdecl:${name}`;
+  if (visited.has(key)) return undefined;
+  visited.add(key);
+
+  // Prefer generic declarations over `typeAliases`/`interfaces` so aliases whose type
+  // parameters all have defaults (e.g. `type Reducer<S = any, A = AnyAction> = ...`)
+  // retain their `typeParameters` for explicit instantiation (`Reducer<MyState>`).
+  const genAlias = env.genericTypeAliases.get(name);
+  if (genAlias) return { kind: "genericAlias", node: genAlias, env };
+  const alias = env.typeAliases.get(name);
+  if (alias) return { kind: "alias", node: alias, env };
+  const genIface = env.genericInterfaces.get(name);
+  if (genIface) return { kind: "interface", node: genIface, env };
+  const iface = env.interfaces.get(name);
+  if (iface) return { kind: "interface", node: iface, env };
+
+  const localAlias = env.localExports.get(name);
+  if (localAlias && localAlias !== name) {
+    const hit = resolveTypeDeclForReturnType(env, localAlias, loader, visited);
+    if (hit) return hit;
+  }
+  const reexp = env.reexports.get(name);
+  if (reexp) {
+    const next = loader.loadModule(env.dir, reexp.spec);
+    if (next) return resolveTypeDeclForReturnType(next, reexp.exportedName, loader, visited);
+  }
+  const imp = env.importedFrom.get(name);
+  if (imp) {
+    const next = loader.loadModule(env.dir, imp.spec);
+    if (next) return resolveTypeDeclForReturnType(next, imp.exportedName, loader, visited);
+  }
+  for (const starSpec of env.starReexports) {
+    const next = loader.loadModule(env.dir, starSpec);
+    if (!next) continue;
+    const hit = resolveTypeDeclForReturnType(next, name, loader, visited);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+/** Soundly resolve the argument `T` of TypeScript's `ReturnType<T>` to its return
+ *  `ts.TypeNode`, owning `ModuleTypeEnv`, and any active generic type-argument
+ *  substitution. Supports function types, call-signature object/interface types,
+ *  `typeof fn` (local, imported, re-exported, namespace-qualified, annotated `const`,
+ *  arrow/function expressions with explicit return types, and overloaded functions),
+ *  generic/non-generic type aliases (including `.d.ts` re-exports like `Reducer<S>`),
+ *  and nested `ReturnType<ReturnType<...>>`. Returns `undefined` when `T` is unresolvable
+ *  or returns an unbound function-level type parameter so callers fail closed / fall back. */
+export function resolveReturnTypeNode(
+  argNode: ts.TypeNode,
+  env: ModuleTypeEnv,
+  loader: CrossFileTypeLoader,
+  seen = new Set<string>(),
+  subst?: TypeArgSubst,
+): ResolvedReturnType | undefined {
+  let cur = argNode;
+  while (ts.isParenthesizedTypeNode(cur)) cur = cur.type;
+  if (ts.isTypeOperatorNode(cur) && cur.operator === ts.SyntaxKind.ReadonlyKeyword) {
+    return resolveReturnTypeNode(cur.type, env, loader, seen, subst);
+  }
+
+  const filterShadowedSubst = (
+    ownTpNames: ReadonlySet<string>,
+    s: TypeArgSubst | undefined,
+  ): TypeArgSubst | undefined => {
+    if (!s || s.size === 0 || ownTpNames.size === 0) return s;
+    let shadowed = false;
+    for (const k of ownTpNames) {
+      if (s.has(k)) {
+        shadowed = true;
+        break;
+      }
+    }
+    if (!shadowed) return s;
+    const out: TypeArgSubst = new Map();
+    for (const [k, v] of s) {
+      if (!ownTpNames.has(k)) out.set(k, v);
+    }
+    return out.size > 0 ? out : undefined;
+  };
+
+  const extractCallSigReturn = (
+    members: readonly ts.TypeElement[],
+    memberEnv: ModuleTypeEnv,
+    memberSubst: TypeArgSubst | undefined,
+  ): ResolvedReturnType | undefined => {
+    const callSigs = members.filter((m): m is ts.CallSignatureDeclaration => ts.isCallSignatureDeclaration(m));
+    if (callSigs.length === 0) return undefined;
+    // Match TypeScript's conditional-type inference: `ReturnType` on overloaded call
+    // signatures infers from the last call signature.
+    const sig = callSigs[callSigs.length - 1]!;
+    if (!sig.type) return undefined;
+    const ownTps = new Set((sig.typeParameters ?? []).map((tp) => tp.name.text));
+    if (ownTps.size > 0 && typeNodeRefsAny(sig.type, ownTps)) return undefined;
+    return unwrapSubstTypeNode(sig.type, memberEnv, filterShadowedSubst(ownTps, memberSubst));
+  };
+
+  const resolveFromInitExpr = (
+    rawInit: ts.Expression,
+    initEnv: ModuleTypeEnv,
+    nextSeen: Set<string>,
+  ): ResolvedReturnType | undefined => {
+    let init = rawInit;
+    for (;;) {
+      if (ts.isParenthesizedExpression(init) || ts.isNonNullExpression(init)) {
+        init = init.expression;
+        continue;
+      }
+      if (ts.isSatisfiesExpression(init)) {
+        init = init.expression;
+        continue;
+      }
+      if (
+        (ts.isAsExpression(init) || ts.isTypeAssertionExpression(init)) &&
+        ts.isTypeReferenceNode(init.type) &&
+        ts.isIdentifier(init.type.typeName) &&
+        init.type.typeName.text === "const"
+      ) {
+        init = init.expression;
+        continue;
+      }
+      break;
+    }
+    if (ts.isAsExpression(init) || ts.isTypeAssertionExpression(init)) {
+      return resolveReturnTypeNode(init.type, initEnv, loader, nextSeen);
+    }
+    if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+      if (!init.type) return undefined;
+      const ownTps = new Set((init.typeParameters ?? []).map((tp) => tp.name.text));
+      if (ownTps.size > 0 && typeNodeRefsAny(init.type, ownTps)) return undefined;
+      return { node: init.type, env: initEnv };
+    }
+    if (ts.isIdentifier(init)) {
+      return resolveReturnTypeNode(ts.factory.createTypeQueryNode(init), initEnv, loader, nextSeen);
+    }
+    return undefined;
+  };
+
+  if (ts.isFunctionTypeNode(cur)) {
+    const ownTps = new Set((cur.typeParameters ?? []).map((tp) => tp.name.text));
+    if (ownTps.size > 0 && typeNodeRefsAny(cur.type, ownTps)) return undefined;
+    return unwrapSubstTypeNode(cur.type, env, filterShadowedSubst(ownTps, subst));
+  }
+
+  if (ts.isTypeLiteralNode(cur)) {
+    return extractCallSigReturn(cur.members, env, subst);
+  }
+
+  if (ts.isIntersectionTypeNode(cur)) {
+    const hits: ResolvedReturnType[] = [];
+    for (const arm of cur.types) {
+      const h = resolveReturnTypeNode(arm, env, loader, seen, subst);
+      if (h) hits.push(h);
+    }
+    if (hits.length === 1) return hits[0]!;
+    return undefined;
+  }
+
+  if (ts.isTypeQueryNode(cur)) {
+    let resolved: ResolvedValueDecl | undefined;
+    let qLabel = "";
+    if (ts.isIdentifier(cur.exprName)) {
+      qLabel = cur.exprName.text;
+      resolved = resolveValueDeclCrossFile(env, qLabel, loader);
+    } else if (ts.isQualifiedName(cur.exprName) && ts.isIdentifier(cur.exprName.left)) {
+      qLabel = `${cur.exprName.left.text}.${cur.exprName.right.text}`;
+      resolved = resolveQualifiedValueDeclCrossFile(env, cur.exprName.left.text, cur.exprName.right.text, loader);
+    }
+    if (!resolved) return undefined;
+    const vKey = `val:${resolved.env.sf.fileName}:${qLabel}`;
+    if (seen.has(vKey)) return undefined;
+    const nextSeen = new Set(seen);
+    nextSeen.add(vKey);
+
+    if (resolved.kind === "function") {
+      const overloadSigs = resolved.decls.filter((d) => !d.body);
+      const target =
+        overloadSigs.length > 0
+          ? overloadSigs[overloadSigs.length - 1]!
+          : resolved.decls[resolved.decls.length - 1]!;
+      if (!target.type) return undefined;
+      const ownTps = new Set((target.typeParameters ?? []).map((tp) => tp.name.text));
+      if (ownTps.size > 0 && typeNodeRefsAny(target.type, ownTps)) return undefined;
+      return { node: target.type, env: resolved.env };
+    }
+    if (resolved.kind === "var") {
+      if (resolved.decl.type) {
+        return resolveReturnTypeNode(resolved.decl.type, resolved.env, loader, nextSeen);
+      }
+      if (resolved.decl.initializer) {
+        return resolveFromInitExpr(resolved.decl.initializer, resolved.env, nextSeen);
+      }
+      return undefined;
+    }
+    return resolveFromInitExpr(resolved.expr, resolved.env, nextSeen);
+  }
+
+  const resolveInterfaceCallSig = (
+    iface: ts.InterfaceDeclaration,
+    ifaceEnv: ModuleTypeEnv,
+    typeArgs: readonly ts.TypeNode[] | undefined,
+    callEnv: ModuleTypeEnv,
+    callSubst: TypeArgSubst | undefined,
+    nextSeen: Set<string>,
+  ): ResolvedReturnType | undefined => {
+    const nextSubst = iface.typeParameters?.length
+      ? buildTypeArgSubst(iface.typeParameters, typeArgs, callEnv, ifaceEnv, callSubst)
+      : undefined;
+    const direct = extractCallSigReturn(iface.members, ifaceEnv, nextSubst);
+    if (direct) return direct;
+    for (const hc of iface.heritageClauses ?? []) {
+      if (hc.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+      for (const ht of hc.types) {
+        if (ts.isIdentifier(ht.expression)) {
+          const baseRef = ts.factory.createTypeReferenceNode(ht.expression, ht.typeArguments);
+          const hit = resolveReturnTypeNode(baseRef, ifaceEnv, loader, nextSeen, nextSubst);
+          if (hit) return hit;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  if (ts.isTypeReferenceNode(cur) && ts.isQualifiedName(cur.typeName) && ts.isIdentifier(cur.typeName.left)) {
+    const nsName = cur.typeName.left.text;
+    const memberName = cur.typeName.right.text;
+    const key = `qtype:${env.sf.fileName}:${nsName}.${memberName}`;
+    if (seen.has(key)) return undefined;
+    const nextSeen = new Set(seen);
+    nextSeen.add(key);
+    const member = resolveNamespaceMemberTypeCrossFile(env, nsName, memberName, loader);
+    if (!member) return undefined;
+    if (member.kind === "typeAlias") {
+      if (member.typeParams?.length) {
+        const nextSubst = buildTypeArgSubst(member.typeParams, cur.typeArguments, env, member.env, subst);
+        return resolveReturnTypeNode(member.node, member.env, loader, nextSeen, nextSubst);
+      }
+      if (!cur.typeArguments?.length) {
+        return resolveReturnTypeNode(member.node, member.env, loader, nextSeen);
+      }
+    } else if (member.kind === "interface") {
+      return resolveInterfaceCallSig(member.node, member.env, cur.typeArguments, env, subst, nextSeen);
+    }
+    return undefined;
+  }
+
+  if (ts.isTypeReferenceNode(cur) && ts.isIdentifier(cur.typeName)) {
+    const refName = cur.typeName.text;
+    if (subst?.has(refName) && !cur.typeArguments?.length) {
+      const hit = subst.get(refName)!;
+      return resolveReturnTypeNode(hit.node, hit.env, loader, seen, hit.subst);
+    }
+    if (refName === "Readonly" && cur.typeArguments?.length === 1) {
+      return resolveReturnTypeNode(cur.typeArguments[0]!, env, loader, seen, subst);
+    }
+    if (refName === "NonNullable" && cur.typeArguments?.length === 1) {
+      const innerArg = cur.typeArguments[0]!;
+      if (ts.isUnionTypeNode(innerArg)) {
+        const nonNullish = innerArg.types.filter(
+          (m) =>
+            m.kind !== ts.SyntaxKind.NullKeyword &&
+            m.kind !== ts.SyntaxKind.UndefinedKeyword &&
+            !(ts.isLiteralTypeNode(m) && m.literal.kind === ts.SyntaxKind.NullKeyword),
+        );
+        if (nonNullish.length === 1) return resolveReturnTypeNode(nonNullish[0]!, env, loader, seen, subst);
+      }
+      return resolveReturnTypeNode(innerArg, env, loader, seen, subst);
+    }
+    if (refName === "ReturnType" && cur.typeArguments?.length === 1) {
+      const inner = resolveReturnTypeNode(cur.typeArguments[0]!, env, loader, seen, subst);
+      if (!inner) return undefined;
+      return resolveReturnTypeNode(inner.node, inner.env, loader, seen, inner.subst);
+    }
+
+    const tKey = `type:${env.sf.fileName}:${refName}`;
+    if (seen.has(tKey)) return undefined;
+    const nextSeen = new Set(seen);
+    nextSeen.add(tKey);
+
+    const decl = resolveTypeDeclForReturnType(env, refName, loader);
+    if (!decl) return undefined;
+    if (decl.kind === "genericAlias") {
+      const nextSubst = buildTypeArgSubst(decl.node.typeParameters, cur.typeArguments, env, decl.env, subst);
+      return resolveReturnTypeNode(decl.node.type, decl.env, loader, nextSeen, nextSubst);
+    }
+    if (decl.kind === "alias" && !cur.typeArguments?.length) {
+      return resolveReturnTypeNode(decl.node, decl.env, loader, nextSeen);
+    }
+    if (decl.kind === "interface") {
+      return resolveInterfaceCallSig(decl.node, decl.env, cur.typeArguments, env, subst, nextSeen);
+    }
+  }
+
   return undefined;
 }
 

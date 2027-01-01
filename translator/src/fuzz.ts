@@ -15,7 +15,10 @@ import {
   resolveAmbientGlobalDecls,
   resolveConstInitCrossFile,
   resolveEnumCrossFile,
+  resolveReturnTypeNode,
+  unwrapSubstTypeNode,
   type ModuleTypeEnv,
+  type TypeArgSubst,
 } from "./resolve-types.js";
 import { collectTranspiledBundle, runSandboxAsync } from "./sandbox-exec.js";
 import type {
@@ -497,6 +500,32 @@ function classifyTypeNode(
     if (refName === "NonNullable" && tArgs && tArgs.length === 1) {
       const inner = classifyTypeNode(tArgs[0], env, loader, seen, ctx);
       return { ...inner, nullable: false };
+    }
+    if (refName === "ReturnType" && tArgs && tArgs.length === 1) {
+      const ret = resolveReturnTypeNode(tArgs[0]!, env, loader);
+      if (ret) {
+        const unwrapped = unwrapSubstTypeNode(ret.node, ret.env, ret.subst);
+        const retKey = `ReturnType:${env.sf.fileName}:${t.pos >= 0 ? t.pos : refName}`;
+        if (!seen.has(retKey)) {
+          const nextSeen = new Set(seen);
+          nextSeen.add(retKey);
+          const classifyWithSubst = (
+            n: ts.TypeNode,
+            nEnv: ModuleTypeEnv,
+            nSubst: TypeArgSubst | undefined,
+          ): ParamHint => {
+            if (!nSubst || nSubst.size === 0) {
+              return classifyTypeNode(n, nEnv, loader, nextSeen, ctx);
+            }
+            const resolvedTypeArgs = new Map<string, ParamHint>(ctx.resolvedTypeArgs ?? []);
+            for (const [tpName, entry] of nSubst) {
+              resolvedTypeArgs.set(tpName, classifyWithSubst(entry.node, entry.env, entry.subst));
+            }
+            return classifyTypeNode(n, nEnv, loader, nextSeen, { ...ctx, resolvedTypeArgs });
+          };
+          return classifyWithSubst(unwrapped.node, unwrapped.env, unwrapped.subst);
+        }
+      }
     }
     if ((refName === "Pick" || refName === "Omit") && tArgs && tArgs.length === 2) {
       const inner = classifyTypeNode(tArgs[0], env, loader, seen, ctx);

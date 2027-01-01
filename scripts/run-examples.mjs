@@ -331,6 +331,14 @@ const cases = [
   { dir: "278-sort-impure-comparator-reject", entry: "sortAndCount", expect: 1 },
   { dir: "279-sort-nullable-elem-reject", entry: "sortNullable", expect: 1 },
   { dir: "280-sort-self-reading-comparator-reject", entry: "sortSelfRead", expect: 1 },
+  { dir: "281-returntype-typeof-fn-equiv", entry: "summarizeBounds", expect: 0 },
+  { dir: "282-returntype-generic-reducer-state-equiv", entry: "selectActiveOffset", expect: 0 },
+  { dir: "283-returntype-nested-and-indexed-equiv", entry: "formatThemeMode", expect: 0 },
+  { dir: "284-returntype-compound-generic-alias-equiv", entry: "readItemOrDefault", expect: 0 },
+  { dir: "285-returntype-semantic-change-refute", entry: "totalArea", expect: 2 },
+  { dir: "286-returntype-field-type-change-refute", entry: "readScale", expect: 2 },
+  { dir: "287-returntype-unbound-generic-fn-reject", entry: "unwrapBox", expect: 1 },
+  { dir: "288-returntype-unannotated-fn-reject", entry: "readField", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

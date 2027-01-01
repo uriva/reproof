@@ -2509,6 +2509,49 @@ export function tierScore(t: SharedTier, f: LocalFlag): number {
     "detect",
     2,
   );
+
+  // 67. ReturnType<typeof reducer> generates structured record probes and passes equivalent refactor
+  check(
+    "returntype-generic-reducer-state-equiv",
+    `type Reducer<S = any> = (state: S | undefined) => S;
+    type LayoutState = { width: number; height: number };
+    const layoutReducer: Reducer<LayoutState> = (s = { width: 0, height: 0 }) => s;
+    type RootState = { layout: ReturnType<typeof layoutReducer> };
+    export function selectSpan(state: RootState): number {
+      return state.layout.width + state.layout.height;
+    }`,
+    `type Reducer<S = any> = (state: S | undefined) => S;
+    type LayoutState = { width: number; height: number };
+    const layoutReducer: Reducer<LayoutState> = (s = { width: 0, height: 0 }) => s;
+    type RootState = { layout: ReturnType<typeof layoutReducer> };
+    export function selectSpan(state: RootState): number {
+      const { width, height } = state.layout;
+      return height + width;
+    }`,
+    "selectSpan",
+    0,
+  );
+
+  // 68. ReturnType<typeof reducer> structured record probes catch real selector bug
+  check(
+    "returntype-generic-reducer-state-bug-caught",
+    `type Reducer<S = any> = (state: S | undefined) => S;
+    type LayoutState = { width: number; height: number };
+    const layoutReducer: Reducer<LayoutState> = (s = { width: 0, height: 0 }) => s;
+    type RootState = { layout: ReturnType<typeof layoutReducer> };
+    export function selectSpan(state: RootState): number {
+      return state.layout.width + state.layout.height;
+    }`,
+    `type Reducer<S = any> = (state: S | undefined) => S;
+    type LayoutState = { width: number; height: number };
+    const layoutReducer: Reducer<LayoutState> = (s = { width: 0, height: 0 }) => s;
+    type RootState = { layout: ReturnType<typeof layoutReducer> };
+    export function selectSpan(state: RootState): number {
+      return state.layout.width - state.layout.height;
+    }`,
+    "selectSpan",
+    2,
+  );
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
