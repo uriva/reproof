@@ -2037,12 +2037,45 @@ export function desugarClasses(
     };
   };
 
+  const BUILTIN_ERROR_BASES = new Set(["Error", "TypeError", "RangeError", "SyntaxError"]);
+  const isErrorSubclassDecl = (
+    clsDecl: ts.ClassDeclaration,
+    clsEnv: ModuleTypeEnv,
+    seen = new Set<string>(),
+  ): boolean => {
+    const ext = clsDecl.heritageClauses?.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword);
+    if (!ext || ext.types.length !== 1) return false;
+    const baseExpr = ext.types[0]!.expression;
+    if (!ts.isIdentifier(baseExpr)) return false;
+    const baseName = baseExpr.text;
+    const key = `${clsEnv.sf.fileName}:${clsDecl.name?.text ?? ""}`;
+    if (seen.has(key)) return false;
+    const nextSeen = new Set(seen);
+    nextSeen.add(key);
+    const localBase = clsEnv.classes.get(baseName);
+    if (localBase) return isErrorSubclassDecl(localBase, clsEnv, nextSeen);
+    const imp = clsEnv.importedFrom.get(baseName);
+    if (imp) {
+      const targetEnv = typeLoader.loadModule(clsEnv.dir, imp.spec);
+      if (!targetEnv) return false;
+      const targetLocal = targetEnv.localExports.get(imp.exportedName) ?? imp.exportedName;
+      const targetCls = targetEnv.classes.get(targetLocal);
+      if (targetCls) return isErrorSubclassDecl(targetCls, targetEnv, nextSeen);
+      return false;
+    }
+    if (clsEnv.varDecls.has(baseName) || clsEnv.functions.has(baseName)) return false;
+    return BUILTIN_ERROR_BASES.has(baseName);
+  };
+
+  const preservedErrorClasses = new Set<string>();
   for (const stmt of sf.statements) {
     if (!ts.isClassDeclaration(stmt)) continue;
     if (!stmt.name) continue;
     const clsName = stmt.name.text;
+    const isErrSub = isErrorSubclassDecl(stmt, rootTypeEnv);
     if (!reachableNames.has(clsName)) {
-      skippedClasses.set(clsName, classSkipReason(stmt));
+      if (isErrSub) preservedErrorClasses.add(clsName);
+      else skippedClasses.set(clsName, classSkipReason(stmt));
       continue;
     }
     const hasExtends = Boolean(stmt.heritageClauses?.some((h) => h.token === ts.SyntaxKind.ExtendsKeyword));
@@ -2064,6 +2097,11 @@ export function desugarClasses(
         if (hasBareMember) isolatedTarget = entryName;
       }
       if (!isolatedTarget) {
+        if (isErrSub && !hasClassTypeParams) {
+          // Preserve Error subclasses verbatim so translate.ts validates and models them natively.
+          preservedErrorClasses.add(clsName);
+          continue;
+        }
         if (hasClassTypeParams) fail(stmt, "generic classes are not supported in the reproof subset");
         fail(stmt, "class 'extends' inheritance is not supported in the reproof subset");
       }
@@ -3163,6 +3201,10 @@ export function desugarClasses(
   }
   for (const stmt of sf.statements) {
     if (ts.isClassDeclaration(stmt)) {
+      if (stmt.name && preservedErrorClasses.has(stmt.name.text)) {
+        outParts.push(stmt.getText(sf));
+        continue;
+      }
       if (!stmt.name || !classes.has(stmt.name.text)) continue;
       const cls = classes.get(stmt.name.text)!;
       const lines: string[] = [];

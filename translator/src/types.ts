@@ -66,7 +66,7 @@ export type OpaqueLeanType = Extract<LeanType, { kind: "opaque" }>;
 
 export function leanTypeCode(t: LeanType): string {
   if (typeof t === "string") {
-    if (t === "TsError") return "(String × String)";
+    if (t === "TsError") return "(String × String × String)";
     if (t === "TsRegExpMatch") return "((List (Option String)) × ((Option Int) × (Option String)))";
     if (t === "TsStatelessRegex") return "(String → Bool)";
     return t;

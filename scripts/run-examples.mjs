@@ -363,6 +363,23 @@ const cases = [
   { dir: "310-bool-literal-union-branch-equiv", entry: "resolvePolicy", expect: 0 },
   { dir: "311-bool-literal-union-refute", entry: "normalizeMode", expect: 2 },
   { dir: "312-bool-literal-union-loose-eq-reject", entry: "isLocalOnly", expect: 1 },
+  { dir: "313-error-subclass-exhaustive-switch-equiv", entry: "priorityScore", expect: 0 },
+  { dir: "314-error-subclass-instanceof-catch-equiv", entry: "classifyInput", expect: 0 },
+  { dir: "315-error-subclass-distinct-class-refute", entry: "failWith", expect: 2 },
+  { dir: "316-error-subclass-vs-base-error-refute", entry: "failWith", expect: 2 },
+  { dir: "317-error-subclass-static-field-reject", entry: "failAlways", expect: 1 },
+  { dir: "318-error-subclass-side-effect-ctor-reject", entry: "failCoded", expect: 1 },
+  { dir: "319-error-subclass-options-arg-reject", entry: "failWithCause", expect: 1 },
+  { dir: "320-prefer-let-table-and-destructure-equiv", entry: "totalPoints", expect: 0 },
+  { dir: "321-let-destructure-mutated-equiv", entry: "computeTotal", expect: 0 },
+  { dir: "322-top-level-let-mutated-in-importer-reject", entry: "touchAndCount", expect: 1 },
+  { dir: "323-in-operator-object-primitive-union-equiv", entry: "isGlobalRule", expect: 0 },
+  { dir: "324-in-operator-null-unguarded-reject", entry: "hasLabel", expect: 1 },
+  { dir: "325-in-operator-primitive-unguarded-reject", entry: "hasLabel", expect: 1 },
+  { dir: "326-in-operator-bare-optional-field-reject", entry: "hasScopeKey", expect: 1 },
+  { dir: "327-replaceall-string-and-regex-equiv", entry: "normalizeGlob", expect: 0 },
+  { dir: "328-replaceall-dollar-pattern-reject", entry: "wrapMatches", expect: 1 },
+  { dir: "329-replaceall-nonglobal-regex-reject", entry: "collapseSpaces", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

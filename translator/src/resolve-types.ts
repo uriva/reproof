@@ -739,6 +739,8 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
   const namespaceReexports = new Map<string, string>();
   const starReexports: string[] = [];
 
+  const letDecls: { name: string; init: ts.Expression }[] = [];
+
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt)) {
       const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : "";
@@ -816,11 +818,14 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
       }
     } else if (ts.isVariableStatement(stmt)) {
       const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+      const isLet = (stmt.declarationList.flags & ts.NodeFlags.Let) !== 0;
       for (const decl of stmt.declarationList.declarations) {
         if (ts.isIdentifier(decl.name)) {
           varDecls.set(decl.name.text, decl);
           if (isConst && decl.initializer) {
             constInits.set(decl.name.text, decl.initializer);
+          } else if (isLet && decl.initializer) {
+            letDecls.push({ name: decl.name.text, init: decl.initializer });
           }
         }
       }
@@ -828,6 +833,83 @@ export function collectModuleTypes(sf: ts.SourceFile, dir: string): ModuleTypeEn
       const list = namespaces.get(stmt.name.text);
       if (list) list.push(stmt);
       else namespaces.set(stmt.name.text, [stmt]);
+    }
+  }
+
+  // Include unmodified top-level `let` declarations in `constInits` so `typeof arr[number]`
+  // and `keyof typeof tbl` resolve in `prefer-let` codebases when the binding is never reassigned/mutated.
+  if (letDecls.length > 0) {
+    const mutated = new Set<string>();
+    let hasEval = false;
+    const ASSIGN_OPS = new Set<ts.SyntaxKind>([
+      ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken, ts.SyntaxKind.MinusEqualsToken,
+      ts.SyntaxKind.AsteriskEqualsToken, ts.SyntaxKind.SlashEqualsToken, ts.SyntaxKind.PercentEqualsToken,
+      ts.SyntaxKind.AsteriskAsteriskEqualsToken, ts.SyntaxKind.LessThanLessThanEqualsToken,
+      ts.SyntaxKind.GreaterThanGreaterThanEqualsToken, ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
+      ts.SyntaxKind.AmpersandEqualsToken, ts.SyntaxKind.BarEqualsToken, ts.SyntaxKind.CaretEqualsToken,
+      ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken,
+    ]);
+    const MUT_METHODS = new Set([
+      "push", "pop", "splice", "shift", "unshift", "sort", "reverse", "fill", "copyWithin",
+      "set", "add", "delete", "clear",
+    ]);
+    const markTarget = (node: ts.Node): void => {
+      if (ts.isIdentifier(node)) mutated.add(node.text);
+      else if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) markTarget(node.expression);
+      else if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) markTarget(node.expression);
+      else if (ts.isArrayLiteralExpression(node)) {
+        for (const el of node.elements) {
+          if (ts.isSpreadElement(el)) markTarget(el.expression);
+          else if (ts.isBinaryExpression(el) && el.operatorToken.kind === ts.SyntaxKind.EqualsToken) markTarget(el.left);
+          else markTarget(el);
+        }
+      } else if (ts.isObjectLiteralExpression(node)) {
+        for (const p of node.properties) {
+          if (ts.isShorthandPropertyAssignment(p)) mutated.add(p.name.text);
+          else if (ts.isPropertyAssignment(p)) markTarget(ts.isBinaryExpression(p.initializer) && p.initializer.operatorToken.kind === ts.SyntaxKind.EqualsToken ? p.initializer.left : p.initializer);
+          else if (ts.isSpreadAssignment(p)) markTarget(p.expression);
+        }
+      }
+    };
+    const scanMut = (n: ts.Node): void => {
+      if (ts.isCallExpression(n)) {
+        if (ts.isIdentifier(n.expression) && n.expression.text === "eval") hasEval = true;
+        else if (ts.isPropertyAccessExpression(n.expression)) {
+          const prop = n.expression.name.text;
+          if (MUT_METHODS.has(prop)) markTarget(n.expression.expression);
+          else if (
+            ts.isIdentifier(n.expression.expression) &&
+            ((n.expression.expression.text === "Object" && (prop === "assign" || prop === "defineProperty" || prop === "defineProperties" || prop === "setPrototypeOf")) ||
+              (n.expression.expression.text === "Reflect" && (prop === "set" || prop === "deleteProperty" || prop === "defineProperty" || prop === "setPrototypeOf"))) &&
+            n.arguments.length >= 1
+          ) {
+            markTarget(n.arguments[0]!);
+          }
+        }
+      } else if (ts.isBinaryExpression(n) && ASSIGN_OPS.has(n.operatorToken.kind)) {
+        markTarget(n.left);
+      } else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) {
+        markTarget(n.operand);
+      } else if (ts.isDeleteExpression(n)) {
+        markTarget(n.expression);
+      } else if ((ts.isForInStatement(n) || ts.isForOfStatement(n)) && !ts.isVariableDeclarationList(n.initializer)) {
+        markTarget(n.initializer);
+      }
+      ts.forEachChild(n, scanMut);
+    };
+    scanMut(sf);
+    if (!hasEval) {
+      const seenLet = new Set<string>();
+      for (const { name, init } of letDecls) {
+        if (seenLet.has(name)) {
+          constInits.delete(name);
+          continue;
+        }
+        seenLet.add(name);
+        if (!mutated.has(name) && !constInits.has(name)) {
+          constInits.set(name, init);
+        }
+      }
     }
   }
 

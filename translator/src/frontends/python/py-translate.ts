@@ -1074,7 +1074,7 @@ function translateStmtBlock(
       } else if (exc?._type === "Name") {
         excName = String(exc.id);
       }
-      return `(Except.error (TsErr.errObj ${JSON.stringify(excName)} ${msgCode}) : ${leanTypeCode(retType)})`;
+      return `(Except.error (TsErr.errObj ${JSON.stringify(excName)} ${JSON.stringify(excName)} ${msgCode}) : ${leanTypeCode(retType)})`;
     }
 
     case "Assign": {
