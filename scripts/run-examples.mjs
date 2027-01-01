@@ -339,6 +339,16 @@ const cases = [
   { dir: "286-returntype-field-type-change-refute", entry: "readScale", expect: 2 },
   { dir: "287-returntype-unbound-generic-fn-reject", entry: "unwrapBox", expect: 1 },
   { dir: "288-returntype-unannotated-fn-reject", entry: "readField", expect: 1 },
+  { dir: "289-number-guard-option-narrow-equiv", entry: "normalizePageOffset", expect: 0 },
+  { dir: "290-const-table-bitwise-freeze-record-equiv", entry: "resolveTierBudget", expect: 0 },
+  { dir: "291-number-isinteger-option-equiv", entry: "boundedCount", expect: 0 },
+  { dir: "292-number-isfinite-delete-guard-refute", entry: "clampMetric", expect: 2 },
+  { dir: "293-number-issafeint-else-narrow-refute", entry: "classifySafeValue", expect: 2 },
+  { dir: "294-global-isfinite-reject", entry: "checkFinite", expect: 1 },
+  { dir: "295-number-call-unnarrowed-option-reject", entry: "coerceOptional", expect: 1 },
+  { dir: "296-const-table-div-float-reject", entry: "readHalf", expect: 1 },
+  { dir: "297-const-table-shadowed-object-reject", entry: "readFrozen", expect: 1 },
+  { dir: "298-const-table-exp-reject", entry: "readPower", expect: 1 },
 ];
 
 const distCli = join(repoRoot, "dist", "cli.js");

@@ -600,9 +600,16 @@ export function translateSource(
   const fnLikes = new Map<string, FnLike>();
   const globalDeclMap = new Map<string, GlobalDeclInfo>();
   const globalDeclOrder: string[] = [];
+  type ConstIntTree = number | ReadonlyMap<string, ConstIntTree>;
   const globals = new Map<
     string,
-    { type: LeanType; staticMap?: StaticMapInfo; staticRecord?: StaticRecordInfo; abstractParams?: ParamMeta[] }
+    {
+      type: LeanType;
+      staticMap?: StaticMapInfo;
+      staticRecord?: StaticRecordInfo;
+      abstractParams?: ParamMeta[];
+      constIntTree?: ConstIntTree;
+    }
   >();
   let inConstTableInit = false;
   const mapOpaqueRegExpToStateless = (t: LeanType): LeanType => {
@@ -925,14 +932,40 @@ export function translateSource(
       return Number.isInteger(v) && Number.isSafeInteger(v);
     }
     if (ts.isBigIntLiteral(cur)) return true;
-    if (ts.isPrefixUnaryExpression(cur) && (cur.operator === ts.SyntaxKind.MinusToken || cur.operator === ts.SyntaxKind.PlusToken)) {
+    if (
+      ts.isPrefixUnaryExpression(cur) &&
+      (cur.operator === ts.SyntaxKind.MinusToken ||
+        cur.operator === ts.SyntaxKind.PlusToken ||
+        cur.operator === ts.SyntaxKind.TildeToken)
+    ) {
       return isStaticFiniteIntExpr(cur.operand, mod, seen);
     }
-    if (ts.isPropertyAccessExpression(cur) && ts.isIdentifier(cur.expression) && !cur.questionDotToken) {
-      const eInfo = mod.enums.get(cur.expression.text);
-      if (eInfo?.kind === "int" && eInfo.members.has(cur.name.text)) return true;
-      const res = resolveIdentInMod(mod, cur.expression.text, cur.expression);
-      if (res?.kind === "enum" && res.info.kind === "int" && res.info.members.has(cur.name.text)) return true;
+    if (ts.isBinaryExpression(cur)) {
+      const op = cur.operatorToken.kind;
+      if (
+        op === ts.SyntaxKind.PlusToken ||
+        op === ts.SyntaxKind.MinusToken ||
+        op === ts.SyntaxKind.AsteriskToken ||
+        op === ts.SyntaxKind.AmpersandToken ||
+        op === ts.SyntaxKind.BarToken ||
+        op === ts.SyntaxKind.CaretToken ||
+        op === ts.SyntaxKind.LessThanLessThanToken ||
+        op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+        op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken
+      ) {
+        return isStaticFiniteIntExpr(cur.left, mod, seen) && isStaticFiniteIntExpr(cur.right, mod, seen);
+      }
+      return false;
+    }
+    if (ts.isPropertyAccessExpression(cur) && !cur.questionDotToken) {
+      if (ts.isIdentifier(cur.expression)) {
+        const eInfo = mod.enums.get(cur.expression.text);
+        if (eInfo?.kind === "int" && eInfo.members.has(cur.name.text)) return true;
+        const res = resolveIdentInMod(mod, cur.expression.text, cur.expression);
+        if (res?.kind === "enum" && res.info.kind === "int" && res.info.members.has(cur.name.text)) return true;
+      }
+      const tree = evalConstIntTree(cur, mod);
+      if (typeof tree === "number") return true;
     }
     if (ts.isIdentifier(cur)) {
       const key = `${mod.filePath}:${cur.text}`;
@@ -1512,6 +1545,24 @@ export function translateSource(
       tsName: pname,
       leanName: pname,
       type: funType(src, dst),
+    });
+    return pname;
+  };
+  const requireNumberIsFiniteParam = (): string => {
+    const pname = "tsNumberIsFinite";
+    currentAbstracts?.set(pname, {
+      tsName: pname,
+      leanName: pname,
+      type: funType("Int", "Bool"),
+    });
+    return pname;
+  };
+  const requireNumberIsIntegerParam = (): string => {
+    const pname = "tsNumberIsInteger";
+    currentAbstracts?.set(pname, {
+      tsName: pname,
+      leanName: pname,
+      type: funType("Int", "Bool"),
     });
     return pname;
   };
@@ -4041,7 +4092,30 @@ export function translateSource(
     return false;
   };
 
-  const isObjectCreateNull = (expr: ts.Expression): boolean => {
+  const isUnshadowedBuiltinInMod = (
+    mod: LoadedModule,
+    name: string,
+    env?: Map<string, LeanType>,
+    sctx?: StmtCtx,
+  ): boolean =>
+    !env?.has(name) &&
+    !sctx?.localJsMaps?.has(name) &&
+    !mod.imports.has(name) &&
+    !mod.namespaceImports.has(name) &&
+    !mod.fnLikes.has(name) &&
+    !mod.globalDecls.has(name) &&
+    !mod.enums.has(name) &&
+    !mod.typeEnv.classes.has(name) &&
+    !(mod === rootMod && skippedClasses.has(name)) &&
+    !mod.skippedDecls.has(name);
+
+  const isObjectCreateNull = (
+    expr: ts.Expression,
+    mod: LoadedModule = currentMod,
+    env?: Map<string, LeanType>,
+    sctx?: StmtCtx,
+  ): boolean => {
+    if (!isUnshadowedBuiltinInMod(mod, "Object", env, sctx)) return false;
     let e = expr;
     while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e)) e = e.expression;
     return (
@@ -4060,10 +4134,19 @@ export function translateSource(
    *  it has a null prototype. */
   const unwrapNullProtoLiteral = (
     expr: ts.Expression,
+    mod: LoadedModule = currentMod,
+    env?: Map<string, LeanType>,
+    sctx?: StmtCtx,
   ): { obj: ts.ObjectLiteralExpression; nullProto: boolean } | undefined => {
     let e = expr;
     for (;;) {
-      if (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAsExpression(e) || ts.isTypeAssertionExpression(e)) {
+      if (
+        ts.isParenthesizedExpression(e) ||
+        ts.isNonNullExpression(e) ||
+        ts.isAsExpression(e) ||
+        ts.isTypeAssertionExpression(e) ||
+        ts.isSatisfiesExpression(e)
+      ) {
         e = e.expression;
         continue;
       }
@@ -4073,7 +4156,8 @@ export function translateSource(
         ts.isIdentifier(e.expression.expression) &&
         e.expression.expression.text === "Object" &&
         e.expression.name.text === "freeze" &&
-        e.arguments.length === 1
+        e.arguments.length === 1 &&
+        isUnshadowedBuiltinInMod(mod, "Object", env, sctx)
       ) {
         e = e.arguments[0]!;
         continue;
@@ -4088,12 +4172,127 @@ export function translateSource(
       e.expression.expression.text === "Object" &&
       e.expression.name.text === "assign" &&
       e.arguments.length === 2 &&
-      isObjectCreateNull(e.arguments[0]!)
+      isUnshadowedBuiltinInMod(mod, "Object", env, sctx) &&
+      isObjectCreateNull(e.arguments[0]!, mod, env, sctx)
     ) {
-      const inner = unwrapNullProtoLiteral(e.arguments[1]!);
+      const inner = unwrapNullProtoLiteral(e.arguments[1]!, mod, env, sctx);
       if (inner) return { obj: inner.obj, nullProto: true };
     }
     return undefined;
+  };
+
+  /** Evaluate compile-time safe integer constants and nested const-record integer fields
+   *  for pure const-table initializers (never allows floats, `/`, `**`, or unsafe-int overflow). */
+  const evalConstIntTree = (expr: ts.Expression, mod: LoadedModule): ConstIntTree | undefined => {
+    let cur = expr;
+    for (;;) {
+      if (
+        ts.isParenthesizedExpression(cur) ||
+        ts.isAsExpression(cur) ||
+        ts.isTypeAssertionExpression(cur) ||
+        ts.isNonNullExpression(cur) ||
+        ts.isSatisfiesExpression(cur)
+      ) {
+        cur = cur.expression;
+        continue;
+      }
+      if (
+        ts.isCallExpression(cur) &&
+        ts.isPropertyAccessExpression(cur.expression) &&
+        ts.isIdentifier(cur.expression.expression) &&
+        cur.expression.expression.text === "Object" &&
+        cur.expression.name.text === "freeze" &&
+        cur.arguments.length === 1 &&
+        isUnshadowedBuiltinInMod(mod, "Object")
+      ) {
+        cur = cur.arguments[0]!;
+        continue;
+      }
+      break;
+    }
+    if (ts.isNumericLiteral(cur)) {
+      const v = Number(cur.text);
+      return Number.isInteger(v) && Number.isSafeInteger(v) ? v : undefined;
+    }
+    if (ts.isIdentifier(cur)) {
+      const res = resolveIdentInMod(mod, cur.text, cur);
+      if (res?.kind === "global") return globals.get(res.canon)?.constIntTree;
+      return undefined;
+    }
+    if (ts.isPropertyAccessExpression(cur) && !cur.questionDotToken) {
+      if (ts.isIdentifier(cur.expression)) {
+        const eInfo = mod.enums.get(cur.expression.text);
+        if (eInfo?.kind === "int") {
+          const v = eInfo.members.get(cur.name.text);
+          if (typeof v === "number" && Number.isSafeInteger(v)) return v;
+        }
+        const res = resolveIdentInMod(mod, cur.expression.text, cur.expression);
+        if (res?.kind === "enum" && res.info.kind === "int") {
+          const v = res.info.members.get(cur.name.text);
+          if (typeof v === "number" && Number.isSafeInteger(v)) return v;
+        }
+      }
+      const base = evalConstIntTree(cur.expression, mod);
+      if (base instanceof Map) return base.get(cur.name.text);
+      return undefined;
+    }
+    if (ts.isPrefixUnaryExpression(cur)) {
+      const inner = evalConstIntTree(cur.operand, mod);
+      if (typeof inner !== "number") return undefined;
+      if (cur.operator === ts.SyntaxKind.PlusToken) return inner;
+      if (cur.operator === ts.SyntaxKind.MinusToken) return Number.isSafeInteger(-inner) ? -inner : undefined;
+      if (cur.operator === ts.SyntaxKind.TildeToken) return ~inner;
+      return undefined;
+    }
+    if (ts.isBinaryExpression(cur)) {
+      const l = evalConstIntTree(cur.left, mod);
+      const r = evalConstIntTree(cur.right, mod);
+      if (typeof l !== "number" || typeof r !== "number") return undefined;
+      let v: number;
+      switch (cur.operatorToken.kind) {
+        case ts.SyntaxKind.PlusToken: v = l + r; break;
+        case ts.SyntaxKind.MinusToken: v = l - r; break;
+        case ts.SyntaxKind.AsteriskToken: v = l * r; break;
+        case ts.SyntaxKind.BarToken: v = l | r; break;
+        case ts.SyntaxKind.AmpersandToken: v = l & r; break;
+        case ts.SyntaxKind.CaretToken: v = l ^ r; break;
+        case ts.SyntaxKind.LessThanLessThanToken: v = l << r; break;
+        case ts.SyntaxKind.GreaterThanGreaterThanToken: v = l >> r; break;
+        case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken: v = l >>> r; break;
+        default: return undefined;
+      }
+      return Number.isSafeInteger(v) ? v : undefined;
+    }
+    const np = unwrapNullProtoLiteral(cur, mod);
+    const objLit = np ? np.obj : ts.isObjectLiteralExpression(cur) ? cur : undefined;
+    if (objLit) {
+      const out = new Map<string, ConstIntTree>();
+      for (const prop of objLit.properties) {
+        if (ts.isSpreadAssignment(prop)) {
+          const sp = evalConstIntTree(prop.expression, mod);
+          if (sp instanceof Map) {
+            for (const [k, val] of sp) out.set(k, val);
+          }
+        } else if (ts.isShorthandPropertyAssignment(prop)) {
+          const val = evalConstIntTree(prop.name, mod);
+          if (val !== undefined) out.set(prop.name.text, val);
+        } else if (ts.isPropertyAssignment(prop)) {
+          const k = ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name) || ts.isNumericLiteral(prop.name)
+            ? prop.name.text
+            : undefined;
+          if (k !== undefined) {
+            const val = evalConstIntTree(prop.initializer, mod);
+            if (val !== undefined) out.set(k, val);
+          }
+        }
+      }
+      return out.size > 0 ? out : undefined;
+    }
+    return undefined;
+  };
+  const evalConstIntExpr = (expr: ts.Expression, mod: LoadedModule): number | undefined => {
+    const t = evalConstIntTree(expr, mod);
+    return typeof t === "number" ? t : undefined;
   };
 
   // ---- call graph across linked modules: reject recursion, get callee-first order ----
@@ -6844,13 +7043,24 @@ export function translateSource(
     return buildBody();
   };
 
-  /** Detect `x` or `!x` on an immutable Option variable for sound truthiness narrowing.
-   *  Only the truthy branch narrows `x` to `innerType`; the falsy branch keeps `Option innerType`. */
+  type TruthyOptionGuardKind = "truthy" | "isSafeInteger" | "isFinite" | "isInteger";
+  interface TruthyOptionCheck {
+    varName: string;
+    negated: boolean;
+    innerType: LeanType;
+    guardKind: TruthyOptionGuardKind;
+    isCharCode?: boolean;
+  }
+
+  /** Detect `x` / `!x` on an immutable Option variable, or
+   *  `Number.isSafeInteger(x)` / `Number.isFinite(x)` / `Number.isInteger(x)` (and `!` negation)
+   *  on an immutable `Option Int` / `charcode` variable for sound truthy-only narrowing.
+   *  Only the truthy branch narrows `x` to `innerType`; the falsy branch NEVER narrows `x` to `none`. */
   const parseTruthyOptionCheck = (
     cond: ts.Expression,
     env: Map<string, LeanType>,
     mutVars: ReadonlySet<string>,
-  ): { varName: string; negated: boolean; innerType: LeanType } | undefined => {
+  ): TruthyOptionCheck | undefined => {
     let c = cond;
     while (ts.isParenthesizedExpression(c)) c = c.expression;
     let negated = false;
@@ -6859,14 +7069,60 @@ export function translateSource(
       c = c.operand;
       while (ts.isParenthesizedExpression(c)) c = c.expression;
     }
-    if (!ts.isIdentifier(c) || mutVars.has(c.text)) return undefined;
-    const t = env.get(c.text);
-    if (!t || !isOptionType(t)) return undefined;
-    return { varName: c.text, negated, innerType: t.elem };
+    if (ts.isIdentifier(c) && !mutVars.has(c.text)) {
+      const t = env.get(c.text);
+      if (t && isOptionType(t)) {
+        return { varName: c.text, negated, innerType: t.elem, guardKind: "truthy" };
+      }
+      return undefined;
+    }
+    if (
+      ts.isCallExpression(c) &&
+      c.arguments.length === 1 &&
+      ts.isPropertyAccessExpression(c.expression) &&
+      !c.expression.questionDotToken &&
+      ts.isIdentifier(c.expression.expression) &&
+      c.expression.expression.text === "Number" &&
+      isUnshadowedBuiltinInMod(currentMod, "Number", env)
+    ) {
+      const prop = c.expression.name.text;
+      if (prop !== "isSafeInteger" && prop !== "isFinite" && prop !== "isInteger") return undefined;
+      let arg = c.arguments[0]!;
+      while (ts.isParenthesizedExpression(arg)) arg = arg.expression;
+      if (!ts.isIdentifier(arg) || mutVars.has(arg.text)) return undefined;
+      const t = env.get(arg.text);
+      if (!t) return undefined;
+      if (isOptionType(t) && t.elem === "Int") {
+        return { varName: arg.text, negated, innerType: "Int", guardKind: prop };
+      }
+      if (isCharCodeType(t)) {
+        return { varName: arg.text, negated, innerType: "Int", guardKind: prop, isCharCode: true };
+      }
+    }
+    return undefined;
+  };
+
+  const emitOptionGuardInnerCond = (
+    check: Pick<TruthyOptionCheck, "guardKind" | "innerType" | "isCharCode">,
+    valVar: string,
+    valEnv: Map<string, LeanType>,
+    condNode: ts.Node,
+    context: string,
+  ): string => {
+    switch (check.guardKind) {
+      case "truthy":
+        return toJsBool(valVar, check.innerType, valEnv, condNode, context, false);
+      case "isSafeInteger":
+        return `(decide (-9007199254740991 ≤ ${valVar} ∧ ${valVar} ≤ 9007199254740991))`;
+      case "isFinite":
+        return `(${requireNumberIsFiniteParam()} ${valVar})`;
+      case "isInteger":
+        return check.isCharCode ? "true" : `(${requireNumberIsIntegerParam()} ${valVar})`;
+    }
   };
 
   const emitTruthyOptionBranch = (
-    check: { varName: string; innerType: LeanType },
+    check: TruthyOptionCheck,
     truthyCode: string,
     falsyCode: string,
     resultType: LeanType,
@@ -6875,7 +7131,7 @@ export function translateSource(
     context: string,
   ): TypedExpr => {
     const vLean = leanIdent(check.varName);
-    if (isAlwaysTruthyType(check.innerType)) {
+    if (check.guardKind === "truthy" && isAlwaysTruthyType(check.innerType)) {
       return {
         code: `(Option.elim ${vLean} ${falsyCode} (fun (${vLean} : ${leanTypeCode(check.innerType)}) => ${truthyCode}))`,
         type: resultType,
@@ -6884,10 +7140,171 @@ export function translateSource(
     const valVar = freshVar("optVal", env);
     const valEnv = new Map(env);
     valEnv.set(valVar, check.innerType);
-    const innerCond = toJsBool(valVar, check.innerType, valEnv, condNode, context, false);
+    const innerCond = emitOptionGuardInnerCond(check, valVar, valEnv, condNode, context);
     const falsyVar = freshVar("falsyBr", valEnv);
     return {
       code: `(let ${falsyVar} : ${leanTypeCode(resultType)} := ${falsyCode}; match ${vLean} with | none => ${falsyVar} | some ${valVar} => (if ${innerCond} then (let ${vLean} : ${leanTypeCode(check.innerType)} := ${valVar}; ${truthyCode}) else ${falsyVar}))`,
+      type: resultType,
+    };
+  };
+
+  const flattenLogicalChain = (
+    e: ts.Expression,
+    kind: ts.SyntaxKind.AmpersandAmpersandToken | ts.SyntaxKind.BarBarToken,
+  ): ts.Expression[] => {
+    let cur = e;
+    while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
+    if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === kind) {
+      return [...flattenLogicalChain(cur.left, kind), ...flattenLogicalChain(cur.right, kind)];
+    }
+    return [cur];
+  };
+
+  /** Sound truthy-only narrowing across `&&` / `||` condition chains containing
+   *  `Number.isSafeInteger(x)` / `Number.isFinite(x)` / `Number.isInteger(x)` (or Option truthiness).
+   *  - For `&&`: narrows `x` to `innerType` along subsequent conjuncts and into `then`, NEVER into `else`.
+   *  - For `||` with negated guard (`!Number.isSafeInteger(x) || rhs`): narrows `x` along subsequent
+   *    disjuncts and into `else`, NEVER into `then`. */
+  const tryEmitOptionGuardChainBranch = (
+    cond: ts.Expression,
+    env: Map<string, LeanType>,
+    sctx: StmtCtx,
+    at: ts.Node,
+    context: string,
+    transThen: (thenEnv: Map<string, LeanType>) => TypedExpr,
+    transElse: (elseEnv: Map<string, LeanType>, thenType: LeanType) => TypedExpr,
+    loopStateVars?: string[],
+  ): TypedExpr | undefined => {
+    let u = cond;
+    while (ts.isParenthesizedExpression(u)) u = u.expression;
+    if (!ts.isBinaryExpression(u)) return undefined;
+    const op = u.operatorToken.kind;
+    if (op !== ts.SyntaxKind.AmpersandAmpersandToken && op !== ts.SyntaxKind.BarBarToken) return undefined;
+    const isAnd = op === ts.SyntaxKind.AmpersandAmpersandToken;
+    const parts = flattenLogicalChain(u, op);
+    if (parts.length < 2) return undefined;
+
+    type ChainStep =
+      | { kind: "optGuard"; part: ts.Expression; check: TruthyOptionCheck }
+      | { kind: "nullCheck"; part: ts.Expression; varName: string; innerType: LeanType }
+      | { kind: "expr"; part: ts.Expression; typed: TypedExpr; stepEnv: Map<string, LeanType> };
+
+    // First scan to check if any part introduces a truthy-only option guard (or a multi-part null-check chain).
+    const scanEnv = new Map(env);
+    let hasNarrowingStep = false;
+    for (const part of parts) {
+      const tc = parseTruthyOptionCheck(part, scanEnv, sctx.mutVars);
+      if (tc && (isAnd ? !tc.negated : tc.negated)) {
+        if (tc.guardKind !== "truthy" || !isAlwaysTruthyType(tc.innerType) || parts.length >= 3) {
+          hasNarrowingStep = true;
+        }
+        scanEnv.set(tc.varName, tc.innerType);
+        continue;
+      }
+      const nc = parseNullCheck(part, scanEnv);
+      if (nc && (isAnd ? !nc.isNullCheck : nc.isNullCheck)) {
+        if (parts.length >= 3) hasNarrowingStep = true;
+        scanEnv.set(nc.varName, nc.innerType);
+      }
+    }
+    if (!hasNarrowingStep) return undefined;
+
+    const steps: ChainStep[] = [];
+    const curEnv = new Map(env);
+    let hasWorldCond = false;
+    let hasExceptCond = false;
+    for (const part of parts) {
+      const tc = parseTruthyOptionCheck(part, curEnv, sctx.mutVars);
+      if (tc && (isAnd ? !tc.negated : tc.negated)) {
+        steps.push({ kind: "optGuard", part, check: tc });
+        curEnv.set(tc.varName, tc.innerType);
+        continue;
+      }
+      const nc = parseNullCheck(part, curEnv);
+      if (nc && (isAnd ? !nc.isNullCheck : nc.isNullCheck)) {
+        steps.push({ kind: "nullCheck", part, varName: nc.varName, innerType: nc.innerType });
+        curEnv.set(nc.varName, nc.innerType);
+        continue;
+      }
+      const typed = transExpr(part, curEnv, "Bool", sctx);
+      if (isWorldValType(typed.type)) hasWorldCond = true;
+      if (isExceptType(typed.type)) hasExceptCond = true;
+      steps.push({ kind: "expr", part, typed, stepEnv: new Map(curEnv) });
+    }
+    if (hasWorldCond && hasExceptCond) {
+      return fail(cond, "mixing throwing and stateful world-threaded conditions in a narrowed logical chain is not supported");
+    }
+
+    const thenRaw = transThen(isAnd ? curEnv : new Map(env));
+    const elseRaw = transElse(isAnd ? new Map(env) : curEnv, thenRaw.type);
+    let thenAdj = thenRaw;
+    let elseAdj = elseRaw;
+    if (hasWorldCond && !loopStateVars) {
+      thenAdj = liftToWorldVal(thenAdj);
+      elseAdj = liftToWorldVal(elseAdj);
+    }
+    if (hasExceptCond) {
+      const liftEx = (e: TypedExpr): TypedExpr =>
+        isExceptType(e.type) ? e : { code: `(Except.ok ${e.code})`, type: exceptType(e.type) };
+      thenAdj = liftEx(thenAdj);
+      elseAdj = liftEx(elseAdj);
+    }
+    const [thenT, elseT] = unifyBranches(thenAdj, elseAdj, at, context);
+    const resultType = thenT.type;
+    const narrowedCode = isAnd ? thenT.code : elseT.code;
+    const shortCode = isAnd ? elseT.code : thenT.code;
+
+    const shortRef = hasWorldCond ? freshVar("shortBrFn", env) : freshVar("shortBr", env);
+    const emitShort = (): string => (hasWorldCond ? `(${shortRef} ${WORLD_VAR})` : shortRef);
+
+    let body = narrowedCode;
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const st = steps[i]!;
+      if (st.kind === "optGuard") {
+        const vLean = leanIdent(st.check.varName);
+        const valVar = freshVar("optVal", env);
+        const valEnv = new Map(env);
+        valEnv.set(valVar, st.check.innerType);
+        const innerCond = emitOptionGuardInnerCond(st.check, valVar, valEnv, st.part, context);
+        body = `(match ${vLean} with | none => ${emitShort()} | some ${valVar} => (if ${innerCond} then (let ${vLean} : ${leanTypeCode(st.check.innerType)} := ${valVar}; ${body}) else ${emitShort()}))`;
+      } else if (st.kind === "nullCheck") {
+        const vLean = leanIdent(st.varName);
+        body = `(Option.elim ${vLean} ${emitShort()} (fun (${vLean} : ${leanTypeCode(st.innerType)}) => ${body}))`;
+      } else {
+        const wrapBool = (c: string, t: LeanType): string =>
+          t === "Bool" ? c : toJsBool(c, t, st.stepEnv, st.part, context, false);
+        if (isWorldValType(st.typed.type)) {
+          const pVar = freshVar("wRes", st.stepEnv);
+          const bv = freshVar("wVal", st.stepEnv);
+          const condBool = wrapBool(bv, st.typed.type.snd);
+          const stepIf = isAnd
+            ? `(if ${condBool} then ${body} else ${emitShort()})`
+            : `(if ${condBool} then ${emitShort()} else ${body})`;
+          body = `(let ${pVar} : ${leanTypeCode(st.typed.type)} := ${st.typed.code}; let ${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)} := ${pVar}.1; let ${bv} : ${leanTypeCode(st.typed.type.snd)} := ${pVar}.2; ${stepIf})`;
+        } else if (isExceptType(st.typed.type)) {
+          const ev = freshVar("exCond", st.stepEnv);
+          const errV = freshVar("exErr", st.stepEnv);
+          const condBool = wrapBool(ev, st.typed.type.elem);
+          const stepIf = isAnd
+            ? `(if ${condBool} then ${body} else ${emitShort()})`
+            : `(if ${condBool} then ${emitShort()} else ${body})`;
+          body = `(match ${st.typed.code} with | Except.error ${errV} => Except.error ${errV} | Except.ok ${ev} => ${stepIf})`;
+        } else {
+          const condBool = wrapBool(st.typed.code, st.typed.type);
+          body = isAnd
+            ? `(if ${condBool} then ${body} else ${emitShort()})`
+            : `(if ${condBool} then ${emitShort()} else ${body})`;
+        }
+      }
+    }
+    if (hasWorldCond) {
+      return {
+        code: `(let ${shortRef} : ${leanTypeCode(WORLD_TYPE)} → ${leanTypeCode(resultType)} := fun (${WORLD_VAR} : ${leanTypeCode(WORLD_TYPE)}) => ${shortCode}; ${body})`,
+        type: resultType,
+      };
+    }
+    return {
+      code: `(let ${shortRef} : ${leanTypeCode(resultType)} := ${shortCode}; ${body})`,
       type: resultType,
     };
   };
@@ -7280,16 +7697,7 @@ export function translateSource(
   };
 
   const isUnshadowedBuiltinCtor = (ctorName: string, env: Map<string, LeanType>, sctx?: StmtCtx): boolean =>
-    !env.has(ctorName) &&
-    !sctx?.localJsMaps?.has(ctorName) &&
-    !currentMod.imports.has(ctorName) &&
-    !currentMod.namespaceImports.has(ctorName) &&
-    !currentMod.fnLikes.has(ctorName) &&
-    !currentMod.globalDecls.has(ctorName) &&
-    !currentMod.enums.has(ctorName) &&
-    !currentMod.typeEnv.classes.has(ctorName) &&
-    !(currentMod === rootMod && skippedClasses.has(ctorName)) &&
-    !currentMod.skippedDecls.has(ctorName);
+    isUnshadowedBuiltinInMod(currentMod, ctorName, env, sctx);
 
   const parseNewMapExpr = (
     newExpr: ts.NewExpression,
@@ -7783,6 +8191,14 @@ export function translateSource(
             return fail(expr, `unary '+' needs an Int, String, or Option String operand (got ${leanTypeCode(opType)})`);
           case ts.SyntaxKind.ExclamationToken:
             return { code: toJsBool(opCode, opType, env, expr, "'!'", true), type: "Bool" };
+          case ts.SyntaxKind.TildeToken: {
+            if (opType !== "Int") fail(expr, `bitwise '~' needs an Int operand (got ${leanTypeCode(opType)})`);
+            if (inConstTableInit) {
+              const v = evalConstIntExpr(expr, currentMod);
+              if (v !== undefined) return { code: v < 0 ? `(${v})` : `${v}`, type: "Int" };
+            }
+            return fail(expr, "bitwise '~' is only supported on compile-time safe integer constants in const tables");
+          }
           default:
             return fail(expr, `unsupported prefix operator '${ts.SyntaxKind[expr.operator]}'`);
         }
@@ -7929,6 +8345,17 @@ export function translateSource(
           };
         }
       }
+      // Sound truthy-only narrowing across `&&` / `||` chains (e.g. `Number.isSafeInteger(x) && x >= 0 ? ... : ...`)
+      const chainTernary = tryEmitOptionGuardChainBranch(
+        expr.condition,
+        env,
+        sctx,
+        expr,
+        "ternary condition",
+        (thenEnv) => transExpr(expr.whenTrue, thenEnv, expected, sctx),
+        (elseEnv, thenType) => transExpr(expr.whenFalse, elseEnv, inferTernaryElseExpected(thenType, expr.whenFalse), sctx),
+      );
+      if (chainTernary) return chainTernary;
       // Sound truthiness narrowing: `x ? then : else` / `!x ? then : else` for Option x
       const truthyCheck = parseTruthyOptionCheck(expr.condition, env, sctx.mutVars);
       if (truthyCheck) {
@@ -8092,7 +8519,7 @@ export function translateSource(
           return fail(expr, `Math.${prop}() is not supported in the Int subset`);
         }
 
-        if (ts.isIdentifier(objNode) && objNode.text === "Number" && !env.has("Number") && prop === "isNaN") {
+        if (ts.isIdentifier(objNode) && objNode.text === "Number" && isUnshadowedBuiltinInMod(currentMod, "Number", env, sctx) && prop === "isNaN") {
           if (expr.arguments.length !== 1) fail(expr, "Number.isNaN requires exactly 1 argument");
           const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
           return bindExcept(arg, env, (c, t) => {
@@ -8102,33 +8529,82 @@ export function translateSource(
           });
         }
 
-        if (ts.isIdentifier(objNode) && objNode.text === "Number" && !env.has("Number") && prop === "isInteger") {
+        if (ts.isIdentifier(objNode) && objNode.text === "Number" && isUnshadowedBuiltinInMod(currentMod, "Number", env, sctx) && prop === "isInteger") {
           if (expr.arguments.length !== 1) fail(expr, "Number.isInteger requires exactly 1 argument");
           const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
           return bindExcept(arg, env, (c, t) => {
             if (isCharCodeType(t)) return { code: `(${c}.isSome)`, type: "Bool" };
-            if (t === "Int") return { code: "true", type: "Bool" };
+            if (t === "Int") {
+              const fn = requireNumberIsIntegerParam();
+              return { code: `(${fn} ${c})`, type: "Bool" };
+            }
+            if (isOptionType(t) && t.elem === "Int") {
+              const fn = requireNumberIsIntegerParam();
+              const v = freshVar("intVal", env);
+              return { code: `(match ${c} with | none => false | some ${v} => ${fn} ${v})`, type: "Bool" };
+            }
             return fail(
               expr.arguments[0]!,
-              `Number.isInteger argument must be a number in the Int subset (got ${leanTypeCode(t)})`,
+              `Number.isInteger argument must be a number or nullable number (got ${leanTypeCode(t)})`,
             );
           });
         }
 
-        if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "freeze") {
+        if (ts.isIdentifier(objNode) && objNode.text === "Number" && isUnshadowedBuiltinInMod(currentMod, "Number", env, sctx) && prop === "isSafeInteger") {
+          if (expr.arguments.length !== 1) fail(expr, "Number.isSafeInteger requires exactly 1 argument");
+          const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
+          return bindExcept(arg, env, (c, t) => {
+            if (t === "Int") {
+              return { code: `(decide (-9007199254740991 ≤ ${c} ∧ ${c} ≤ 9007199254740991))`, type: "Bool" };
+            }
+            if (isCharCodeType(t) || (isOptionType(t) && t.elem === "Int")) {
+              const v = freshVar("siVal", env);
+              return {
+                code: `(match ${c} with | none => false | some ${v} => decide (-9007199254740991 ≤ ${v} ∧ ${v} ≤ 9007199254740991))`,
+                type: "Bool",
+              };
+            }
+            return fail(
+              expr.arguments[0]!,
+              `Number.isSafeInteger argument must be a number or nullable number (got ${leanTypeCode(t)})`,
+            );
+          });
+        }
+
+        if (ts.isIdentifier(objNode) && objNode.text === "Number" && isUnshadowedBuiltinInMod(currentMod, "Number", env, sctx) && prop === "isFinite") {
+          if (expr.arguments.length !== 1) fail(expr, "Number.isFinite requires exactly 1 argument");
+          const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
+          return bindExcept(arg, env, (c, t) => {
+            if (t === "Int") {
+              const fn = requireNumberIsFiniteParam();
+              return { code: `(${fn} ${c})`, type: "Bool" };
+            }
+            if (isCharCodeType(t) || (isOptionType(t) && t.elem === "Int")) {
+              const fn = requireNumberIsFiniteParam();
+              const v = freshVar("finVal", env);
+              return { code: `(match ${c} with | none => false | some ${v} => ${fn} ${v})`, type: "Bool" };
+            }
+            return fail(
+              expr.arguments[0]!,
+              `Number.isFinite argument must be a number or nullable number (got ${leanTypeCode(t)})`,
+            );
+          });
+        }
+
+        if (ts.isIdentifier(objNode) && objNode.text === "Object" && isUnshadowedBuiltinInMod(currentMod, "Object", env, sctx) && prop === "freeze") {
           if (expr.arguments.length !== 1) fail(expr, "Object.freeze requires exactly 1 argument");
           return transExpr(expr.arguments[0]!, env, expected, sctx);
         }
 
-        if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "assign") {
-          const np = unwrapNullProtoLiteral(expr);
+        if (ts.isIdentifier(objNode) && objNode.text === "Object" && isUnshadowedBuiltinInMod(currentMod, "Object", env, sctx) && prop === "assign") {
+          const np = unwrapNullProtoLiteral(expr, currentMod, env, sctx);
           if (np && np.nullProto) {
             return transObjectLiteral(np.obj, env, expected, sctx, true);
           }
         }
 
-        if (ts.isIdentifier(objNode) && objNode.text === "Object" && !env.has("Object") && prop === "create") {
-          if (isObjectCreateNull(expr) && expected && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int")) {
+        if (ts.isIdentifier(objNode) && objNode.text === "Object" && isUnshadowedBuiltinInMod(currentMod, "Object", env, sctx) && prop === "create") {
+          if (isObjectCreateNull(expr, currentMod, env, sctx) && expected && isFunType(expected) && (expected.dom === "String" || expected.dom === "Int")) {
             const dflt = isOptionType(expected.cod) ? "none" : defaultCode(expected.cod);
             if (dflt === undefined) fail(expr, `Object.create(null) map values of type ${leanTypeCode(expected.cod)} are not supported`);
             return {
@@ -9350,11 +9826,7 @@ export function translateSource(
 
       const calleeName = ts.isIdentifier(expr.expression) ? expr.expression.text : undefined;
       const isBuiltinUnshadowed = (bName: string): boolean =>
-        calleeName === bName &&
-        !env.has(bName) &&
-        !currentMod.fnLikes.has(bName) &&
-        !currentMod.globalDecls.has(bName) &&
-        !currentMod.imports.has(bName);
+        calleeName === bName && isUnshadowedBuiltinInMod(currentMod, bName, env, sctx);
       // Built-in algebraic Promise guard on TsAsync values when not shadowed.
       if (isBuiltinUnshadowed("isPromise")) {
         if (expr.arguments.length !== 1) fail(expr, "isPromise() takes exactly 1 argument");
@@ -9368,6 +9840,19 @@ export function translateSource(
         return bindExcept(arg, env, (c, t) => {
           if (t !== "Int") fail(expr.arguments[0]!, `BigInt() expects a number/bigint argument (got ${leanTypeCode(t)})`);
           return { code: c, type: "Int" };
+        });
+      }
+      if (isBuiltinUnshadowed("Number")) {
+        if (expr.arguments.length === 0) return { code: "(0 : Int)", type: "Int" };
+        if (expr.arguments.length !== 1) fail(expr, "Number() takes at most 1 argument");
+        const arg = transExpr(expr.arguments[0]!, env, undefined, sctx);
+        return bindExcept(arg, env, (c, t) => {
+          if (t === "Int") return { code: c, type: "Int" };
+          if (t === "Bool") return { code: `(if ${c} then (1 : Int) else (0 : Int))`, type: "Int" };
+          return fail(
+            expr.arguments[0]!,
+            `Number() is only supported on number or boolean (got ${leanTypeCode(t)}; un-narrowed Option, string, unknown, and object coercions are rejected for soundness)`,
+          );
         });
       }
       if (isBuiltinUnshadowed("String")) {
@@ -10761,15 +11246,24 @@ export function translateSource(
       (p) =>
         (ts.isPropertyAssignment(p) &&
           (ts.isNumericLiteral(p.name) || ts.isStringLiteral(p.name) || (expectFunMap && ts.isIdentifier(p.name)))) ||
-        (expectFunMap && ts.isShorthandPropertyAssignment(p)),
+        (expectFunMap && ts.isShorthandPropertyAssignment(p)) ||
+        (expectFunMap && ts.isSpreadAssignment(p)),
     );
     if ((expectFunMap || allNumericOrStringKeys) && !(recExpected && isRecordType(recExpected))) {
-      if (!allNumericOrStringKeys) return fail(expr, "Record/lookup object literal only supports literal, identifier, or shorthand property assignments");
+      if (!allNumericOrStringKeys) return fail(expr, "Record/lookup object literal only supports literal, identifier, shorthand, or static-map spread assignments");
       let keyType: "Int" | "String" | undefined = expectFunMap ? (funMapExpected!.dom as "Int" | "String") : undefined;
       const valExp = expectFunMap ? (isOptionType(funMapExpected!.cod) ? funMapExpected!.cod.elem : funMapExpected!.cod) : undefined;
       const boxToUnknown = Boolean(valExp && isOpaqueType(valExp) && valExp.name === "unknown");
-      const rawEntries: { keyCode: string; rawKey: string; prop: ts.Node; valExpr: TypedExpr }[] = [];
+      type MapStep =
+        | { kind: "prop"; keyCode: string; rawKey: string; prop: ts.Node; valExpr: TypedExpr; isProtoFreeStringLit: boolean }
+        | { kind: "spread"; prop: ts.SpreadAssignment; spExpr: TypedExpr };
+      const mapSteps: MapStep[] = [];
       for (const prop of expr.properties) {
+        if (ts.isSpreadAssignment(prop)) {
+          const spExpr = transExpr(prop.expression, env, undefined, sctx);
+          mapSteps.push({ kind: "spread", prop, spExpr });
+          continue;
+        }
         let keyCode: string;
         let rawKey: string;
         let kt: "Int" | "String";
@@ -10808,38 +11302,79 @@ export function translateSource(
         if (keyType === undefined) keyType = kt;
         else if (keyType !== kt) return fail(prop, "object keys must match the expected key type (all numeric or all strings)");
         const v = transExpr(initNode, env, boxToUnknown ? undefined : valExp, sctx);
-        rawEntries.push({ keyCode, rawKey, prop, valExpr: v });
+        const isProtoFreeStringLit =
+          ts.isPropertyAssignment(prop) &&
+          ts.isStringLiteral(prop.initializer) &&
+          !OBJECT_PROTO_KEYS.has(prop.initializer.text);
+        mapSteps.push({ kind: "prop", keyCode, rawKey, prop, valExpr: v, isProtoFreeStringLit });
       }
       return bindExceptList(
-        rawEntries.map((e) => e.valExpr),
+        mapSteps.map((s) => (s.kind === "prop" ? s.valExpr : s.spExpr)),
         env,
         (codes, types) => {
-          const entries: { keyCode: string; rawKey: string; valCode: string }[] = [];
+          const rawEntries: { keyCode: string; rawKey: string; valCode: string }[] = [];
           let valType: LeanType | undefined = boxToUnknown ? opaqueType("unknown") : undefined;
-          for (let i = 0; i < rawEntries.length; i++) {
-            const re = rawEntries[i]!;
-            const c = codes[i]!;
-            const t = types[i]!;
+          let allValuesProtoFree = true;
+          const pushValueEntry = (keyCode: string, rawKey: string, c: string, t: LeanType, node: ts.Node, protoFreeVal: boolean): void => {
+            if (!protoFreeVal) allValuesProtoFree = false;
             if (boxToUnknown) {
               if (isOpaqueType(t) && t.name === "unknown") {
-                entries.push({ keyCode: re.keyCode, rawKey: re.rawKey, valCode: c });
+                rawEntries.push({ keyCode, rawKey, valCode: c });
               } else {
                 if (!canBoxToUnknown(t)) {
-                  return fail(
-                    re.prop,
+                  fail(
+                    node,
                     `cannot box value of type ${leanTypeCode(t)} into Record<string, unknown> (nullable Option, TsErr, Except, TsWorld, TsAsync, and any values are rejected for soundness)`,
                   );
                 }
                 const boxFn = requireBoxUnknownParam(t);
-                entries.push({ keyCode: re.keyCode, rawKey: re.rawKey, valCode: `(${boxFn} ${c})` });
+                rawEntries.push({ keyCode, rawKey, valCode: `(${boxFn} ${c})` });
               }
             } else {
               if (valType === undefined) valType = t;
-              else if (!sameLeanType(valType, t)) return fail(re.prop, "finite-map object literal values must all have the same type");
-              entries.push({ keyCode: re.keyCode, rawKey: re.rawKey, valCode: c });
+              else if (!sameLeanType(valType, t)) fail(node, "finite-map object literal values must all have the same type");
+              rawEntries.push({ keyCode, rawKey, valCode: c });
+            }
+          };
+          for (let i = 0; i < mapSteps.length; i++) {
+            const st = mapSteps[i]!;
+            const c = codes[i]!;
+            const t = types[i]!;
+            if (st.kind === "prop") {
+              pushValueEntry(st.keyCode, st.rawKey, c, t, st.prop, st.isProtoFreeStringLit);
+            } else {
+              const sm = st.spExpr.staticMap;
+              if (sm && sm.entries && sm.valType) {
+                if (keyType === undefined) keyType = sm.keyType;
+                else if (keyType !== sm.keyType) {
+                  return fail(st.prop, "spread Record key type must match target Record key type");
+                }
+                for (const ent of sm.entries) {
+                  const rawK = sm.keyType === "String" ? JSON.parse(ent.keyCode) as string : ent.keyCode;
+                  pushValueEntry(ent.keyCode, rawK, ent.valCode, sm.valType, st.prop, Boolean(sm.allValuesProtoFree));
+                }
+              } else if (isRecordType(t) && !isOpenRecordType(t) && (keyType === undefined || keyType === "String")) {
+                keyType = "String";
+                const len = t.fields.length;
+                for (let j = 0; j < len; j++) {
+                  const f = t.fields[j]!;
+                  pushValueEntry(JSON.stringify(f.name), f.name, tupleProj(c, j, len), f.type, st.prop, false);
+                }
+              } else {
+                return fail(st.prop, `Record/lookup object spread requires a static Record/map or closed record value (got ${leanTypeCode(t)})`);
+              }
             }
           }
-          const vt = valType!;
+          // Deduplicate keys with JS last-write-wins semantics while preserving first-seen key order.
+          const dedupOrder: string[] = [];
+          const dedupByKey = new Map<string, { keyCode: string; rawKey: string; valCode: string }>();
+          for (const ent of rawEntries) {
+            if (!dedupByKey.has(ent.rawKey)) dedupOrder.push(ent.rawKey);
+            dedupByKey.set(ent.rawKey, ent);
+          }
+          const entries = dedupOrder.map((k) => dedupByKey.get(k)!);
+          const vt = valType ?? (expectFunMap ? (isOptionType(funMapExpected!.cod) ? funMapExpected!.cod.elem : funMapExpected!.cod) : undefined);
+          if (!vt || !keyType) return fail(expr, "empty spread Record/lookup object literal has unknown value type");
           const wrapOption = expectFunMap && isOptionType(funMapExpected!.cod);
           const dflt = wrapOption ? "none" : defaultCode(vt);
           if (dflt === undefined) return fail(expr, `object literal values of type ${leanTypeCode(vt)} are not supported (no out-of-bounds default)`);
@@ -10850,35 +11385,19 @@ export function translateSource(
             code = `(if (decide (${kvName} = ${entries[i]!.keyCode})) then ${vCode} else ${code})`;
           }
           const codType = wrapOption ? optionType(vt) : vt;
-          const seenKeys = new Set<string>();
-          const keyCodes: string[] = [];
-          const rawKeys = new Set<string>();
-          for (const e of entries) {
-            if (!seenKeys.has(e.keyCode)) {
-              seenKeys.add(e.keyCode);
-              keyCodes.push(e.keyCode);
-            }
-            rawKeys.add(e.rawKey);
-          }
-          const allValuesProtoFree =
-            vt === "String" &&
-            expr.properties.every(
-              (p) =>
-                ts.isPropertyAssignment(p) &&
-                ts.isStringLiteral(p.initializer) &&
-                !OBJECT_PROTO_KEYS.has(p.initializer.text),
-            );
+          const keyCodes = entries.map((e) => e.keyCode);
+          const rawKeys = new Set(entries.map((e) => e.rawKey));
           return {
             code: `(fun (${kvName} : ${keyType}) => ${code})`,
-            type: funType(keyType!, codType),
+            type: funType(keyType, codType),
             staticMap: {
-              keyType: keyType!,
+              keyType,
               keyCodes,
               rawKeys,
               nullProto,
               entries: entries.map((e) => ({ keyCode: e.keyCode, valCode: e.valCode })),
               valType: vt,
-              allValuesProtoFree,
+              allValuesProtoFree: vt === "String" && allValuesProtoFree,
             },
           };
         },
@@ -11266,15 +11785,74 @@ export function translateSource(
 
     // Short-circuit null and typeof-union narrowing: `x !== null && rhs` / `typeof x === "string" || rhs`
     // Flatten left-associative `&&` / `||` chains so `(typeof x === "string" || a) || b` narrows `x` in BOTH `a` and `b`.
-    const flattenLogicalChain = (e: ts.Expression, kind: ts.SyntaxKind): ts.Expression[] => {
-      let cur = e;
-      while (ts.isParenthesizedExpression(cur)) cur = cur.expression;
-      if (ts.isBinaryExpression(cur) && cur.operatorToken.kind === kind) {
-        return [...flattenLogicalChain(cur.left, kind), ...flattenLogicalChain(cur.right, kind)];
+    const buildLogicalChain = (
+      parts: ts.Expression[],
+      kind: ts.SyntaxKind.AmpersandAmpersandToken | ts.SyntaxKind.BarBarToken,
+      armEnv: Map<string, LeanType>,
+    ): TypedExpr => {
+      if (parts.length >= 2) {
+        const isAnd = kind === ts.SyntaxKind.AmpersandAmpersandToken;
+        const nc = parseNullCheck(parts[0]!, armEnv);
+        if (nc && (isAnd ? !nc.isNullCheck : nc.isNullCheck)) {
+          const vLean = leanIdent(nc.varName);
+          const narrowEnv = new Map(armEnv);
+          narrowEnv.set(nc.varName, nc.innerType);
+          const rhs = buildLogicalChain(parts.slice(1), kind, narrowEnv);
+          const shortBool = isAnd ? "false" : "true";
+          const wrapShort = (shortVal: string): string =>
+            `(Option.elim ${vLean} ${shortVal} (fun (${vLean} : ${leanTypeCode(nc.innerType)}) => ${rhs.code}))`;
+          if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+            return { code: wrapShort(`(Except.ok ${shortBool})`), type: exceptType("Bool") };
+          }
+          if (isWorldValType(rhs.type)) {
+            if (rhs.type.snd === "Bool") {
+              return { code: wrapShort(`(${WORLD_VAR}, ${shortBool})`), type: worldValType("Bool") };
+            }
+            if (isAnd && isOptionType(rhs.type.snd) && rhs.type.snd.elem === "Bool") {
+              return { code: wrapShort(`(${WORLD_VAR}, some false)`), type: worldValType(rhs.type.snd) };
+            }
+          }
+          if (isAnd && isOptionType(rhs.type) && rhs.type.elem === "Bool") {
+            return { code: wrapShort(`(some false)`), type: rhs.type };
+          }
+          if (rhs.type !== "Bool") {
+            return fail(parts[1]!, `'${isAnd ? "&&" : "||"}' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+          }
+          return { code: wrapShort(shortBool), type: "Bool" };
+        }
+        const tc = parseTruthyOptionCheck(parts[0]!, armEnv, sctx.mutVars);
+        if (tc && (isAnd ? !tc.negated : tc.negated) && tc.guardKind !== "truthy") {
+          const vLean = leanIdent(tc.varName);
+          const valVar = freshVar("optVal", armEnv);
+          const valEnv = new Map(armEnv);
+          valEnv.set(valVar, tc.innerType);
+          const innerCond = emitOptionGuardInnerCond(tc, valVar, valEnv, parts[0]!, isAnd ? "'&&'" : "'||'");
+          const narrowEnv = new Map(armEnv);
+          narrowEnv.set(tc.varName, tc.innerType);
+          const rhs = buildLogicalChain(parts.slice(1), kind, narrowEnv);
+          const shortBool = isAnd ? "false" : "true";
+          const wrapShort = (shortVal: string): string =>
+            `(match ${vLean} with | none => ${shortVal} | some ${valVar} => (if ${innerCond} then (let ${vLean} : ${leanTypeCode(tc.innerType)} := ${valVar}; ${rhs.code}) else ${shortVal}))`;
+          if (isExceptType(rhs.type) && rhs.type.elem === "Bool") {
+            return { code: wrapShort(`(Except.ok ${shortBool})`), type: exceptType("Bool") };
+          }
+          if (isWorldValType(rhs.type)) {
+            if (rhs.type.snd === "Bool") {
+              return { code: wrapShort(`(${WORLD_VAR}, ${shortBool})`), type: worldValType("Bool") };
+            }
+            if (isAnd && isOptionType(rhs.type.snd) && rhs.type.snd.elem === "Bool") {
+              return { code: wrapShort(`(${WORLD_VAR}, some false)`), type: worldValType(rhs.type.snd) };
+            }
+          }
+          if (isAnd && isOptionType(rhs.type) && rhs.type.elem === "Bool") {
+            return { code: wrapShort(`(some false)`), type: rhs.type };
+          }
+          if (rhs.type !== "Bool") {
+            return fail(parts[1]!, `'${isAnd ? "&&" : "||"}' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
+          }
+          return { code: wrapShort(shortBool), type: "Bool" };
+        }
       }
-      return [cur];
-    };
-    const buildLogicalChain = (parts: ts.Expression[], kind: ts.SyntaxKind.AmpersandAmpersandToken | ts.SyntaxKind.BarBarToken, armEnv: Map<string, LeanType>): TypedExpr => {
       let cur = transExpr(parts[0]!, armEnv, "Bool", sctx);
       for (let i = 1; i < parts.length; i++) {
         const next = transExpr(parts[i]!, armEnv, "Bool", sctx);
@@ -11397,6 +11975,16 @@ export function translateSource(
         if (rhs.type !== "Bool") fail(expr.right, `'&&' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
         return { code: `(Option.elim ${pnc.targetCode} false (fun (${bVar} : ${leanTypeCode(pnc.innerType)}) => ${rhs.code}))`, type: "Bool" };
       }
+      if (parts.length >= 2) {
+        const tc = parseTruthyOptionCheck(parts[0]!, env, sctx.mutVars);
+        if (tc && !tc.negated && tc.guardKind !== "truthy") {
+          return buildLogicalChain(parts, ts.SyntaxKind.AmpersandAmpersandToken, env);
+        }
+        const nc0 = parts.length >= 3 ? parseNullCheck(parts[0]!, env) : undefined;
+        if (nc0 && !nc0.isNullCheck) {
+          return buildLogicalChain(parts, ts.SyntaxKind.AmpersandAmpersandToken, env);
+        }
+      }
     }
     if (op === ts.SyntaxKind.BarBarToken) {
       const parts = flattenLogicalChain(expr, ts.SyntaxKind.BarBarToken);
@@ -11435,6 +12023,12 @@ export function translateSource(
         }
         if (rhs.type !== "Bool") fail(expr.right, `'||' needs Bool operands (got Bool and ${leanTypeCode(rhs.type)})`);
         return { code: `(Option.elim ${pnc.targetCode} true (fun (${bVar} : ${leanTypeCode(pnc.innerType)}) => ${rhs.code}))`, type: "Bool" };
+      }
+      if (parts.length >= 2) {
+        const tc = parseTruthyOptionCheck(parts[0]!, env, sctx.mutVars);
+        if (tc && tc.negated && tc.guardKind !== "truthy") {
+          return buildLogicalChain(parts, ts.SyntaxKind.BarBarToken, env);
+        }
       }
     }
 
@@ -11646,9 +12240,55 @@ export function translateSource(
             if (lRaw.nullOnly && !lUndef) return { code: `((Option.getD ${l.code} "null") ++ ${r.code})`, type: "String" };
             if (lUndef && !lRaw.nullOnly) return { code: `((Option.getD ${l.code} "undefined") ++ ${r.code})`, type: "String" };
           }
-          needInt("'+'"); return { code: `(${l.code} + ${r.code})`, type: "Int" };
-        case ts.SyntaxKind.MinusToken: needInt("'-'"); return { code: `(${l.code} - ${r.code})`, type: "Int" };
-        case ts.SyntaxKind.AsteriskToken: needInt("'*'"); return { code: `(${l.code} * ${r.code})`, type: "Int" };
+          needInt("'+'");
+          if (inConstTableInit) {
+            const lv = evalConstIntExpr(expr.left, currentMod);
+            const rv = evalConstIntExpr(expr.right, currentMod);
+            if (lv !== undefined && rv !== undefined) {
+              const v = evalConstIntExpr(expr, currentMod);
+              if (v === undefined) return fail(expr, "constant integer expression overflows JS safe integer range");
+              return { code: v < 0 ? `(${v})` : `${v}`, type: "Int" };
+            }
+          }
+          return { code: `(${l.code} + ${r.code})`, type: "Int" };
+        case ts.SyntaxKind.MinusToken:
+          needInt("'-'");
+          if (inConstTableInit) {
+            const lv = evalConstIntExpr(expr.left, currentMod);
+            const rv = evalConstIntExpr(expr.right, currentMod);
+            if (lv !== undefined && rv !== undefined) {
+              const v = evalConstIntExpr(expr, currentMod);
+              if (v === undefined) return fail(expr, "constant integer expression overflows JS safe integer range");
+              return { code: v < 0 ? `(${v})` : `${v}`, type: "Int" };
+            }
+          }
+          return { code: `(${l.code} - ${r.code})`, type: "Int" };
+        case ts.SyntaxKind.AsteriskToken:
+          needInt("'*'");
+          if (inConstTableInit) {
+            const lv = evalConstIntExpr(expr.left, currentMod);
+            const rv = evalConstIntExpr(expr.right, currentMod);
+            if (lv !== undefined && rv !== undefined) {
+              const v = evalConstIntExpr(expr, currentMod);
+              if (v === undefined) return fail(expr, "constant integer expression overflows JS safe integer range");
+              return { code: v < 0 ? `(${v})` : `${v}`, type: "Int" };
+            }
+          }
+          return { code: `(${l.code} * ${r.code})`, type: "Int" };
+        case ts.SyntaxKind.AmpersandToken:
+        case ts.SyntaxKind.BarToken:
+        case ts.SyntaxKind.CaretToken:
+        case ts.SyntaxKind.LessThanLessThanToken:
+        case ts.SyntaxKind.GreaterThanGreaterThanToken:
+        case ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken: {
+          const opText = expr.operatorToken.getText(sf);
+          needInt(`'${opText}'`);
+          if (inConstTableInit) {
+            const v = evalConstIntExpr(expr, currentMod);
+            if (v !== undefined) return { code: v < 0 ? `(${v})` : `${v}`, type: "Int" };
+          }
+          return fail(expr, `bitwise operator '${opText}' is only supported on compile-time safe integer constants in const tables`);
+        }
         case ts.SyntaxKind.PercentToken: {
           needInt("'%'");
           const dv = literalIntValue(expr.right);
@@ -12270,7 +12910,7 @@ export function translateSource(
     const nc = parseNullCheck(cond, env);
     if (nc) return nc;
     const tc = parseTruthyOptionCheck(cond, env, mutVars);
-    if (tc && isAlwaysTruthyType(tc.innerType)) {
+    if (tc && tc.guardKind === "truthy" && isAlwaysTruthyType(tc.innerType)) {
       return { varName: tc.varName, isNullCheck: tc.negated, innerType: tc.innerType };
     }
     return undefined;
@@ -13153,7 +13793,7 @@ export function translateSource(
           }
         }
         const isEmptyObjInit = ts.isObjectLiteralExpression(declInit) && declInit.properties.length === 0;
-        const isNullProtoInit = isObjectCreateNull(declInit);
+        const isNullProtoInit = isObjectCreateNull(declInit, currentMod, env, curCtx);
         let effectiveExpected = annotated;
         if (!effectiveExpected && (isEmptyObjInit || isNullProtoInit)) {
           // Infer local mutable map type for unannotated `const out = {};` / `Object.create(null)`
@@ -14358,6 +14998,22 @@ export function translateSource(
         }
       }
 
+      // Sound truthy-only narrowing across `&&` / `||` chains (e.g. `if (Number.isSafeInteger(x) && x >= 0)` / `if (!Number.isSafeInteger(x) || x < 0)`)
+      const chainIf = tryEmitOptionGuardChainBranch(
+        first.expression,
+        envIn,
+        sctx,
+        first,
+        "'if' condition",
+        (thenEnv) => transStmts([...branchStmts(first.thenStatement), ...rest], thenEnv, sctx, loopStateVars),
+        (elseEnv) =>
+          first.elseStatement
+            ? transStmts([...branchStmts(first.elseStatement), ...rest], elseEnv, sctx, loopStateVars)
+            : transStmts(rest, elseEnv, sctx, loopStateVars),
+        loopStateVars,
+      );
+      if (chainIf) return chainIf;
+
       // Sound truthiness narrowing: `if (x)` / `if (!x)` for Option x
       const truthyCheck = parseTruthyOptionCheck(first.expression, envIn, sctx.mutVars);
       if (truthyCheck) {
@@ -15378,43 +16034,119 @@ export function translateSource(
   };
 
   // ---- translate top-level literal tables (globals) across linked modules ---
-  const isLiteralish = (e: ts.Expression, mod: LoadedModule, allowed: Set<string>): boolean => {
-    if (ts.isStringLiteral(e) || ts.isNumericLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e) || ts.isRegularExpressionLiteral(e)) return true;
+  const constRecordAccessType = (e: ts.Expression, mod: LoadedModule, allowed: Set<string>): LeanType | undefined => {
+    let cur = e;
+    while (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isSatisfiesExpression(cur)
+    ) {
+      cur = cur.expression;
+    }
+    if (ts.isIdentifier(cur)) {
+      const res = resolveIdentInMod(mod, cur.text, cur);
+      if (res?.kind === "global" && allowed.has(res.canon)) return globals.get(res.canon)?.type;
+      return undefined;
+    }
+    if (ts.isPropertyAccessExpression(cur) && !cur.questionDotToken) {
+      const baseT = constRecordAccessType(cur.expression, mod, allowed);
+      if (baseT && isRecordType(baseT)) {
+        const field = baseT.fields.find((f) => f.name === cur.name.text);
+        if (field) return field.type;
+      }
+    }
+    return undefined;
+  };
+  const isLiteralish = (e: ts.Expression, mod: LoadedModule, allowed: Set<string>, isConstDecl = true): boolean => {
+    if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e) || ts.isRegularExpressionLiteral(e) || ts.isBigIntLiteral(e)) return true;
+    if (ts.isNumericLiteral(e)) {
+      const v = Number(e.text);
+      return Number.isInteger(v) && Number.isSafeInteger(v);
+    }
     if (e.kind === ts.SyntaxKind.TrueKeyword || e.kind === ts.SyntaxKind.FalseKeyword || e.kind === ts.SyntaxKind.NullKeyword) return true;
     if (ts.isIdentifier(e)) {
       if (e.text === "undefined") return true;
       const res = resolveIdentInMod(mod, e.text, e);
       return res?.kind === "global" && (allowed.has(res.canon) || regexGlobals.has(res.canon));
     }
-    if (ts.isParenthesizedExpression(e)) return isLiteralish(e.expression, mod, allowed);
-    if (ts.isPrefixUnaryExpression(e) && (e.operator === ts.SyntaxKind.MinusToken || e.operator === ts.SyntaxKind.PlusToken)) {
-      return isLiteralish(e.operand, mod, allowed);
+    if (ts.isParenthesizedExpression(e)) return isLiteralish(e.expression, mod, allowed, isConstDecl);
+    if (ts.isPrefixUnaryExpression(e)) {
+      if (e.operator === ts.SyntaxKind.MinusToken || e.operator === ts.SyntaxKind.PlusToken) {
+        return isLiteralish(e.operand, mod, allowed, isConstDecl);
+      }
+      if (isConstDecl && e.operator === ts.SyntaxKind.TildeToken) {
+        return isLiteralish(e.operand, mod, allowed, isConstDecl);
+      }
+      return false;
     }
-    if (ts.isArrayLiteralExpression(e)) return e.elements.every((el) => isLiteralish(el, mod, allowed));
+    if (isConstDecl && ts.isBinaryExpression(e)) {
+      const op = e.operatorToken.kind;
+      if (
+        op === ts.SyntaxKind.PlusToken ||
+        op === ts.SyntaxKind.MinusToken ||
+        op === ts.SyntaxKind.AsteriskToken ||
+        op === ts.SyntaxKind.AmpersandToken ||
+        op === ts.SyntaxKind.BarToken ||
+        op === ts.SyntaxKind.CaretToken ||
+        op === ts.SyntaxKind.LessThanLessThanToken ||
+        op === ts.SyntaxKind.GreaterThanGreaterThanToken ||
+        op === ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken
+      ) {
+        return isLiteralish(e.left, mod, allowed, isConstDecl) && isLiteralish(e.right, mod, allowed, isConstDecl);
+      }
+      return false;
+    }
+    if (ts.isArrayLiteralExpression(e)) {
+      return e.elements.every((el) =>
+        ts.isSpreadElement(el)
+          ? isConstDecl && isLiteralish(el.expression, mod, allowed, isConstDecl)
+          : !ts.isOmittedExpression(el) && isLiteralish(el, mod, allowed, isConstDecl),
+      );
+    }
     if (ts.isObjectLiteralExpression(e)) {
       return e.properties.every(
         (p) =>
-          (ts.isPropertyAssignment(p) && isLiteralish(p.initializer, mod, allowed)) ||
-          (ts.isShorthandPropertyAssignment(p) && isLiteralish(p.name, mod, allowed)),
+          (ts.isPropertyAssignment(p) && isLiteralish(p.initializer, mod, allowed, isConstDecl)) ||
+          (ts.isShorthandPropertyAssignment(p) && isLiteralish(p.name, mod, allowed, isConstDecl)) ||
+          (isConstDecl && ts.isSpreadAssignment(p) && isLiteralish(p.expression, mod, allowed, isConstDecl)),
       );
     }
-    if (ts.isTemplateExpression(e)) return e.templateSpans.every((s) => isLiteralish(s.expression, mod, allowed));
-    if (ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) return isLiteralish(e.expression, mod, allowed);
-    if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && !e.questionDotToken) {
-      const eInfo = mod.enums.get(e.expression.text);
-      if (eInfo && eInfo.members.has(e.name.text)) return true;
-      const res = resolveIdentInMod(mod, e.expression.text, e.expression);
-      if (res?.kind === "enum" && res.info.members.has(e.name.text)) return true;
+    if (ts.isTemplateExpression(e)) return e.templateSpans.every((s) => isLiteralish(s.expression, mod, allowed, isConstDecl));
+    if (ts.isAsExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) {
+      return isLiteralish(e.expression, mod, allowed, isConstDecl);
+    }
+    if (ts.isPropertyAccessExpression(e) && !e.questionDotToken) {
+      if (ts.isIdentifier(e.expression)) {
+        const eInfo = mod.enums.get(e.expression.text);
+        if (eInfo && eInfo.members.has(e.name.text)) return true;
+        const res = resolveIdentInMod(mod, e.expression.text, e.expression);
+        if (res?.kind === "enum" && res.info.members.has(e.name.text)) return true;
+      }
+      if (isConstDecl && constRecordAccessType(e, mod, allowed) !== undefined) return true;
+    }
+    if (
+      isConstDecl &&
+      ts.isCallExpression(e) &&
+      ts.isPropertyAccessExpression(e.expression) &&
+      ts.isIdentifier(e.expression.expression) &&
+      e.expression.expression.text === "Object" &&
+      e.expression.name.text === "freeze" &&
+      e.arguments.length === 1 &&
+      isUnshadowedBuiltinInMod(mod, "Object")
+    ) {
+      return isLiteralish(e.arguments[0]!, mod, allowed, isConstDecl);
     }
     if (ts.isNewExpression(e) && ts.isIdentifier(e.expression) && (e.expression.text === "Set" || e.expression.text === "Map")) {
       const args = e.arguments ?? [];
       if (args.length === 0) return true;
-      if (args.length === 1) return isLiteralish(args[0]!, mod, allowed);
+      if (args.length === 1) return isLiteralish(args[0]!, mod, allowed, isConstDecl);
       return false;
     }
-    if (isObjectCreateNull(e)) return true;
-    const np = unwrapNullProtoLiteral(e);
-    if (np && np.obj !== e) return isLiteralish(np.obj, mod, allowed);
+    if (isObjectCreateNull(e, mod)) return true;
+    const np = unwrapNullProtoLiteral(e, mod);
+    if (np && np.obj !== e) return isLiteralish(np.obj, mod, allowed, isConstDecl);
     return false;
   };
   // Collect only top-level consts reachable from `order` and `reachableGenericFns` (transitively across linked modules).
@@ -15635,7 +16367,7 @@ export function translateSource(
         }
       }
       const annotated = annotationType(gd.typeNode, `const '${gd.localName}'`, gd.node);
-      if (!isLiteralish(gd.init, gd.mod, new Set(globals.keys()))) {
+      if (!isLiteralish(gd.init, gd.mod, new Set(globals.keys()), gd.isConst)) {
         let unwrappedInit: ts.Expression = gd.init;
         while (
           ts.isParenthesizedExpression(unwrappedInit) ||
@@ -15678,15 +16410,17 @@ export function translateSource(
         inConstTableInit = prevInConstTable;
       }
       const t = tableAnnotated ?? initT.type;
-      if (isFunType(t) && !unwrapNullProtoLiteral(gd.init) && !isObjectCreateNull(gd.init)) {
+      if (isFunType(t) && !initRaw.staticMap) {
         fail(gd.node, `top-level const '${gd.localName}' cannot hold a function`);
       }
+      const constIntTree = gd.isConst ? evalConstIntTree(gd.init, gd.mod) : undefined;
       const globalAbstracts = [...localGlobalAbstracts.values()].sort((a, b) => a.leanName.localeCompare(b.leanName));
       globals.set(gd.name, {
         type: t,
         staticMap: initRaw.staticMap,
         staticRecord: initRaw.staticRecord,
         ...(globalAbstracts.length ? { abstractParams: globalAbstracts } : {}),
+        ...(constIntTree !== undefined ? { constIntTree } : {}),
       });
       if (t === "String" && (isProtoFreeStringType(gd.typeNode) || isProtoFreeStringExpr(gd.init, protoFreeGlobals))) {
         protoFreeGlobals.add(gd.name);
