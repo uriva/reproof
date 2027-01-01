@@ -5579,6 +5579,553 @@ export function normalizeMode(mode: ModeOpts["mode"]): true | false | "same-orig
       rmSync(tmpRepo, { recursive: true, force: true });
     }
   });
+
+  await test("unit: multi-file congruence supports exported const/enum/obj-lit, barrels, type-erasure, namespaces, private class helpers, #imports, and cross-file-only proven callees while preserving strict soundness", () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "reproof-mf-cong-unit-"));
+    try {
+      mkdirSync(join(tmpDir, "src", "shared"), { recursive: true });
+
+      // 1. Exported pure const, enum, const object literal + Lean-proven helper (positive)
+      //    vs changed exported const SCALE = 2 -> 3 & enum referencing changed local const (negative).
+      const libBefore = `const BASE = 10;
+export const SCALE = 2;
+export enum Mode { Fast = 1, Slow = 2 }
+export enum Derived { Start = BASE }
+export const Ops = {
+  shift(n: number): number { return n + 1; },
+  tag: "v1",
+};
+export function helper(n: number): number { return n * SCALE + 1; }
+`;
+      const libAfterClean = `const BASE = 10;
+export const SCALE = 2;
+export enum Mode { Fast = 1, Slow = 2 }
+export enum Derived { Start = BASE }
+export const Ops = {
+  shift(n: number): number { return 1 + n; },
+  tag: "v1",
+};
+export function helper(n: number): number { return 1 + n * SCALE; }
+`;
+      const consumerBefore = `import { SCALE, Mode, Derived, Ops, helper } from "./lib";
+function localStep(n: number): number { return n + 3; }
+export function runAll(n: number): string {
+  return JSON.stringify([localStep(n), helper(n), SCALE, Mode.Fast, Derived.Start, Ops.shift(n)]);
+}
+`;
+      const consumerAfter = `import { SCALE, Mode, Derived, Ops, helper } from "./lib";
+function localStep(n: number): number { return 3 + n; }
+export function runAll(n: number): string {
+  return JSON.stringify([localStep(n), helper(n), SCALE, Mode.Fast, Derived.Start, Ops.shift(n)]);
+}
+`;
+      const posEntries = [
+        { file: "src/lib.ts", name: "helper", displayName: "helper", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: ["propext"], fuzzStatus: "passed" },
+        { file: "src/lib.ts", name: "Ops__shift", displayName: "Ops.shift", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/consumer.ts", name: "localStep", displayName: "localStep", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+        { file: "src/consumer.ts", name: "runAll", displayName: "runAll", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+      ];
+      const posCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/lib.ts", afterPath: "src/lib.ts", beforeText: libBefore, afterText: libAfterClean },
+          { status: "M", beforePath: "src/consumer.ts", afterPath: "src/consumer.ts", beforeText: consumerBefore, afterText: consumerAfter },
+        ],
+        posEntries,
+        tmpDir,
+      );
+      assert.equal(posCong.has("src/consumer.ts::runAll"), true, "unchanged caller importing unchanged const/enum/obj-lit + proven helpers must prove");
+
+      // Negative: SCALE changed 2 -> 3 must block runAll!
+      const libChangedScale = libAfterClean.replace("export const SCALE = 2;", "export const SCALE = 3;");
+      const negScaleCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/lib.ts", afterPath: "src/lib.ts", beforeText: libBefore, afterText: libChangedScale },
+          { status: "M", beforePath: "src/consumer.ts", afterPath: "src/consumer.ts", beforeText: consumerBefore, afterText: consumerAfter },
+        ],
+        posEntries,
+        tmpDir,
+      );
+      assert.equal(negScaleCong.has("src/consumer.ts::runAll"), false, "changed exported const SCALE=2->3 MUST block congruence");
+
+      // Negative: local BASE changed 10 -> 11 affecting `export enum Derived { Start = BASE }` must block runAll!
+      const libChangedBase = libAfterClean.replace("const BASE = 10;", "const BASE = 11;");
+      const negEnumCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/lib.ts", afterPath: "src/lib.ts", beforeText: libBefore, afterText: libChangedBase },
+          { status: "M", beforePath: "src/consumer.ts", afterPath: "src/consumer.ts", beforeText: consumerBefore, afterText: consumerAfter },
+        ],
+        posEntries,
+        tmpDir,
+      );
+      assert.equal(negEnumCong.has("src/consumer.ts::runAll"), false, "enum referencing changed local const BASE MUST block congruence");
+
+      // 2. Barrel re-exports (`export { helper } from "./a"` AND `export * from "./a"`):
+      //    Positive when proven, negative when unverified or sibling star has side effects / ambiguity.
+      writeFileSync(join(tmpDir, "src", "named-barrel.ts"), `export { helper as calcHelper, SCALE } from "./lib";\n`);
+      writeFileSync(join(tmpDir, "src", "star-barrel.ts"), `export * from "./lib";\n`);
+      const barrelConsumerBefore = `import { calcHelper, SCALE } from "./named-barrel";
+import { helper } from "./star-barrel";
+export type Tag = string;
+export function viaBarrels(n: number, t: Tag): string {
+  return JSON.stringify([t, calcHelper(n), helper(n), SCALE]);
+}
+`;
+      const barrelConsumerAfter = barrelConsumerBefore.replace("export type Tag = string;", "export type Tag = string | number;");
+      const barrelPosCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/lib.ts", afterPath: "src/lib.ts", beforeText: libBefore, afterText: libAfterClean },
+          { status: "M", beforePath: "src/bcons.ts", afterPath: "src/bcons.ts", beforeText: barrelConsumerBefore, afterText: barrelConsumerAfter },
+        ],
+        [
+          { file: "src/lib.ts", name: "helper", displayName: "helper", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/lib.ts", name: "Ops__shift", displayName: "Ops.shift", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/bcons.ts", name: "viaBarrels", displayName: "viaBarrels", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(barrelPosCong.has("src/bcons.ts::viaBarrels"), true, "named & star barrel re-exports of proven helper + unchanged const must prove even with directProven.size === 0");
+
+      // Negative: barrel re-export of UNVERIFIED helper must block!
+      const barrelNegCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/lib.ts", afterPath: "src/lib.ts", beforeText: libBefore, afterText: libAfterClean },
+          { status: "M", beforePath: "src/bcons.ts", afterPath: "src/bcons.ts", beforeText: barrelConsumerBefore, afterText: barrelConsumerAfter },
+        ],
+        [
+          { file: "src/lib.ts", name: "helper", displayName: "helper", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/lib.ts", name: "Ops__shift", displayName: "Ops.shift", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/bcons.ts", name: "viaBarrels", displayName: "viaBarrels", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(barrelNegCong.has("src/bcons.ts::viaBarrels"), false, "barrel re-export of unverified helper MUST block congruence");
+
+      // Negative: star barrel with sibling module adding top-level side effect must block!
+      writeFileSync(join(tmpDir, "src", "multi-star.ts"), `export * from "./lib";\nexport * from "./side";\n`);
+      const msBefore = `import { helper } from "./multi-star";
+export type Tag = string;
+export function runMs(n: number, t: Tag): string { return JSON.stringify([t, helper(n)]); }
+`;
+      const msAfter = msBefore.replace("export type Tag = string;", "export type Tag = string | number;");
+      const msNegCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/lib.ts", afterPath: "src/lib.ts", beforeText: libBefore, afterText: libAfterClean },
+          { status: "M", beforePath: "src/side.ts", afterPath: "src/side.ts", beforeText: `export const K = 1;\n`, afterText: `export const K = 1;\nconsole.log("side-effect");\n` },
+          { status: "M", beforePath: "src/ms.ts", afterPath: "src/ms.ts", beforeText: msBefore, afterText: msAfter },
+        ],
+        [
+          { file: "src/lib.ts", name: "helper", displayName: "helper", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/ms.ts", name: "runMs", displayName: "runMs", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(msNegCong.has("src/ms.ts::runMs"), false, "star barrel loading sibling module with added top-level effect MUST block congruence");
+
+      // 3. Cross-file type/interface + type-erasure callee (positive) vs type-erasure callee calling unverified dep (negative).
+      const typeModBefore = `export interface Payload { count: number; }
+export function formatPayload(p: Payload): string { return JSON.stringify(p); }
+`;
+      const typeModAfter = `export interface Payload { count: number; note?: string; }
+export function formatPayload(p: Payload): string { return JSON.stringify(p); }
+`;
+      const typeUserBefore = `import { Payload, formatPayload } from "./tmod";
+function inc(n: number): number { return n + 1; }
+export function showPayload(p: Payload): string { return formatPayload({ count: inc(p.count) }); }
+`;
+      const typeUserAfter = `import { Payload, formatPayload } from "./tmod";
+function inc(n: number): number { return 1 + n; }
+export function showPayload(p: Payload): string { return formatPayload({ count: inc(p.count) }); }
+`;
+      const typeCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/tmod.ts", afterPath: "src/tmod.ts", beforeText: typeModBefore, afterText: typeModAfter },
+          { status: "M", beforePath: "src/tuser.ts", afterPath: "src/tuser.ts", beforeText: typeUserBefore, afterText: typeUserAfter },
+        ],
+        [
+          { file: "src/tmod.ts", name: "formatPayload", displayName: "formatPayload", changeKind: "modified", verdict: "proven", proofMethod: "type-erasure", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/tuser.ts", name: "inc", displayName: "inc", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/tuser.ts", name: "showPayload", displayName: "showPayload", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(typeCong.has("src/tuser.ts::showPayload"), true, "cross-file interface edit + type-erasure callee must prove");
+
+      // Negative: type-erasure callee in tmod2 calls unverified helper from depc -> MUST NOT mark safe!
+      const tmod2Before = `import { badDep } from "./depc";
+export interface Payload { count: number; }
+export function formatPayload(p: Payload): string { return JSON.stringify(badDep(p.count)); }
+`;
+      const tmod2After = `import { badDep } from "./depc";
+export interface Payload { count: number; note?: string; }
+export function formatPayload(p: Payload): string { return JSON.stringify(badDep(p.count)); }
+`;
+      const tmod2NegCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/depc.ts", afterPath: "src/depc.ts", beforeText: `export function badDep(n: number): number { return n; }\n`, afterText: `export function badDep(n: number): number { return n + 99; }\n` },
+          { status: "M", beforePath: "src/tmod.ts", afterPath: "src/tmod.ts", beforeText: tmod2Before, afterText: tmod2After },
+          { status: "M", beforePath: "src/tuser.ts", afterPath: "src/tuser.ts", beforeText: typeUserBefore, afterText: typeUserAfter },
+        ],
+        [
+          { file: "src/depc.ts", name: "badDep", displayName: "badDep", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/tmod.ts", name: "formatPayload", displayName: "formatPayload", changeKind: "modified", verdict: "proven", proofMethod: "type-erasure", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/tuser.ts", name: "inc", displayName: "inc", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/tuser.ts", name: "showPayload", displayName: "showPayload", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(tmod2NegCong.has("src/tuser.ts::showPayload"), false, "type-erasure callee calling unverified cross-file dep MUST block congruence");
+
+      // 4. Namespace imports: whole-safe allows Object.keys(A); partial-safe allows A.good() while blocking A.bad() and Object.keys(A).
+      const nsModBefore = `export function good(n: number): number { return n + 1; }
+export function bad(n: number): number { return n + 2; }
+`;
+      const nsModAfterAllSafe = `export function good(n: number): number { return 1 + n; }
+export function bad(n: number): number { return n + 2; }
+`;
+      const nsModAfterPartial = `export function good(n: number): number { return 1 + n; }
+export function bad(n: number): number { return n + 99; }
+`;
+      const nsUserBefore = `import * as A from "./nsmod";
+function step(n: number): number { return n * 2; }
+export function useGood(n: number): string { return JSON.stringify(A.good(step(n))); }
+export function useBad(n: number): string { return JSON.stringify(A.bad(step(n))); }
+export function useWhole(n: number): string { return JSON.stringify([Object.keys(A), step(n)]); }
+`;
+      const nsUserAfter = nsUserBefore.replace("return n * 2;", "return n + n;");
+      const nsAllSafeCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/nsmod.ts", afterPath: "src/nsmod.ts", beforeText: nsModBefore, afterText: nsModAfterAllSafe },
+          { status: "M", beforePath: "src/nsuser.ts", afterPath: "src/nsuser.ts", beforeText: nsUserBefore, afterText: nsUserAfter },
+        ],
+        [
+          { file: "src/nsmod.ts", name: "good", displayName: "good", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "step", displayName: "step", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "useGood", displayName: "useGood", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "useBad", displayName: "useBad", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "useWhole", displayName: "useWhole", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(nsAllSafeCong.has("src/nsuser.ts::useGood"), true, "all-safe namespace A.good must prove");
+      assert.equal(nsAllSafeCong.has("src/nsuser.ts::useWhole"), true, "all-safe namespace Object.keys(A) must prove");
+
+      const nsPartialCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/nsmod.ts", afterPath: "src/nsmod.ts", beforeText: nsModBefore, afterText: nsModAfterPartial },
+          { status: "M", beforePath: "src/nsuser.ts", afterPath: "src/nsuser.ts", beforeText: nsUserBefore, afterText: nsUserAfter },
+        ],
+        [
+          { file: "src/nsmod.ts", name: "good", displayName: "good", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/nsmod.ts", name: "bad", displayName: "bad", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "step", displayName: "step", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "useGood", displayName: "useGood", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "useBad", displayName: "useBad", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/nsuser.ts", name: "useWhole", displayName: "useWhole", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(nsPartialCong.has("src/nsuser.ts::useGood"), true, "partial-safe namespace A.good() must prove");
+      assert.equal(nsPartialCong.has("src/nsuser.ts::useBad"), false, "partial-safe namespace A.bad() MUST stay unverified");
+      assert.equal(nsPartialCong.has("src/nsuser.ts::useWhole"), false, "partial-safe namespace Object.keys(A) MUST stay unverified");
+
+      // 5. Exported class with newly extracted private method: clean caller proves; dynamic bracket access / subclass stays blocked.
+      const clsBefore = `export class Calc {
+  compute(x: number): number { return x * 2 + 1; }
+}
+`;
+      const clsAfter = `export class Calc {
+  compute(x: number): number { return this.step(x) + 1; }
+  private step(x: number): number { return x * 2; }
+}
+`;
+      const clsUserBefore = `import { Calc } from "./calc";
+export type Input = number;
+export function runClean(x: Input): string { return JSON.stringify(new Calc().compute(x)); }
+export function runDynamic(k: string, x: Input): string { return JSON.stringify((new Calc() as any)[k](x)); }
+`;
+      const clsUserAfter = clsUserBefore.replace("export type Input = number;", "export type Input = number | 0;");
+      const clsCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/calc.ts", afterPath: "src/calc.ts", beforeText: clsBefore, afterText: clsAfter },
+          { status: "M", beforePath: "src/cuser.ts", afterPath: "src/cuser.ts", beforeText: clsUserBefore, afterText: clsUserAfter },
+        ],
+        [
+          { file: "src/calc.ts", name: "Calc__compute", displayName: "Calc.compute", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/cuser.ts", name: "runClean", displayName: "runClean", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/cuser.ts", name: "runDynamic", displayName: "runDynamic", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(clsCong.has("src/cuser.ts::runClean"), true, "clean caller of class with newly extracted private method should prove");
+      assert.equal(clsCong.has("src/cuser.ts::runDynamic"), false, "caller with dynamic bracket access on class with newly extracted private method MUST stay unverified");
+
+      // 6. Package.json `#imports` resolved cleanly in multi-file diff (positive) vs unverified `#imports` target (negative).
+      writeFileSync(
+        join(tmpDir, "package.json"),
+        JSON.stringify({ name: "synth-hash-imports", imports: { "#shared/*": "./src/shared/*.ts" } }, null, 2),
+      );
+      writeFileSync(join(tmpDir, "src", "shared", "util.ts"), `export const FACTOR = 4;\n`);
+      const hashBefore = `import { FACTOR } from "#shared/util";
+function core(n: number): number { return n + 1; }
+export function runHash(n: number): string { return JSON.stringify(core(n) * FACTOR); }
+`;
+      const hashAfter = `import { FACTOR } from "#shared/util";
+function core(n: number): number { return 1 + n; }
+export function runHash(n: number): string { return JSON.stringify(core(n) * FACTOR); }
+`;
+      const hashCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/hmod.ts", afterPath: "src/hmod.ts", beforeText: hashBefore, afterText: hashAfter },
+          { status: "M", beforePath: "src/unrelated.ts", afterPath: "src/unrelated.ts", beforeText: `export const U = 1;\n`, afterText: `export const U = 2;\n` },
+        ],
+        [
+          { file: "src/hmod.ts", name: "core", displayName: "core", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/hmod.ts", name: "runHash", displayName: "runHash", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(hashCong.has("src/hmod.ts::runHash"), true, "package.json #imports pointing to unchanged local module must NOT spuriously taint in multi-file diff");
+
+      // Negative: #imports target itself changed FACTOR = 4 -> 5 must block!
+      const hashChangedCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/hmod.ts", afterPath: "src/hmod.ts", beforeText: hashBefore, afterText: hashAfter },
+          { status: "M", beforePath: "src/shared/util.ts", afterPath: "src/shared/util.ts", beforeText: `export const FACTOR = 4;\n`, afterText: `export const FACTOR = 5;\n` },
+        ],
+        [
+          { file: "src/hmod.ts", name: "core", displayName: "core", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/hmod.ts", name: "runHash", displayName: "runHash", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(hashChangedCong.has("src/hmod.ts::runHash"), false, "changed #imports target FACTOR=4->5 MUST block congruence");
+
+      // 7. Cross-file-only proven callee (`directProven.size === 0` in caller's file) must STILL block if caller also reads a changed local const!
+      const cfOnlyBefore = `import { helper } from "./lib";
+const LOCAL_K = 5;
+export type Tag = string;
+export function goodCaller(n: number, t: Tag): string { return JSON.stringify([t, helper(n)]); }
+export function badCaller(n: number, t: Tag): string { return JSON.stringify([t, helper(n) + LOCAL_K]); }
+`;
+      const cfOnlyAfter = `import { helper } from "./lib";
+const LOCAL_K = 9;
+export type Tag = string | number;
+export function goodCaller(n: number, t: Tag): string { return JSON.stringify([t, helper(n)]); }
+export function badCaller(n: number, t: Tag): string { return JSON.stringify([t, helper(n) + LOCAL_K]); }
+`;
+      const cfOnlyCong = computeCongruentUnchangedCallers(
+        [
+          { status: "M", beforePath: "src/lib.ts", afterPath: "src/lib.ts", beforeText: libBefore, afterText: libAfterClean },
+          { status: "M", beforePath: "src/cfonly.ts", afterPath: "src/cfonly.ts", beforeText: cfOnlyBefore, afterText: cfOnlyAfter },
+        ],
+        [
+          { file: "src/lib.ts", name: "helper", displayName: "helper", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/lib.ts", name: "Ops__shift", displayName: "Ops.shift", changeKind: "modified", verdict: "proven", proofMethod: "lean", customAxioms: 0, axioms: [], fuzzStatus: "passed" },
+          { file: "src/cfonly.ts", name: "goodCaller", displayName: "goodCaller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+          { file: "src/cfonly.ts", name: "badCaller", displayName: "badCaller", changeKind: "modified", verdict: "unverified", fuzzStatus: "passed" },
+        ],
+        tmpDir,
+      );
+      assert.equal(cfOnlyCong.has("src/cfonly.ts::goodCaller"), true, "unchanged caller whose only modified runtime dep is cross-file proven helper should prove");
+      assert.equal(cfOnlyCong.has("src/cfonly.ts::badCaller"), false, "unchanged caller reading changed local const LOCAL_K MUST stay unverified");
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("e2e: multi-file reproof diff --strict proves cross-file unchanged callers (const, barrel, type-erasure, namespace, #imports, cross-file-only) and rejects semantic/unverified regressions", () => {
+    const tmpRepo = mkdtempSync(join(tmpdir(), "reproof-mf-strict-e2e-"));
+    const runGitIn = (...args) => {
+      const r = spawnSync("git", args, { cwd: tmpRepo, encoding: "utf8" });
+      if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+    const writeFileRel = (rel, content) => {
+      const p = join(tmpRepo, rel);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, content);
+    };
+    try {
+      runGitIn("init", "-q");
+      runGitIn("config", "user.email", "test@example.com");
+      runGitIn("config", "user.name", "Test");
+
+      writeFileRel(
+        "package.json",
+        JSON.stringify({ name: "synth-mf-strict", imports: { "#cfg/*": "./src/cfg/*.ts" } }, null, 2),
+      );
+      writeFileRel("src/cfg/constants.ts", `export const OFFSET = 7;\n`);
+      writeFileRel(
+        "src/math-core.ts",
+        `export const SCALE = 3;
+export enum Unit { Px = 1, Pt = 2 }
+export interface MetricInput { value: number; }
+export function doubleAdd(n: number): number {
+  return n * SCALE + 1;
+}
+export function describeInput(inp: MetricInput): string {
+  return JSON.stringify(inp);
+}
+`,
+      );
+      writeFileRel("src/barrel.ts", `export * from "./math-core";\n`);
+      writeFileRel(
+        "src/named-barrel.ts",
+        `export { doubleAdd as calcDouble, SCALE } from "./math-core";\n`,
+      );
+      writeFileRel(
+        "src/consumer.ts",
+        `import { OFFSET } from "#cfg/constants";
+import * as Core from "./math-core";
+import { SCALE, Unit, MetricInput, describeInput } from "./barrel";
+import { calcDouble } from "./named-barrel";
+
+function localAdjust(n: number): number {
+  return n + 2;
+}
+
+export function renderSummary(inp: MetricInput): string {
+  const a = localAdjust(inp.value);
+  const b = calcDouble(a) + Core.doubleAdd(a) + SCALE + Unit.Px + OFFSET;
+  return JSON.stringify({ b, desc: describeInput(inp) });
+}
+`,
+      );
+      writeFileRel(
+        "src/cross-only.ts",
+        `import { doubleAdd } from "./barrel";
+export type Tag = string;
+export function renderCrossOnly(n: number, tag: Tag): string {
+  return JSON.stringify({ tag, v: doubleAdd(n) });
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "base multi-file");
+      const baseRef = runGitIn("rev-parse", "HEAD");
+
+      // Positive multi-file pure refactor:
+      // - src/math-core.ts edits interface MetricInput + refactors doubleAdd (Lean-proven) while keeping SCALE/Unit unchanged
+      // - src/consumer.ts refactors localAdjust (Lean-proven); unchanged renderSummary uses #imports, namespace, barrel, const, enum, type-erasure callee
+      // - src/cross-only.ts edits type Tag + keeps unchanged renderCrossOnly calling cross-file proven doubleAdd (directProven.size === 0 in cross-only.ts)
+      writeFileRel(
+        "src/math-core.ts",
+        `export const SCALE = 3;
+export enum Unit { Px = 1, Pt = 2 }
+export interface MetricInput { value: number; label?: string; }
+export function doubleAdd(n: number): number {
+  return 1 + SCALE * n;
+}
+export function describeInput(inp: MetricInput): string {
+  return JSON.stringify(inp);
+}
+`,
+      );
+      writeFileRel(
+        "src/consumer.ts",
+        `import { OFFSET } from "#cfg/constants";
+import * as Core from "./math-core";
+import { SCALE, Unit, MetricInput, describeInput } from "./barrel";
+import { calcDouble } from "./named-barrel";
+
+function localAdjust(n: number): number {
+  return 2 + n;
+}
+
+export function renderSummary(inp: MetricInput): string {
+  const a = localAdjust(inp.value);
+  const b = calcDouble(a) + Core.doubleAdd(a) + SCALE + Unit.Px + OFFSET;
+  return JSON.stringify({ b, desc: describeInput(inp) });
+}
+`,
+      );
+      writeFileRel(
+        "src/cross-only.ts",
+        `import { doubleAdd } from "./barrel";
+export type Tag = string | number;
+export function renderCrossOnly(n: number, tag: Tag): string {
+  return JSON.stringify({ tag, v: doubleAdd(n) });
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "pure multi-file refactor");
+      const cleanRef = runGitIn("rev-parse", "HEAD");
+
+      const okRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${baseRef}..${cleanRef}`, "--strict", "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(okRes.status, 0, `expected exit 0 under --strict for multi-file pure refactor, got ${okRes.status}\n${okRes.stdout}\n${okRes.stderr}`);
+      const okReport = JSON.parse(okRes.stdout);
+      assert.equal(okReport.counts.semanticChange, 0);
+      assert.equal(okReport.counts.unverified, 0);
+      assert.ok(okReport.counts.proven >= 4, `expected >= 4 proven entries, got ${JSON.stringify(okReport.counts)}`);
+      const renderEntry = okReport.entries.find((e) => e.file === "src/consumer.ts" && e.name === "renderSummary");
+      assert.equal(renderEntry?.verdict, "proven", `expected renderSummary proven, got ${JSON.stringify(renderEntry)}`);
+
+      // Negative 1: exported const SCALE changed (3 -> 4) -> MUST fail under --strict (exit != 0)!
+      writeFileRel(
+        "src/math-core.ts",
+        `export const SCALE = 4;
+export enum Unit { Px = 1, Pt = 2 }
+export interface MetricInput { value: number; label?: string; }
+export function doubleAdd(n: number): number {
+  return 1 + SCALE * n;
+}
+export function describeInput(inp: MetricInput): string {
+  return JSON.stringify(inp);
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "changed exported const SCALE");
+      const badConstRef = runGitIn("rev-parse", "HEAD");
+
+      const badConstRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${baseRef}..${badConstRef}`, "--strict", "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.notEqual(badConstRes.status, 0, `expected non-zero exit when exported const SCALE changed, got 0\n${badConstRes.stdout}`);
+      const badConstReport = JSON.parse(badConstRes.stdout);
+      const badRender = badConstReport.entries.find((e) => e.file === "src/consumer.ts" && e.name === "renderSummary");
+      assert.notEqual(badRender?.verdict, "proven", `renderSummary MUST NOT be proven when SCALE changed: ${JSON.stringify(badRender)}`);
+
+      // Negative 2: unverified helper change through barrel & namespace -> MUST stay unverified under --strict (exit 3)!
+      writeFileRel(
+        "src/math-core.ts",
+        `export const SCALE = 3;
+export enum Unit { Px = 1, Pt = 2 }
+export interface MetricInput { value: number; label?: string; }
+export function doubleAdd(n: number): number {
+  const m = new Map<number, number>();
+  m.set(0, 1 + SCALE * n);
+  return m.get(0) ?? 0;
+}
+export function describeInput(inp: MetricInput): string {
+  return JSON.stringify(inp);
+}
+`,
+      );
+      runGitIn("add", "-A");
+      runGitIn("commit", "-q", "-m", "unverified doubleAdd change");
+      const unvRef = runGitIn("rev-parse", "HEAD");
+
+      const unvRes = spawnSync("node", [cli, "diff", "--cwd", tmpRepo, `${baseRef}..${unvRef}`, "--strict", "--json"], {
+        cwd: repoRoot,
+        encoding: "utf8",
+        timeout: 5 * 60 * 1000,
+      });
+      assert.equal(unvRes.status, 3, `expected exit 3 under --strict for unverified barrel/namespace callee, got ${unvRes.status}\n${unvRes.stdout}\n${unvRes.stderr}`);
+      const unvReport = JSON.parse(unvRes.stdout);
+      const unvRender = unvReport.entries.find((e) => e.file === "src/consumer.ts" && e.name === "renderSummary");
+      assert.equal(unvRender?.verdict, "unverified", `renderSummary MUST stay unverified when doubleAdd is unverified: ${JSON.stringify(unvRender)}`);
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true });
+    }
+  });
 } finally {
   rmSync(work, { recursive: true, force: true });
 }
